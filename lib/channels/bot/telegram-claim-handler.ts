@@ -1,0 +1,452 @@
+/**
+ * Adaptador claim-aware entre `channel.update_received` e as RPCs fenced 9732–9737.
+ *
+ * Este factory permanece deliberadamente fora de `consumidores.ts`: a ingestão
+ * core não cerca ainda o fechamento canônico dos negócios nem os demais efeitos
+ * de `aplicarEfeitosPosEntrada`, então ativá-lo
+ * consumiria o evento antes de a reconciliação estar completa.
+ */
+import type { EventHandler, EventRow, HandlerResult } from "@/lib/event-log/dispatcher";
+import { ehPedidoDeOptOut } from "@/lib/opt-out/deteccao";
+import { lerNotaDaResposta } from "@/lib/atendimento/satisfacao";
+import { lerPessoalDoContato } from "@/lib/contacts/contato-pessoal";
+import type { SupabaseClient } from "@supabase/supabase-js";
+
+import { classificarSemInteresse } from "@/lib/opt-out/sem-interesse";
+import { readTelegramMessage } from "./webhook";
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+interface TelegramArchive {
+  archiveId: string;
+  organizationId: string;
+  channelSessionId: string;
+  provider: "telegram";
+  status: "received" | "processed" | "ignored";
+  validSignature: true;
+  rawBody: string;
+}
+
+interface RpcReply {
+  data: unknown;
+  error: unknown | null;
+}
+
+export interface TelegramClaimHandlerDependencies {
+  /** Retorna somente arquivo aceito, ainda recebido e no escopo do evento. */
+  loadAcceptedArchive(input: {
+    organizationId: string;
+    archiveId: string;
+    channelSessionId: string;
+  }): Promise<TelegramArchive | null>;
+  /** Leitura tenant-scoped da marca que faz a mensagem encerrar no early-exit pessoal. */
+  isPersonalContact(input: { organizationId: string; contactId: string }): Promise<boolean>;
+  rpc(
+    name: "fn_telegram_ingest_claimed",
+    args: {
+      p_event_id: string;
+      p_claim_token: string;
+      p_organization_id: string;
+      p_archive_id: string;
+      p_channel_session_id: string;
+      p_user_id: string;
+      p_chat_id: string;
+      p_message_id: string;
+      p_text: string;
+      p_sent_at: string;
+      p_display_name: string | null;
+    },
+  ): Promise<RpcReply>;
+  closeOptOutLeads(input: {
+    organizationId: string;
+    eventId: string;
+    claimToken: string;
+    archiveId: string;
+    channelSessionId: string;
+    messageId: string;
+    contactId: string;
+    conversationId: string;
+  }): Promise<void>;
+  deferProspecting(input: {
+    organizationId: string;
+    eventId: string;
+    claimToken: string;
+    archiveId: string;
+    channelSessionId: string;
+    messageId: string;
+    contactId: string;
+    conversationId: string;
+    text: string;
+  }): Promise<void>;
+  rpc(
+    name: "fn_telegram_ignore_claimed",
+    args: {
+      p_event_id: string;
+      p_claim_token: string;
+      p_organization_id: string;
+      p_archive_id: string;
+      p_channel_session_id: string;
+    },
+  ): Promise<RpcReply>;
+  rpc(
+    name: "fn_telegram_opt_out_claimed",
+    args: {
+      p_event_id: string;
+      p_claim_token: string;
+      p_organization_id: string;
+      p_archive_id: string;
+      p_channel_session_id: string;
+      p_message_id: string;
+      p_contact_id: string;
+    },
+  ): Promise<RpcReply>;
+  rpc(
+    name: "fn_telegram_opt_out_demands_claimed",
+    args: {
+      p_event_id: string;
+      p_claim_token: string;
+      p_organization_id: string;
+      p_archive_id: string;
+      p_channel_session_id: string;
+      p_message_id: string;
+      p_contact_id: string;
+    },
+  ): Promise<RpcReply>;
+  rpc(
+    name: "fn_telegram_satisfaction_claimed",
+    args: {
+      p_event_id: string;
+      p_claim_token: string;
+      p_organization_id: string;
+      p_archive_id: string;
+      p_channel_session_id: string;
+      p_message_id: string;
+      p_contact_id: string;
+      p_conversation_id: string;
+      p_note: number;
+    },
+  ): Promise<RpcReply>;
+}
+
+/** Lê o arquivo durável pelo tenant, sessão, provider e estado de aceite. */
+export async function loadAcceptedTelegramArchive(
+  admin: SupabaseClient,
+  input: { organizationId: string; archiveId: string; channelSessionId: string },
+): Promise<TelegramArchive | null> {
+  const { data, error } = await admin
+    .from("webhook_events_log")
+    .select("id, organization_id, channel_session_id, provider, status, valid_signature, raw_body")
+    .eq("id", input.archiveId)
+    .eq("organization_id", input.organizationId)
+    .eq("channel_session_id", input.channelSessionId)
+    .eq("provider", "telegram")
+    .in("status", ["received", "processed", "ignored"])
+    .eq("valid_signature", true)
+    .maybeSingle();
+
+  if (error) throw new Error("telegram_archive_lookup_failed");
+  if (
+    !data ||
+    data.id !== input.archiveId ||
+    data.organization_id !== input.organizationId ||
+    data.channel_session_id !== input.channelSessionId ||
+    data.provider !== "telegram" ||
+    !["received", "processed", "ignored"].includes(data.status) ||
+    data.valid_signature !== true ||
+    typeof data.raw_body !== "string"
+  ) {
+    return null;
+  }
+
+  return {
+    archiveId: data.id,
+    organizationId: data.organization_id,
+    channelSessionId: data.channel_session_id,
+    provider: "telegram",
+    status: data.status,
+    validSignature: true,
+    rawBody: data.raw_body,
+  };
+}
+
+/** Leitura estrita: falha não pode transformar contato pessoal em lead comercial. */
+export async function isTelegramContactPersonal(
+  admin: SupabaseClient,
+  input: { organizationId: string; contactId: string },
+): Promise<boolean> {
+  const leitura = await lerPessoalDoContato(admin, input);
+  if (leitura.erro) throw new Error("telegram_personal_contact_lookup_failed");
+  return leitura.pessoal;
+}
+
+function erro(detail: string): HandlerResult {
+  return { consumer_key: "telegram-claimed-ingest", status: "error", detail };
+}
+
+function rpcOk(reply: RpcReply, statuses: readonly string[]): boolean {
+  if (
+    reply.error !== null ||
+    !reply.data ||
+    typeof reply.data !== "object" ||
+    Array.isArray(reply.data)
+  ) {
+    return false;
+  }
+  const status = (reply.data as Record<string, unknown>).status;
+  return typeof status === "string" && statuses.includes(status);
+}
+
+/** Cria o handler sem registrá-lo; a ativação depende de P05.1 completo. */
+export function createTelegramClaimHandler(deps: TelegramClaimHandlerDependencies): EventHandler {
+  return {
+    key: "telegram-claimed-ingest",
+    events: ["channel.update_received"],
+    naOrgParada: "roda",
+    handle: async (event: EventRow): Promise<HandlerResult> => {
+      const claimToken = event.claim_token;
+      const archiveId = event.entity_id;
+      const sessionId = event.payload.channel_session_id;
+
+      if (
+        event.event_type !== "channel.update_received" ||
+        event.entity_kind !== "webhook_event" ||
+        !claimToken ||
+        !UUID.test(event.id) ||
+        !UUID.test(claimToken) ||
+        !UUID.test(event.organization_id) ||
+        !archiveId ||
+        !UUID.test(archiveId) ||
+        typeof sessionId !== "string" ||
+        !UUID.test(sessionId) ||
+        event.payload.provider !== "telegram" ||
+        event.payload.webhook_event_id !== archiveId
+      ) {
+        return erro("telegram_event_scope_or_claim_invalid");
+      }
+
+      let archive: TelegramArchive | null;
+      try {
+        archive = await deps.loadAcceptedArchive({
+          organizationId: event.organization_id,
+          archiveId,
+          channelSessionId: sessionId,
+        });
+      } catch {
+        return erro("telegram_archive_lookup_failed");
+      }
+      if (
+        !archive ||
+        archive.archiveId !== archiveId ||
+        archive.organizationId !== event.organization_id ||
+        archive.channelSessionId !== sessionId ||
+        archive.provider !== "telegram" ||
+        !["received", "processed", "ignored"].includes(archive.status) ||
+        archive.validSignature !== true
+      ) {
+        return erro("telegram_accepted_archive_not_found");
+      }
+
+      let payload: unknown;
+      try {
+        payload = JSON.parse(archive.rawBody);
+      } catch {
+        // A conversão para jsonb no SQL também não aceita corpo inválido.
+        // Deixar o evento falhar visivelmente até existir RPC de fechamento fenced.
+        return erro("telegram_archive_invalid_json");
+      }
+
+      const parsed = readTelegramMessage(payload);
+      if (archive.status === "ignored" && parsed.ok) {
+        // Um arquivo marcado ignored só pode ser retomado pela RPC de ignore
+        // quando o parser confirma o mesmo motivo terminal. Não o reenviar ao
+        // ingest, que aceita apenas received/processed.
+        return erro("telegram_ignored_archive_update_mismatch");
+      }
+      try {
+        if (!parsed.ok) {
+          if (parsed.motivo === "json_invalido") return erro("telegram_update_invalid");
+          const reply = await deps.rpc("fn_telegram_ignore_claimed", {
+            p_event_id: event.id,
+            p_claim_token: claimToken,
+            p_organization_id: event.organization_id,
+            p_archive_id: archiveId,
+            p_channel_session_id: sessionId,
+          });
+          return rpcOk(reply, ["ignored"])
+            ? { consumer_key: "telegram-claimed-ingest", status: "ok" }
+            : erro("telegram_ignore_rpc_failed");
+        }
+
+        const message = parsed.update;
+        const reply = await deps.rpc("fn_telegram_ingest_claimed", {
+          p_event_id: event.id,
+          p_claim_token: claimToken,
+          p_organization_id: event.organization_id,
+          p_archive_id: archiveId,
+          p_channel_session_id: sessionId,
+          p_user_id: message.userId,
+          p_chat_id: message.chatId,
+          p_message_id: message.messageId,
+          p_text: message.text,
+          p_sent_at: message.sentAt,
+          p_display_name: message.displayName,
+        });
+        if (!rpcOk(reply, ["ingested", "duplicate"])) return erro("telegram_ingest_rpc_failed");
+
+        if (ehPedidoDeOptOut(message.text)) {
+          const result = reply.data as Record<string, unknown>;
+          const messageId = result.message_id;
+          const contactId = result.contact_id;
+          const conversationId = result.conversation_id;
+          if (
+            typeof messageId !== "string" ||
+            !UUID.test(messageId) ||
+            typeof contactId !== "string" ||
+            !UUID.test(contactId) ||
+            typeof conversationId !== "string" ||
+            !UUID.test(conversationId)
+          ) {
+            return erro("telegram_opt_out_ingest_result_invalid");
+          }
+
+          const optOutReply = await deps.rpc("fn_telegram_opt_out_claimed", {
+            p_event_id: event.id,
+            p_claim_token: claimToken,
+            p_organization_id: event.organization_id,
+            p_archive_id: archiveId,
+            p_channel_session_id: sessionId,
+            p_message_id: messageId,
+            p_contact_id: contactId,
+          });
+          if (!rpcOk(optOutReply, ["blocked", "already_applied"])) {
+            return erro("telegram_opt_out_rpc_failed");
+          }
+
+          const demandReply = await deps.rpc("fn_telegram_opt_out_demands_claimed", {
+            p_event_id: event.id,
+            p_claim_token: claimToken,
+            p_organization_id: event.organization_id,
+            p_archive_id: archiveId,
+            p_channel_session_id: sessionId,
+            p_message_id: messageId,
+            p_contact_id: contactId,
+          });
+          if (!rpcOk(demandReply, ["closed", "already_applied"])) {
+            return erro("telegram_opt_out_demands_rpc_failed");
+          }
+
+          await deps.closeOptOutLeads({
+            organizationId: event.organization_id,
+            eventId: event.id,
+            claimToken,
+            archiveId,
+            channelSessionId: sessionId,
+            messageId,
+            contactId,
+            conversationId,
+          });
+          return { consumer_key: "telegram-claimed-ingest", status: "ok" };
+        } else if (classificarSemInteresse(message.text) === "adiamento") {
+          const result = reply.data as Record<string, unknown>;
+          const messageId = result.message_id;
+          const contactId = result.contact_id;
+          const conversationId = result.conversation_id;
+          if (
+            typeof messageId !== "string" ||
+            !UUID.test(messageId) ||
+            typeof contactId !== "string" ||
+            !UUID.test(contactId) ||
+            typeof conversationId !== "string" ||
+            !UUID.test(conversationId)
+          ) {
+            return erro("telegram_defer_ingest_result_invalid");
+          }
+          await deps.deferProspecting({
+            organizationId: event.organization_id,
+            eventId: event.id,
+            claimToken,
+            archiveId,
+            channelSessionId: sessionId,
+            messageId,
+            contactId,
+            conversationId,
+            text: message.text,
+          });
+          return { consumer_key: "telegram-claimed-ingest", status: "ok" };
+        } else {
+          const note = lerNotaDaResposta(message.text);
+          if (note !== null) {
+            const result = reply.data as Record<string, unknown>;
+            const messageId = result.message_id;
+            const contactId = result.contact_id;
+            const conversationId = result.conversation_id;
+            if (
+              typeof messageId !== "string" ||
+              !UUID.test(messageId) ||
+              typeof contactId !== "string" ||
+              !UUID.test(contactId) ||
+              typeof conversationId !== "string" ||
+              !UUID.test(conversationId)
+            ) {
+              return erro("telegram_satisfaction_ingest_result_invalid");
+            }
+
+            const satisfactionReply = await deps.rpc("fn_telegram_satisfaction_claimed", {
+              p_event_id: event.id,
+              p_claim_token: claimToken,
+              p_organization_id: event.organization_id,
+              p_archive_id: archiveId,
+              p_channel_session_id: sessionId,
+              p_message_id: messageId,
+              p_contact_id: contactId,
+              p_conversation_id: conversationId,
+              p_note: note,
+            });
+            if (!rpcOk(satisfactionReply, ["captured", "already_captured", "not_captured"])) {
+              return erro("telegram_satisfaction_rpc_failed");
+            }
+            if (
+              ["captured", "already_captured"].includes(
+                (satisfactionReply.data as Record<string, unknown>).status as string,
+              )
+            ) {
+              return { consumer_key: "telegram-claimed-ingest", status: "ok" };
+            }
+          }
+
+          // A recusa (“não tenho interesse”) precede o corte pessoal no fluxo
+          // canônico. Só o ramo de adiamento está cercado acima; não permitir
+          // que contato pessoal esconda essa fronteira ainda incompleta.
+          if (classificarSemInteresse(message.text) === "recusa") {
+            return erro("telegram_prospecting_refusal_pipeline_incomplete");
+          }
+
+          const result = reply.data as Record<string, unknown>;
+          const contactId = result.contact_id;
+          if (typeof contactId !== "string" || !UUID.test(contactId)) {
+            return erro("telegram_personal_contact_ingest_result_invalid");
+          }
+          let isPersonal: boolean;
+          try {
+            isPersonal = await deps.isPersonalContact({
+              organizationId: event.organization_id,
+              contactId,
+            });
+          } catch {
+            return erro("telegram_personal_contact_lookup_failed");
+          }
+          if (isPersonal) return { consumer_key: "telegram-claimed-ingest", status: "ok" };
+        }
+
+        // A mensagem já pode ter sido persistida pela RPC, mas os efeitos
+        // comerciais claim-aware ainda não foram compostos: pessoal/módulo,
+        // origem, lead, campanha, follow-up, menu, despacho e drenagem. Não
+        // confirmar uma mensagem comum como concluída até que essa cadeia
+        // esteja implementada; o replay retomará a partir do INSERT idempotente.
+        return erro("telegram_post_entry_pipeline_incomplete");
+      } catch {
+        return erro("telegram_claimed_rpc_unavailable");
+      }
+    },
+  };
+}
