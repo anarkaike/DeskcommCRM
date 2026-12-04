@@ -165,6 +165,16 @@ describe("a sétima cópia não nasce", () => {
         "nome do ROBÔ no Telegram (channel_sessions.display_name), não de contato: o cartão do canal mostra com quem a instalação fala, não a quem ela escreve",
     },
     {
+      arquivo: "app/api/v1/channels/telegram/route.ts",
+      trecho: 'display_name: connection.display_name ?? "Telegram bot",',
+      motivo: "nome do BOT Telegram na conexão do provider; não é nome de contato nem rótulo exibido para pessoa atendida",
+    },
+    {
+      arquivo: "lib/channels/telegram/connection-admin.ts",
+      trecho: "display_name: bot.display_name ?? displayName,",
+      motivo: "nome do BOT obtido do cadastro ou perfil do Telegram; não é nome de contato",
+    },
+    {
       arquivo: "app/app/prospecting/_client.tsx",
       trecho: "{c.display_name ?? c.phone_number ?? c.id}",
       motivo: "rótulo do CANAL na lista de conexões (channel_sessions), não de contato",
