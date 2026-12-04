@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { Buffer } from "node:buffer";
 import { describe, expect, it } from "vitest";
 
 import { sql } from "./gov-helpers";
@@ -202,6 +203,21 @@ function applyProspectingRefusal(
   return sql(`select public.fn_telegram_prospecting_refusal_claimed(
     '${f.eventId}', '${token}', '${f.organizationId}', '${f.archiveId}', '${f.sessionId}',
     '${messageId}', '${contactId}', '${conversationId}'
+  )::text`);
+}
+
+function applyPageOrigin(
+  f: ReturnType<typeof fixture>,
+  token: string,
+  messageId: string,
+  contactId: string,
+  conversationId: string,
+  organizationId = f.organizationId,
+  archiveId = f.archiveId,
+): string {
+  return sql(`select public.fn_telegram_origin_claimed(
+    '${f.eventId}', '${token}', '${organizationId}', '${archiveId}', '${f.sessionId}',
+    '${contactId}', '${conversationId}', '${messageId}'
   )::text`);
 }
 
@@ -741,5 +757,349 @@ describe("Telegram P05.1: cada write core exige o claim vigente", () => {
       from public.webhook_events_log where id='${f.archiveId}'`),
     ).toBe(before);
     expect(settle(f, f.tokenB)).toBe("1");
+  });
+
+  it("aplica marcador de página uma vez, exige a claim vigente e valida receipt no replay", () => {
+    const marker = Buffer.from(JSON.stringify({ utm_source: "site", fbclid: "click-123" })).toString(
+      "base64url",
+    );
+    const f = fixture({ text: `Olá [dk1:${marker}]` });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    expect(
+      sql(`select convert_from(decode(
+        translate((regexp_match('${f.text}', E'\\\\[dk1:([A-Za-z0-9_-]+)\\\\]'))[1], '-_', '+/')
+          || repeat('=', (4 - length((regexp_match('${f.text}', E'\\\\[dk1:([A-Za-z0-9_-]+)\\\\]'))[1]) % 4) % 4),
+        'base64'), 'UTF8')`),
+    ).toBe(JSON.stringify({ utm_source: "site", fbclid: "click-123" }));
+    const first = JSON.parse(
+      applyPageOrigin(f, f.tokenA, ingested.message_id, ingested.contact_id, ingested.conversation_id),
+    );
+    expect(first).toMatchObject({ status: "applied", source_kind: "marker", replayed: false });
+    const snapshot = () =>
+      JSON.parse(
+        sql(`select json_build_object(
+          'contact', (select json_build_object('source', source, 'source_metadata', source_metadata)
+            from public.contacts where id='${ingested.contact_id}' and organization_id='${f.organizationId}'),
+          'receipts', (select count(*) from public.telegram_origin_receipts
+            where organization_id='${f.organizationId}' and event_id='${f.eventId}')
+        )::text`),
+      );
+    const afterApply = snapshot();
+    expect(afterApply.contact.source).toBe("site");
+    expect(afterApply.contact.source_metadata).toMatchObject({
+      ad_platform: "site",
+      utm_source: "site",
+      fbclid: "click-123",
+      fbc: expect.stringMatching(/^fb\.1\.[0-9]+\.click-123$/),
+    });
+
+    sql(`update public.event_log set claim_token='${f.tokenB}', updated_at=now()
+      where id='${f.eventId}' and organization_id='${f.organizationId}'
+        and status='processing' and claim_token='${f.tokenA}'`);
+    expect(() => applyPageOrigin(f, f.tokenA, ingested.message_id, ingested.contact_id, ingested.conversation_id)).toThrow(
+      /event_log_claim_lost/,
+    );
+    expect(snapshot()).toEqual(afterApply);
+    expect(
+      JSON.parse(
+        applyPageOrigin(f, f.tokenB, ingested.message_id, ingested.contact_id, ingested.conversation_id),
+      ),
+    ).toMatchObject({ status: "applied", source_kind: "marker", replayed: true });
+    expect(snapshot()).toEqual(afterApply);
+    expect(settle(f, f.tokenB)).toBe("1");
+  });
+
+  it("transfere ref e reverte a inferência do contato e dos leads na mesma claim", () => {
+    const ref = "K7M2P9";
+    const f = fixture({ text: `Olá [ref:${ref}]` });
+    const linkId = randomUUID();
+    const clickId = randomUUID();
+    sql(`
+      select public.fn_upsert_telegram_contact(
+        '${f.organizationId}', 'telegram:${f.botId}:77', 'Contato deduzido'
+      );
+    `);
+    const resolvedOldContactId = sql(`select id::text from public.contacts
+      where organization_id='${f.organizationId}'
+        and social_identity='telegram:${f.botId}:77'`).trim();
+    if (!resolvedOldContactId) throw new Error("telegram_origin_fixture_old_contact_missing");
+    const lead = createLeadFixture(f, resolvedOldContactId);
+    const inferred = JSON.stringify({
+      ad_platform: "site",
+      ad_source_id: null,
+      origem: "site",
+      origem_capturada_em: "2026-12-04T12:00:00.000Z",
+      origem_inferida_por: "horario",
+      origem_inferida_source_anterior: "referral",
+      utm_source: "campaign",
+      utm_campaign: "old",
+    }).replaceAll("'", "''");
+    sql(`
+      update public.contacts set source='site', source_metadata='${inferred}'::jsonb
+       where id='${resolvedOldContactId}' and organization_id='${f.organizationId}';
+      update public.crm_leads set source='site', source_metadata='${inferred}'::jsonb, tags=array['Site','Keep']
+       where id='${lead.leadId}' and organization_id='${f.organizationId}';
+      insert into public.ad_tracking_links (
+        id, organization_id, name, whatsapp_e164, message_template, use_case, utm
+      ) values (
+        '${linkId}', '${f.organizationId}', 'Telegram origin fixture', '+15551234567',
+        'Olá [ref:{token}]', 'site', '{"utm_source":"campaign","utm_campaign":"proved"}'::jsonb
+      );
+      insert into public.meta_ads_click_refs (
+        id, organization_id, token, utm, contact_id, tracking_link_id, created_at
+      ) values (
+        '${clickId}', '${f.organizationId}', '${ref}',
+        '{"utm_source":"campaign","utm_campaign":"proved"}'::jsonb,
+        '${resolvedOldContactId}', '${linkId}', now() - interval '1 minute'
+      );
+    `);
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    const applied = JSON.parse(
+      applyPageOrigin(f, f.tokenA, ingested.message_id, ingested.contact_id, ingested.conversation_id),
+    );
+    expect(applied).toMatchObject({ status: "applied", source_kind: "ref", reverted_contact_id: resolvedOldContactId });
+    const snapshot = () =>
+      JSON.parse(
+        sql(`select json_build_object(
+          'click', (select json_build_object('contact_id', contact_id, 'matched_at', matched_at)
+            from public.meta_ads_click_refs where id='${clickId}' and organization_id='${f.organizationId}'),
+          'old_contact', (select json_build_object('source', source, 'source_metadata', source_metadata)
+            from public.contacts where id='${resolvedOldContactId}' and organization_id='${f.organizationId}'),
+          'lead', (select json_build_object('source', source, 'source_metadata', source_metadata, 'tags', tags)
+            from public.crm_leads where id='${lead.leadId}' and organization_id='${f.organizationId}'),
+          'new_contact', (select json_build_object('source', source, 'source_metadata', source_metadata)
+            from public.contacts where id='${ingested.contact_id}' and organization_id='${f.organizationId}'),
+          'receipts', (select count(*) from public.telegram_origin_receipts
+            where organization_id='${f.organizationId}' and event_id='${f.eventId}')
+        )::text`),
+      );
+    const afterApply = snapshot();
+    expect(afterApply.click.contact_id).toBe(ingested.contact_id);
+    expect(afterApply.click.matched_at).toBeTruthy();
+    expect(afterApply.old_contact).toMatchObject({ source: "referral" });
+    expect(afterApply.old_contact.source_metadata).not.toHaveProperty("ad_platform");
+    expect(afterApply.lead).toMatchObject({ source: "referral", tags: ["Keep"] });
+    expect(afterApply.lead.source_metadata).not.toHaveProperty("origem_inferida_por");
+    expect(afterApply.new_contact.source_metadata).toMatchObject({
+      ad_platform: "site",
+      utm_campaign: "proved",
+    });
+
+    sql(`update public.event_log set claim_token='${f.tokenB}', updated_at=now()
+      where id='${f.eventId}' and organization_id='${f.organizationId}'
+        and status='processing' and claim_token='${f.tokenA}'`);
+    expect(() => applyPageOrigin(f, f.tokenA, ingested.message_id, ingested.contact_id, ingested.conversation_id)).toThrow(
+      /event_log_claim_lost/,
+    );
+    expect(snapshot()).toEqual(afterApply);
+    expect(
+      JSON.parse(
+        applyPageOrigin(f, f.tokenB, ingested.message_id, ingested.contact_id, ingested.conversation_id),
+      ),
+    ).toMatchObject({ status: "applied", source_kind: "ref", replayed: true });
+    expect(snapshot()).toEqual(afterApply);
+    expect(settle(f, f.tokenB)).toBe("1");
+  });
+
+  it("infere por horário só com a opção ligada, sem fbc e sem consumir o ref", () => {
+    const f = fixture();
+    const linkId = randomUUID();
+    const clickId = randomUUID();
+    sql(`
+      update public.organizations set settings = coalesce(settings, '{}'::jsonb)
+        || '{"conversions":{"site_origin_by_click_time":true}}'::jsonb
+       where id='${f.organizationId}';
+      insert into public.ad_tracking_links (
+        id, organization_id, name, whatsapp_e164, message_template, use_case, utm
+      ) values (
+        '${linkId}', '${f.organizationId}', 'Telegram time fixture', '+15551234567',
+        'Olá', 'site', '{"utm_source":"site","utm_campaign":"time"}'::jsonb
+      );
+      insert into public.meta_ads_click_refs (
+        id, organization_id, token, utm, tracking_link_id, created_at
+      ) values (
+        '${clickId}', '${f.organizationId}', 'M8N3P7',
+        '{"utm_source":"site","utm_campaign":"time"}'::jsonb,
+        '${linkId}', now() - interval '1 minute'
+      );
+    `);
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    const inferred = JSON.parse(
+      applyPageOrigin(f, f.tokenA, ingested.message_id, ingested.contact_id, ingested.conversation_id),
+    );
+    expect(inferred).toMatchObject({ status: "applied", source_kind: "click_time" });
+    const data = JSON.parse(
+      sql(`select json_build_object(
+        'contact', (select json_build_object('source', source, 'source_metadata', source_metadata)
+          from public.contacts where id='${ingested.contact_id}' and organization_id='${f.organizationId}'),
+        'click', (select json_build_object('contact_id', contact_id, 'matched_at', matched_at)
+          from public.meta_ads_click_refs where id='${clickId}' and organization_id='${f.organizationId}')
+      )::text`),
+    );
+    expect(data.contact).toMatchObject({
+      source: "site",
+      source_metadata: {
+        ad_platform: "site",
+        origem_inferida_por: "horario",
+        utm_campaign: "time",
+      },
+    });
+    expect(data.contact.source_metadata).not.toHaveProperty("fbc");
+    expect(data.click).toMatchObject({ contact_id: ingested.contact_id, matched_at: null });
+    expect(settle(f, f.tokenA)).toBe("1");
+  });
+
+  it("reserva o clique mais recente e atribui site quando a interseção UTM do horário é vazia", () => {
+    const f = fixture();
+    const linkId = randomUUID();
+    const olderClickId = randomUUID();
+    const newestClickId = randomUUID();
+    sql(`
+      update public.organizations set settings = coalesce(settings, '{}'::jsonb)
+        || '{"conversions":{"site_origin_by_click_time":true}}'::jsonb
+       where id='${f.organizationId}';
+      insert into public.ad_tracking_links (
+        id, organization_id, name, whatsapp_e164, message_template, use_case
+      ) values (
+        '${linkId}', '${f.organizationId}', 'Telegram empty intersection fixture', '+15551234567',
+        'Olá', 'site'
+      );
+      insert into public.meta_ads_click_refs (
+        id, organization_id, token, utm, tracking_link_id, created_at
+      ) values
+        ('${olderClickId}', '${f.organizationId}', 'M8N3P7', '{"utm_source":"older"}'::jsonb,
+         '${linkId}', now() - interval '2 minutes'),
+        ('${newestClickId}', '${f.organizationId}', 'P7M3N8', '{"utm_campaign":"newest"}'::jsonb,
+         '${linkId}', now() - interval '1 minute');
+    `);
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    const inferred = JSON.parse(
+      applyPageOrigin(f, f.tokenA, ingested.message_id, ingested.contact_id, ingested.conversation_id),
+    );
+    expect(inferred).toMatchObject({ status: "applied", source_kind: "click_time", utm: {} });
+    const data = JSON.parse(
+      sql(`select json_build_object(
+        'contact', (select json_build_object('source', source, 'source_metadata', source_metadata)
+          from public.contacts where id='${ingested.contact_id}' and organization_id='${f.organizationId}'),
+        'clicks', (select json_agg(json_build_object('id', id, 'contact_id', contact_id, 'matched_at', matched_at)
+          order by created_at) from public.meta_ads_click_refs
+          where id in ('${olderClickId}', '${newestClickId}') and organization_id='${f.organizationId}')
+      )::text`),
+    );
+    expect(data.contact).toMatchObject({
+      source: "site",
+      source_metadata: { ad_platform: "site", origem_inferida_por: "horario" },
+    });
+    expect(data.contact.source_metadata).not.toHaveProperty("utm_source");
+    expect(data.contact.source_metadata).not.toHaveProperty("utm_campaign");
+    expect(data.clicks).toEqual([
+      { id: olderClickId, contact_id: null, matched_at: null },
+      { id: newestClickId, contact_id: ingested.contact_id, matched_at: null },
+    ]);
+    expect(settle(f, f.tokenA)).toBe("1");
+  });
+
+  it.each(["", "sem número"]) (
+    "trata valor telefônico %j sem dígitos como desconhecido na inferência temporal",
+    (sessionPhone) => {
+      const f = fixture();
+      const linkId = randomUUID();
+      const clickId = randomUUID();
+      const phoneSql = sessionPhone.replaceAll("'", "''");
+      expect(
+        sql(`select nullif(regexp_replace(coalesce('${phoneSql}', ''), '[^0-9]', '', 'g'), '') is null`),
+      ).toBe("t");
+      sql(`
+        update public.organizations set settings = coalesce(settings, '{}'::jsonb)
+          || '{"conversions":{"site_origin_by_click_time":true}}'::jsonb
+         where id='${f.organizationId}';
+        insert into public.ad_tracking_links (
+          id, organization_id, name, whatsapp_e164, message_template, use_case
+        ) values (
+          '${linkId}', '${f.organizationId}', 'Telegram unknown phone fixture', '+15551234567',
+          'Olá', 'site'
+        );
+        insert into public.meta_ads_click_refs (
+          id, organization_id, token, utm, tracking_link_id, created_at
+        ) values (
+          '${clickId}', '${f.organizationId}', 'M8N3P7',
+          '{"utm_source":"site","utm_campaign":"unknown-phone"}'::jsonb,
+          '${linkId}', now() - interval '1 minute'
+        );
+      `);
+      const ingested = JSON.parse(ingest(f, f.tokenA));
+      expect(
+        JSON.parse(
+          applyPageOrigin(f, f.tokenA, ingested.message_id, ingested.contact_id, ingested.conversation_id),
+        ),
+      ).toMatchObject({ status: "applied", source_kind: "click_time" });
+      expect(
+        sql(`select contact_id::text from public.meta_ads_click_refs
+          where id='${clickId}' and organization_id='${f.organizationId}'`),
+      ).toBe(ingested.contact_id);
+      expect(settle(f, f.tokenA)).toBe("1");
+    },
+  );
+
+  it("recusa tenant/arquivo divergentes sem receipt e mensagem fora de ordem sem escrita", () => {
+    const f = fixture({ text: "marcador ausente" });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    const snapshot = () =>
+      JSON.parse(
+        sql(`select json_build_object(
+          'contact', (select json_build_object('source', source, 'source_metadata', source_metadata)
+            from public.contacts where id='${ingested.contact_id}' and organization_id='${f.organizationId}'),
+          'receipts', (select count(*) from public.telegram_origin_receipts
+            where organization_id='${f.organizationId}' and event_id='${f.eventId}'),
+          'clicks', (select count(*) from public.meta_ads_click_refs
+            where organization_id='${f.organizationId}' and contact_id='${ingested.contact_id}')
+        )::text`),
+      );
+    const beforeMismatch = snapshot();
+    expect(() =>
+      applyPageOrigin(
+        f, f.tokenA, ingested.message_id, ingested.contact_id, ingested.conversation_id,
+        randomUUID(), f.archiveId,
+      ),
+    ).toThrow(/event_log_claim_lost/);
+    expect(() =>
+      applyPageOrigin(
+        f, f.tokenA, ingested.message_id, ingested.contact_id, ingested.conversation_id,
+        f.organizationId, randomUUID(),
+      ),
+    ).toThrow(/telegram_origin_event_scope_mismatch/);
+    expect(snapshot()).toEqual(beforeMismatch);
+
+    sql(`insert into public.messages (
+      id, organization_id, conversation_id, contact_id, channel_session_id, external_id,
+      direction, sent_via, status, type, body, metadata, sent_at
+    ) select '00000000-0000-0000-0000-000000000001', organization_id, conversation_id, contact_id,
+      channel_session_id,
+      external_id || ':earlier', direction, sent_via, status, type, 'mensagem anterior',
+      metadata, sent_at - interval '1 second'
+      from public.messages where id='${ingested.message_id}' and organization_id='${f.organizationId}'`);
+    const beforeOutOfOrder = snapshot();
+    expect(
+      JSON.parse(
+        applyPageOrigin(f, f.tokenA, ingested.message_id, ingested.contact_id, ingested.conversation_id),
+      ),
+    ).toMatchObject({ status: "not_first_inbound", replayed: false });
+    expect(snapshot()).toEqual(beforeOutOfOrder);
+
+    sql(`update public.messages prior set
+      sent_at = current_message.sent_at,
+      created_at = current_message.created_at
+      from public.messages current_message
+      where prior.id='00000000-0000-0000-0000-000000000001'
+        and current_message.id='${ingested.message_id}'
+        and prior.organization_id='${f.organizationId}'
+        and current_message.organization_id='${f.organizationId}'`);
+    expect(
+      JSON.parse(
+        applyPageOrigin(f, f.tokenA, ingested.message_id, ingested.contact_id, ingested.conversation_id),
+      ),
+    ).toMatchObject({ status: "not_first_inbound", replayed: false });
+    expect(snapshot()).toEqual(beforeOutOfOrder);
+    expect(settle(f, f.tokenA)).toBe("1");
   });
 });
