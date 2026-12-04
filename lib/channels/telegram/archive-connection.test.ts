@@ -6,6 +6,7 @@ const h = vi.hoisted(() => ({
   reserve: vi.fn(),
   finish: vi.fn(),
   deactivate: vi.fn(),
+  closePausedNotice: vi.fn(),
   updates: [] as Array<Record<string, unknown>>,
   from: vi.fn(),
 }));
@@ -13,6 +14,9 @@ const h = vi.hoisted(() => ({
 vi.mock("@/lib/channels", () => ({
   CHANNEL_CONNECTIONS: { get: vi.fn(() => ({ provider: "telegram" })) },
   createConnectionLifecycle: vi.fn(() => ({ deactivate: h.deactivate })),
+}));
+vi.mock("@/lib/channels/central-de-pausa", () => ({
+  fecharAvisoDePausaDoCanalArquivado: (...args: unknown[]) => h.closePausedNotice(...args),
 }));
 vi.mock("@/lib/channels/telegram/reservation", async (original) => ({
   ...(await original<Record<string, unknown>>()),
@@ -52,6 +56,7 @@ describe("archiveTelegramConnection", () => {
     h.decrypt.mockResolvedValue("synthetic-token");
     h.encrypt.mockResolvedValue("rotated-secret-ciphertext");
     h.finish.mockResolvedValue(undefined);
+    h.closePausedNotice.mockResolvedValue("resolvido");
     h.reserve.mockResolvedValue({ finish: h.finish });
     h.deactivate.mockResolvedValue({ allowed: true, nextStatus: "deleted" });
     h.from.mockImplementation((table: string) => {
@@ -94,6 +99,10 @@ describe("archiveTelegramConnection", () => {
       metadata: { telegram: { integration_mode: "managed", token_last4: "----" } },
     });
     expect(h.finish).toHaveBeenCalledWith("succeeded");
+    expect(h.closePausedNotice).toHaveBeenCalledWith(input.admin, {
+      id: input.connection.id,
+      organization_id: input.organizationId,
+    });
   });
 
   it("fails closed when reservation fails instead of archiving during a concurrent operation", async () => {

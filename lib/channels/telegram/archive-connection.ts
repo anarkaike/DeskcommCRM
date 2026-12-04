@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 import { CHANNEL_CONNECTIONS, createConnectionLifecycle } from "@/lib/channels";
+import { fecharAvisoDePausaDoCanalArquivado } from "@/lib/channels/central-de-pausa";
 import { legacyTelegramStatusFromSession } from "@/lib/channels/telegram/connection-admin";
 import {
   reserveTelegramConnection,
@@ -183,6 +184,13 @@ export async function archiveTelegramConnection(
       message: "O webhook foi tratado, mas o CRM não conseguiu registrar o arquivamento do bot.",
     };
   }
+
+  // Archiving removes the channel from the active pause scan. Close its open
+  // operational notice after the durable archive, using the shared lifecycle.
+  await fecharAvisoDePausaDoCanalArquivado(admin, {
+    id: connection.id,
+    organization_id: organizationId,
+  });
 
   let reservationFinishCode: string | null = null;
   if (reservation) {
