@@ -78,6 +78,16 @@ export interface TelegramClaimHandlerDependencies {
     conversationId: string;
     text: string;
   }): Promise<void>;
+  refuseProspecting(input: {
+    organizationId: string;
+    eventId: string;
+    claimToken: string;
+    archiveId: string;
+    channelSessionId: string;
+    messageId: string;
+    contactId: string;
+    conversationId: string;
+  }): Promise<"aplicada" | "fora_do_escopo">;
   rpc(
     name: "fn_telegram_ignore_claimed",
     args: {
@@ -414,11 +424,42 @@ export function createTelegramClaimHandler(deps: TelegramClaimHandlerDependencie
             }
           }
 
-          // A recusa (“não tenho interesse”) precede o corte pessoal no fluxo
-          // canônico. Só o ramo de adiamento está cercado acima; não permitir
-          // que contato pessoal esconda essa fronteira ainda incompleta.
           if (classificarSemInteresse(message.text) === "recusa") {
-            return erro("telegram_prospecting_refusal_pipeline_incomplete");
+            const result = reply.data as Record<string, unknown>;
+            const messageId = result.message_id;
+            const contactId = result.contact_id;
+            const conversationId = result.conversation_id;
+            if (
+              typeof messageId !== "string" ||
+              !UUID.test(messageId) ||
+              typeof contactId !== "string" ||
+              !UUID.test(contactId) ||
+              typeof conversationId !== "string" ||
+              !UUID.test(conversationId)
+            ) {
+              return erro("telegram_prospecting_refusal_ingest_result_invalid");
+            }
+            let refusal: "aplicada" | "fora_do_escopo";
+            try {
+              refusal = await deps.refuseProspecting({
+                organizationId: event.organization_id,
+                eventId: event.id,
+                claimToken,
+                archiveId,
+                channelSessionId: sessionId,
+                messageId,
+                contactId,
+                conversationId,
+              });
+            } catch {
+              return erro("telegram_prospecting_refusal_rpc_failed");
+            }
+            if (refusal === "aplicada") {
+              return { consumer_key: "telegram-claimed-ingest", status: "ok" };
+            }
+            if (refusal !== "fora_do_escopo") {
+              return erro("telegram_prospecting_refusal_result_invalid");
+            }
           }
 
           const result = reply.data as Record<string, unknown>;

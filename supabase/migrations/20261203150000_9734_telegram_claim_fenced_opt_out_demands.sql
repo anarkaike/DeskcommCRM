@@ -1,7 +1,5 @@
 -- manifest: Closes open customer demands from Telegram STOP under the source event claim, through the canonical fn_demanda_encerrar contract.
 
-begin;
-
 create unique index if not exists api_audit_telegram_demand_closed_event_unique
   on public.api_audit_log (
     organization_id,
@@ -199,5 +197,3 @@ comment on function public.fn_telegram_opt_out_demands_claimed(
   'Closes Telegram STOP demands under the source event claim, delegating state and activity to fn_demanda_encerrar and writing an idempotent event-scoped audit. CRM lead closures remain a separate fenced effect.';
 
 notify pgrst, 'reload schema';
-
-commit;

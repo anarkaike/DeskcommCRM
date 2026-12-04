@@ -1,7 +1,5 @@
 -- manifest: Persists a recoverable Telegram STOP lead closure plan and finalizes recurrence, timeline, and audit under the current claim.
 
-begin;
-
 create table if not exists public.telegram_opt_out_lead_closures (
   id uuid primary key default gen_random_uuid(),
   organization_id uuid not null,
@@ -447,5 +445,3 @@ comment on function public.fn_telegram_opt_out_lead_closures_claimed(uuid, uuid,
   'Lists pending minimal Telegram STOP lead closure receipts under the current event claim for deterministic replay.';
 
 notify pgrst, 'reload schema';
-
-commit;

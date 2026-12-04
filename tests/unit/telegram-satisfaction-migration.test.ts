@@ -74,16 +74,24 @@ describe("Telegram claim fenced satisfaction migration", () => {
       "-- manifest: Captures Telegram satisfaction replies and their close effects atomically under the current event claim.";
     expect(baseline).toContain(marker);
     const start = baseline.indexOf(marker);
-    const end = baseline.indexOf("-- ---- VARREDURA anon:", start);
-    expect(end, "the final anon permission scan must follow the Telegram baseline fragment").toBeGreaterThan(start);
+    const end = baseline.indexOf(
+      "-- ---- Recusa de prospecção Telegram (migration 9738) ----",
+      start,
+    );
+    expect(
+      end,
+      "the final anon permission scan must follow the Telegram baseline fragment",
+    ).toBeGreaterThan(start);
     const fragment = baseline.slice(start, end);
     expect(fragment).toContain(
       "create or replace function public.fn_telegram_satisfaction_claimed",
     );
     expect(fragment).not.toMatch(/^begin;\s*$/m);
     expect(fragment).not.toMatch(/^commit;\s*$/m);
-    expect(migration.replace(/^begin;\s*/m, "").replace(/^commit;\s*/m, "")).toContain(
-      fragment.slice(fragment.indexOf(marker) + marker.length).trim(),
+    expect(migration).not.toMatch(/^begin;\s*$/m);
+    expect(migration).not.toMatch(/^commit;\s*$/m);
+    expect(fragment.slice(fragment.indexOf(marker) + marker.length).trim()).toBe(
+      migration.replace(/^-- manifest:.*\n\n/, "").trim(),
     );
   });
 });

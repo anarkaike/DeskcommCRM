@@ -192,6 +192,64 @@ function applyOptOutLeadEffects(
   )::text`);
 }
 
+function applyProspectingRefusal(
+  f: ReturnType<typeof fixture>,
+  token: string,
+  messageId: string,
+  contactId: string,
+  conversationId: string,
+): string {
+  return sql(`select public.fn_telegram_prospecting_refusal_claimed(
+    '${f.eventId}', '${token}', '${f.organizationId}', '${f.archiveId}', '${f.sessionId}',
+    '${messageId}', '${contactId}', '${conversationId}'
+  )::text`);
+}
+
+function closeProspectingLead(
+  f: ReturnType<typeof fixture>,
+  token: string,
+  messageId: string,
+  contactId: string,
+  conversationId: string,
+  lead: ReturnType<typeof createLeadFixture>,
+): string {
+  return sql(`select public.fn_telegram_prospecting_refusal_lead_claimed(
+    '${f.eventId}', '${token}', '${f.organizationId}', '${f.archiveId}', '${f.sessionId}',
+    '${messageId}', '${contactId}', '${conversationId}', '${lead.leadId}',
+    '${lead.sourceStageId}', '${String(lead.expectedUpdatedAt).replaceAll("'", "''")}',
+    '${lead.lostStageId}', -1, 'other'
+  )::text`);
+}
+
+function pendingProspectingClosures(f: ReturnType<typeof fixture>, token: string): string {
+  return sql(`select public.fn_telegram_prospecting_refusal_lead_closures_claimed(
+    '${f.eventId}', '${token}', '${f.organizationId}', null
+  )::text`);
+}
+
+function applyProspectingLeadEffects(
+  f: ReturnType<typeof fixture>,
+  token: string,
+  closureId: string,
+): string {
+  return sql(`select public.fn_telegram_prospecting_refusal_lead_effects_claimed(
+    '${f.eventId}', '${token}', '${f.organizationId}', '${closureId}'
+  )::text`);
+}
+
+function cancelProspectingFollowups(
+  f: ReturnType<typeof fixture>,
+  token: string,
+  messageId: string,
+  contactId: string,
+  conversationId: string,
+): string {
+  return sql(`select public.fn_telegram_prospecting_refusal_followups_claimed(
+    '${f.eventId}', '${token}', '${f.organizationId}', '${f.archiveId}', '${f.sessionId}',
+    '${messageId}', '${contactId}', '${conversationId}'
+  )::text`);
+}
+
 function ignore(f: ReturnType<typeof fixture>, token: string): string {
   return sql(`select public.fn_telegram_ignore_claimed(
     '${f.eventId}', '${token}', '${f.organizationId}', '${f.archiveId}', '${f.sessionId}'
@@ -445,6 +503,178 @@ describe("Telegram P05.1: cada write core exige o claim vigente", () => {
     );
     expect(snapshot()).toEqual(afterEffects);
     expect(settle(f, f.tokenB)).toBe("1");
+  });
+
+  it("aplica recusa de marketing elegível sob claim, preserva consentimentos e retoma o lead", () => {
+    const f = fixture({ text: "não tenho interesse" });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    expect(ingested).toMatchObject({ status: "ingested" });
+    const campaignId = randomUUID();
+    sql(`update public.conversations
+      set metadata = metadata || jsonb_build_object('prospecting_campaign_id', '${campaignId}')
+      where id='${ingested.conversation_id}' and organization_id='${f.organizationId}'`);
+    const lead = createLeadFixture(f, ingested.contact_id);
+    sql(`update public.crm_leads set source='prospecting'
+      where id='${lead.leadId}' and organization_id='${f.organizationId}'`);
+    lead.expectedUpdatedAt = sql(`select updated_at::text from public.crm_leads
+      where id='${lead.leadId}' and organization_id='${f.organizationId}'`).trim();
+
+    const consentSnapshot = () =>
+      JSON.parse(
+        sql(`select json_build_object(
+        'consent', consent,
+        'audits', (select count(*) from public.api_audit_log
+          where organization_id='${f.organizationId}' and resource_id='${ingested.contact_id}'
+            and action='lgpd.consent_changed' and metadata->>'telegram_event_id'='${f.eventId}')
+      )::text from public.contacts where id='${ingested.contact_id}' and organization_id='${f.organizationId}'`),
+      );
+    const before = consentSnapshot();
+
+    sql(`update public.event_log set claim_token='${f.tokenB}', updated_at=now()
+      where id='${f.eventId}' and organization_id='${f.organizationId}'
+        and status='processing' and claim_token='${f.tokenA}'`);
+    expect(() =>
+      applyProspectingRefusal(
+        f,
+        f.tokenA,
+        ingested.message_id,
+        ingested.contact_id,
+        ingested.conversation_id,
+      ),
+    ).toThrow(/event_log_claim_lost/);
+    expect(consentSnapshot()).toEqual(before);
+
+    expect(
+      JSON.parse(
+        applyProspectingRefusal(
+          f,
+          f.tokenB,
+          ingested.message_id,
+          ingested.contact_id,
+          ingested.conversation_id,
+        ),
+      ),
+    ).toMatchObject({ status: "applied", campaign_id: campaignId });
+    const applied = consentSnapshot();
+    expect(applied.consent.marketing).toMatchObject({
+      granted: false,
+      motivo: "sem_interesse",
+      origem: "conversa_de_prospeccao",
+    });
+    expect(applied.consent.transactional).toEqual(before.consent.transactional);
+    expect(applied.consent.profiling).toEqual(before.consent.profiling);
+    expect(applied.audits).toBe(1);
+    expect(
+      sql(`select metadata::text from public.api_audit_log
+        where organization_id='${f.organizationId}' and resource_id='${ingested.contact_id}'
+          and action='lgpd.consent_changed' and metadata->>'telegram_event_id'='${f.eventId}'`),
+    ).not.toContain("não tenho interesse");
+    expect(
+      JSON.parse(
+        applyProspectingRefusal(
+          f,
+          f.tokenB,
+          ingested.message_id,
+          ingested.contact_id,
+          ingested.conversation_id,
+        ),
+      ),
+    ).toMatchObject({ status: "applied", campaign_id: campaignId });
+    expect(consentSnapshot()).toEqual(applied);
+
+    const closed = JSON.parse(
+      closeProspectingLead(
+        f,
+        f.tokenB,
+        ingested.message_id,
+        ingested.contact_id,
+        ingested.conversation_id,
+        lead,
+      ),
+    );
+    expect(closed).toMatchObject({ status: "closed", effects_completed: false });
+    expect(JSON.parse(pendingProspectingClosures(f, f.tokenB))).toMatchObject([
+      { closure_id: closed.closure_id, lead_id: lead.leadId },
+    ]);
+    expect(JSON.parse(applyProspectingLeadEffects(f, f.tokenB, closed.closure_id))).toEqual({
+      status: "completed",
+    });
+    expect(JSON.parse(applyProspectingLeadEffects(f, f.tokenB, closed.closure_id))).toEqual({
+      status: "already_completed",
+    });
+    expect(
+      sql(`select count(*) from public.crm_lead_activities
+        where organization_id='${f.organizationId}' and lead_id='${lead.leadId}'
+          and type='demand_closed' and metadata->>'telegram_event_id'='${f.eventId}'`),
+    ).toBe("1");
+    expect(
+      sql(`select count(*) from public.api_audit_log
+        where organization_id='${f.organizationId}' and resource_id='${lead.leadId}'
+          and action='lead.lost' and metadata->>'telegram_event_id'='${f.eventId}'`),
+    ).toBe("1");
+    expect(
+      JSON.parse(
+        cancelProspectingFollowups(
+          f,
+          f.tokenB,
+          ingested.message_id,
+          ingested.contact_id,
+          ingested.conversation_id,
+        ),
+      ),
+    ).toMatchObject({ status: "cancelled", count: 0 });
+    expect(() => applyProspectingLeadEffects(f, f.tokenA, closed.closure_id)).toThrow(
+      /event_log_claim_lost/,
+    );
+    expect(settle(f, f.tokenB)).toBe("1");
+  });
+
+  it("não grava consentimento sem marcador da campanha ou sem lead/janela recente", () => {
+    const f = fixture({ text: "não tenho interesse" });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    const before = sql(`select consent::text from public.contacts
+      where id='${ingested.contact_id}' and organization_id='${f.organizationId}'`);
+    const args = (token: string) =>
+      `'${f.eventId}', '${token}', '${f.organizationId}', '${f.archiveId}', '${f.sessionId}', ` +
+      `'${ingested.message_id}', '${ingested.contact_id}', '${ingested.conversation_id}'`;
+
+    expect(
+      JSON.parse(
+        sql(`select public.fn_telegram_prospecting_refusal_claimed(${args(f.tokenA)})::text`),
+      ),
+    ).toEqual({
+      status: "not_applicable",
+    });
+    sql(`update public.conversations
+      set metadata = metadata || jsonb_build_object('prospecting_campaign_id', 123)
+      where id='${ingested.conversation_id}' and organization_id='${f.organizationId}'`);
+    expect(
+      JSON.parse(
+        sql(`select public.fn_telegram_prospecting_refusal_claimed(${args(f.tokenA)})::text`),
+      ),
+    ).toEqual({
+      status: "not_applicable",
+    });
+    sql(`update public.conversations
+      set metadata = metadata || jsonb_build_object('prospecting_campaign_id', '${randomUUID()}')
+      where id='${ingested.conversation_id}' and organization_id='${f.organizationId}'`);
+    expect(
+      JSON.parse(
+        sql(`select public.fn_telegram_prospecting_refusal_claimed(${args(f.tokenA)})::text`),
+      ),
+    ).toEqual({
+      status: "not_applicable",
+    });
+    expect(
+      sql(`select consent::text from public.contacts
+        where id='${ingested.contact_id}' and organization_id='${f.organizationId}'`),
+    ).toBe(before);
+    expect(
+      sql(`select count(*) from public.api_audit_log
+        where organization_id='${f.organizationId}' and resource_id='${ingested.contact_id}'
+          and action='lgpd.consent_changed' and metadata->>'telegram_event_id'='${f.eventId}'`),
+    ).toBe("0");
+    expect(settle(f, f.tokenA)).toBe("1");
   });
 
   it("retoma decisão ignored sob B e não aceita settle obsoleto de A", () => {

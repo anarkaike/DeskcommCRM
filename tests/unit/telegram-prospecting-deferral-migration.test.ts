@@ -76,10 +76,9 @@ describe("Telegram prospecting deferral migration", () => {
     expect(fragment).toContain("primary key (organization_id, event_id)");
     expect(fragment).not.toMatch(/^begin;\s*$/m);
     expect(fragment).not.toMatch(/^commit;\s*$/m);
-    const migrationBody = fragmentoDoManifest(migration, marker)
-      .replace(/^begin;\s*/m, "")
-      .replace(/^commit;\s*/m, "")
-      .trim();
+    expect(migration).not.toMatch(/^begin;\s*$/m);
+    expect(migration).not.toMatch(/^commit;\s*$/m);
+    const migrationBody = fragmentoDoManifest(migration, marker).trim();
     expect(migrationBody).toBe(fragment);
   });
 });

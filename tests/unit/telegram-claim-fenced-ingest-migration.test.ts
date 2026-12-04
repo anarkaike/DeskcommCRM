@@ -18,6 +18,11 @@ const optOutLeadMigrationPath =
 const optOutLeadMigration = existsSync(optOutLeadMigrationPath)
   ? readFileSync(optOutLeadMigrationPath, "utf8")
   : "";
+const prospectingRefusalMigrationPath =
+  "supabase/migrations/20261204140000_9738_telegram_claim_fenced_prospecting_refusal.sql";
+const prospectingRefusalMigration = existsSync(prospectingRefusalMigrationPath)
+  ? readFileSync(prospectingRefusalMigrationPath, "utf8")
+  : "";
 const baseline = readFileSync("supabase/baseline.sql", "utf8");
 
 describe("Telegram ingestion fenced by the event claim", () => {
@@ -79,7 +84,9 @@ describe("Telegram ingestion fenced by the event claim", () => {
     expect(core).toMatch(/fn_upsert_telegram_conversation/);
     expect(core).toMatch(/insert into public\.messages/);
     expect(core).toMatch(/fn_mark_conversation_message/);
-    expect(core).toMatch(/set constraints\s+public\.messages_org_external_id_unique\s+immediate/);
+    expect(core).toMatch(
+      /set constraints\s+public\.messages_org_session_external_id_unique\s+immediate/,
+    );
     expect(core).toMatch(/set status\s*=\s*'processed'[\s\S]*where id\s*=\s*p_archive_id/);
     expect(core).toMatch(/returns jsonb/);
     expect(migration).toMatch(
@@ -125,6 +132,8 @@ describe("Telegram ingestion fenced by the event claim", () => {
   });
 
   it("installs the same fenced SQL API in the baseline", () => {
+    expect(migration).not.toMatch(/^begin;\s*$/m);
+    expect(migration).not.toMatch(/^commit;\s*$/m);
     const migrationFunctions = migration.slice(
       migration.indexOf("create or replace function public.fn_event_log_assert_claim"),
       migration.indexOf("notify pgrst, 'reload schema';"),
@@ -182,11 +191,9 @@ describe("Telegram ingestion fenced by the event claim", () => {
       "notify pgrst, 'reload schema';".length;
     expect(start).toBeGreaterThanOrEqual(0);
     expect(end).toBeGreaterThan(start);
-    const expectedSql = optOutMigration
-      .replace(/^-- manifest:.*\n\n/, "")
-      .replace(/^begin;\n\n/, "")
-      .replace(/\ncommit;\s*$/, "")
-      .trim();
+    expect(optOutMigration).not.toMatch(/^begin;\s*$/m);
+    expect(optOutMigration).not.toMatch(/^commit;\s*$/m);
+    const expectedSql = optOutMigration.replace(/^-- manifest:.*\n\n/, "").trim();
     expect(baseline.slice(start, end).trim()).toBe(expectedSql);
   });
 
@@ -225,11 +232,9 @@ describe("Telegram ingestion fenced by the event claim", () => {
     const end =
       baseline.indexOf("notify pgrst, 'reload schema';", start) +
       "notify pgrst, 'reload schema';".length;
-    const expectedSql = optOutDemandMigration
-      .replace(/^-- manifest:.*\n\n/, "")
-      .replace(/^begin;\n\n/, "")
-      .replace(/\ncommit;\s*$/, "")
-      .trim();
+    expect(optOutDemandMigration).not.toMatch(/^begin;\s*$/m);
+    expect(optOutDemandMigration).not.toMatch(/^commit;\s*$/m);
+    const expectedSql = optOutDemandMigration.replace(/^-- manifest:.*\n\n/, "").trim();
 
     expect(start).toBeGreaterThanOrEqual(0);
     expect(end).toBeGreaterThan(start);
@@ -270,15 +275,30 @@ describe("Telegram ingestion fenced by the event claim", () => {
     const start = baseline.indexOf(marker);
     const notify = "notify pgrst, 'reload schema';";
     const end = baseline.indexOf(notify, start) + notify.length;
-    const expectedSql = optOutLeadMigration
-      .replace(/^-- manifest:.*\n\n/, "")
-      .replace(/^begin;\n\n/, "")
-      .replace(/\ncommit;\s*$/, "")
-      .trim();
+    expect(optOutLeadMigration).not.toMatch(/^begin;\s*$/m);
+    expect(optOutLeadMigration).not.toMatch(/^commit;\s*$/m);
+    const expectedSql = optOutLeadMigration.replace(/^-- manifest:.*\n\n/, "").trim();
 
     expect(start).toBeGreaterThanOrEqual(0);
     expect(end).toBeGreaterThan(start);
     expect(baseline.slice(start, end).trim()).toBe(expectedSql);
+  });
+
+  it("espelha 9738 sem wrappers, exige marcador string e publica o schema", () => {
+    const marker = "-- ---- Recusa de prospecção Telegram (migration 9738) ----";
+    const start = baseline.indexOf(marker);
+    const end = baseline.indexOf("-- ---- VARREDURA anon:", start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    expect(prospectingRefusalMigration).not.toMatch(/^begin;\s*$/m);
+    expect(prospectingRefusalMigration).not.toMatch(/^commit;\s*$/m);
+    expect(prospectingRefusalMigration).toMatch(
+      /jsonb_typeof\(c\.metadata -> 'prospecting_campaign_id'\) = 'string'/,
+    );
+    expect(prospectingRefusalMigration).toContain("notify pgrst, 'reload schema';");
+    expect(baseline.slice(start + marker.length, end).trim()).toBe(
+      prospectingRefusalMigration.replace(/^-- manifest:.*\n\n/, "").trim(),
+    );
   });
 
   it("fecha updates Telegram sem interesse como ignored sob o mesmo claim", () => {

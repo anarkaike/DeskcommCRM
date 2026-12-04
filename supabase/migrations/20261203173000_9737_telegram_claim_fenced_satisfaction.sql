@@ -1,7 +1,5 @@
 -- manifest: Captures Telegram satisfaction replies and their close effects atomically under the current event claim.
 
-begin;
-
 create table if not exists public.telegram_satisfaction_captures (
   organization_id uuid not null,
   event_id uuid not null,
@@ -273,4 +271,3 @@ comment on function public.fn_telegram_satisfaction_claimed(uuid, uuid, uuid, uu
   'Captures a Telegram satisfaction reply and attempts canonical conversation/demand re-close atomically under the active event claim.';
 
 notify pgrst, 'reload schema';
-commit;

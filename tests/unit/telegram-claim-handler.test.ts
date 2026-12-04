@@ -76,6 +76,7 @@ function dependencies() {
     }),
     closeOptOutLeads: vi.fn().mockResolvedValue(undefined),
     deferProspecting: vi.fn().mockResolvedValue(undefined),
+    refuseProspecting: vi.fn().mockResolvedValue("fora_do_escopo" as const),
   };
 }
 
@@ -148,16 +149,55 @@ describe("handler claim-aware Telegram (inativo até fechar P05.1)", () => {
     });
   });
 
-  it("não deixa a marca pessoal encobrir a recusa ainda sem pipeline fenced", async () => {
+  it("encerra a recusa elegível antes do corte pessoal", async () => {
+    const deps = dependencies();
+    deps.loadAcceptedArchive.mockResolvedValueOnce(
+      acceptedArchive({ rawBody: body.replace('"text":"oi"', '"text":"não tenho interesse"') }),
+    );
+    deps.refuseProspecting.mockResolvedValueOnce("aplicada");
+    deps.isPersonalContact.mockResolvedValueOnce(true);
+
+    expect(await createTelegramClaimHandler(deps).handle(event())).toMatchObject({
+      status: "ok",
+    });
+    expect(deps.refuseProspecting).toHaveBeenCalledWith({
+      organizationId: ORG_ID,
+      eventId: EVENT_ID,
+      claimToken: CLAIM,
+      archiveId: ARCHIVE_ID,
+      channelSessionId: SESSION_ID,
+      messageId: MESSAGE_ROW_ID,
+      contactId: CONTACT_ID,
+      conversationId: CONVERSATION_ID,
+    });
+    expect(deps.isPersonalContact).not.toHaveBeenCalled();
+  });
+
+  it("continua pelo pipeline comum quando a recusa está fora da campanha/janela", async () => {
     const deps = dependencies();
     deps.loadAcceptedArchive.mockResolvedValueOnce(
       acceptedArchive({ rawBody: body.replace('"text":"oi"', '"text":"não tenho interesse"') }),
     );
     deps.isPersonalContact.mockResolvedValueOnce(true);
 
+    expect(await createTelegramClaimHandler(deps).handle(event())).toMatchObject({ status: "ok" });
+    expect(deps.refuseProspecting).toHaveBeenCalledTimes(1);
+    expect(deps.isPersonalContact).toHaveBeenCalledWith({
+      organizationId: ORG_ID,
+      contactId: CONTACT_ID,
+    });
+  });
+
+  it("não avança para contato pessoal se a recusa claim-aware falha", async () => {
+    const deps = dependencies();
+    deps.loadAcceptedArchive.mockResolvedValueOnce(
+      acceptedArchive({ rawBody: body.replace('"text":"oi"', '"text":"não tenho interesse"') }),
+    );
+    deps.refuseProspecting.mockRejectedValueOnce(new Error("claim_lost"));
+
     expect(await createTelegramClaimHandler(deps).handle(event())).toMatchObject({
       status: "error",
-      detail: "telegram_prospecting_refusal_pipeline_incomplete",
+      detail: "telegram_prospecting_refusal_rpc_failed",
     });
     expect(deps.isPersonalContact).not.toHaveBeenCalled();
   });

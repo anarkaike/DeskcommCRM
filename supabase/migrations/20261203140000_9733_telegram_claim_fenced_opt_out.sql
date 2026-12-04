@@ -1,7 +1,5 @@
 -- manifest: Fences the first Telegram post-ingest write: STOP contact state and its audit commit under the active event claim, idempotently per event.
 
-begin;
-
 create unique index if not exists api_audit_telegram_contact_blocked_event_unique
   on public.api_audit_log (
     organization_id,
@@ -151,5 +149,3 @@ comment on function public.fn_telegram_opt_out_claimed(
   'Fences Telegram STOP contact blocking and its audit row under the source event claim; idempotent per event. Lead and demand closures remain separate fenced effects.';
 
 notify pgrst, 'reload schema';
-
-commit;

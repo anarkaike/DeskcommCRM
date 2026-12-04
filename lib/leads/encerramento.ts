@@ -88,6 +88,8 @@ export interface TelegramLeadClosureClaim {
   conversationId: string;
 }
 
+export type TelegramLeadClosurePurpose = "opt_out" | "prospecting_refusal";
+
 function actorAuditPayload(actor: Actor): {
   actorUserId: string | null;
   metadataActor: Record<string, unknown>;
@@ -354,14 +356,27 @@ export async function encerraDemandaTelegramClaimed(
   ctx: HandlerCtx,
   input: EncerraDemandaInput,
   claim: TelegramLeadClosureClaim,
+  purpose: TelegramLeadClosurePurpose = "opt_out",
 ): Promise<DemandaEncerrada> {
+  const rpcNames =
+    purpose === "opt_out"
+      ? {
+          pending: "fn_telegram_opt_out_lead_closures_claimed",
+          close: "fn_telegram_opt_out_lead_claimed",
+          effects: "fn_telegram_opt_out_lead_effects_claimed",
+        }
+      : {
+          pending: "fn_telegram_prospecting_refusal_lead_closures_claimed",
+          close: "fn_telegram_prospecting_refusal_lead_claimed",
+          effects: "fn_telegram_prospecting_refusal_lead_effects_claimed",
+        };
   const escopo = {
     p_event_id: claim.eventId,
     p_claim_token: claim.claimToken,
     p_organization_id: ctx.organization_id,
   };
   const { data: pendentesRaw, error: pendentesErr } = await supabase.rpc(
-    "fn_telegram_opt_out_lead_closures_claimed" as never,
+    rpcNames.pending as never,
     { ...escopo, p_lead_id: input.leadId } as never,
   );
   if (pendentesErr)
@@ -375,7 +390,7 @@ export async function encerraDemandaTelegramClaimed(
     const closureId = pendente.closure_id;
     if (typeof closureId !== "string") throw new Error("telegram_lead_closure_receipt_invalid");
     const { data, error } = await supabase.rpc(
-      "fn_telegram_opt_out_lead_effects_claimed" as never,
+      rpcNames.effects as never,
       { ...escopo, p_closure_id: closureId } as never,
     );
     if (error) throw new ApiError(500, "internal_error", undefined, ctx.requestId, error.message);
@@ -397,7 +412,7 @@ export async function encerraDemandaTelegramClaimed(
   }
   const patch = preparo.patch;
   const { data: closedRaw, error: closedErr } = await supabase.rpc(
-    "fn_telegram_opt_out_lead_claimed" as never,
+    rpcNames.close as never,
     {
       ...escopo,
       p_archive_id: claim.archiveId,
@@ -429,7 +444,7 @@ export async function encerraDemandaTelegramClaimed(
   }
   if (closed.status !== "completed") {
     const { data, error } = await supabase.rpc(
-      "fn_telegram_opt_out_lead_effects_claimed" as never,
+      rpcNames.effects as never,
       { ...escopo, p_closure_id: closed.closure_id } as never,
     );
     if (error) throw new ApiError(500, "internal_error", undefined, ctx.requestId, error.message);

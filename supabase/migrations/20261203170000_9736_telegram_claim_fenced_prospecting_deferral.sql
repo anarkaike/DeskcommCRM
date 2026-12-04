@@ -1,7 +1,5 @@
 -- manifest: Applies Telegram prospecting deferral (task, audit, lead activity, and prospecting follow-up cancellation) under one event claim.
 
-begin;
-
 create table if not exists public.telegram_prospecting_deferrals (
   organization_id uuid not null,
   event_id uuid not null,
@@ -257,4 +255,3 @@ comment on function public.fn_telegram_prospecting_defer_claimed(uuid,uuid,uuid,
   'Applies prospecting deferral task, audit, lead activity, and explicitly scoped follow-up cancellation atomically under the current Telegram event claim.';
 
 notify pgrst, 'reload schema';
-commit;

@@ -1,7 +1,5 @@
 -- manifest: Fences the Telegram core persistence boundary in the same transaction as each write and its message triggers.
 
-begin;
-
 create or replace function public.fn_event_log_assert_claim(
   p_event_id uuid,
   p_claim_token uuid,
@@ -226,11 +224,11 @@ begin
     raise exception 'telegram_conversation_upsert_empty' using errcode = '23502';
   end if;
 
-  -- This unique constraint is deferrable in existing installations. Force it
-  -- now so a replay can return the existing message without deferring failure
-  -- until after the surrounding transaction has escaped this handler.
+  -- The canonical unique constraint is scoped to the channel session. Force
+  -- it now so a replay can return the existing message without deferring
+  -- failure until after the surrounding transaction has escaped this handler.
   begin
-    set constraints public.messages_org_external_id_unique immediate;
+    set constraints public.messages_org_session_external_id_unique immediate;
     insert into public.messages (
       organization_id,
       conversation_id,
@@ -422,5 +420,3 @@ comment on function public.fn_telegram_ignore_claimed(uuid, uuid, uuid, uuid, uu
   'Fenced terminal handling for accepted Telegram updates that the v1 private-text parser intentionally does not ingest.';
 
 notify pgrst, 'reload schema';
-
-commit;
