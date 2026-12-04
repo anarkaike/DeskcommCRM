@@ -65,6 +65,7 @@ function dependencies() {
   return {
     loadAcceptedArchive: vi.fn().mockResolvedValue(acceptedArchive()),
     isPersonalContact: vi.fn().mockResolvedValue(false),
+    applyFollowupClaimed: vi.fn().mockResolvedValue(undefined),
     ensureLeadClaimed: vi.fn().mockResolvedValue({ criado: false, motivo: "ja_existe" as const }),
     rpc: vi.fn().mockResolvedValue({
       data: {
@@ -118,6 +119,18 @@ describe("handler claim-aware Telegram (inativo até fechar P05.1)", () => {
       p_display_name: "Ana",
     });
     expect(deps.rpc).toHaveBeenCalledTimes(3);
+    expect(deps.applyFollowupClaimed).toHaveBeenCalledWith({
+      event_id: EVENT_ID,
+      claim_token: CLAIM,
+      organization_id: ORG_ID,
+      archive_id: ARCHIVE_ID,
+      channel_session_id: SESSION_ID,
+      message_id: MESSAGE_ROW_ID,
+      contact_id: CONTACT_ID,
+      conversation_id: CONVERSATION_ID,
+      text: "oi",
+      sent_at: new Date(1_767_000_000 * 1000).toISOString(),
+    });
     expect(deps.rpc).toHaveBeenNthCalledWith(2, "fn_telegram_origin_claimed", {
       p_event_id: EVENT_ID,
       p_claim_token: CLAIM,
@@ -144,6 +157,9 @@ describe("handler claim-aware Telegram (inativo até fechar P05.1)", () => {
     );
     expect(deps.ensureLeadClaimed.mock.invocationCallOrder[0]).toBeLessThan(
       deps.rpc.mock.invocationCallOrder[2],
+    );
+    expect(deps.rpc.mock.invocationCallOrder[2]).toBeLessThan(
+      deps.applyFollowupClaimed.mock.invocationCallOrder[0],
     );
     expect(deps.rpc).toHaveBeenNthCalledWith(3, "fn_telegram_entry_campaign_claimed", {
       p_event_id: EVENT_ID,

@@ -111,6 +111,8 @@ export interface LiveEnrollmentRef {
   id: string;
   status: EnrollmentStatus;
   current_node_id: string;
+  /** Revision CAS do banco; opcional apenas nos doubles de canais não Telegram. */
+  revision?: number;
   steps_taken: number;
   pointer_id: string;
   handoff_policy: "pause" | "cancel" | "allow";
@@ -174,6 +176,20 @@ export interface ReactivityAdminClient {
   }): Promise<{ inserted: boolean }>;
   updateEnrollment(id: string, orgId: string, patch: EnrollmentPatch): Promise<void>;
   /**
+   * Aplica uma linha de trilha e, opcionalmente, seu patch sob a claim original
+   * do webhook Telegram. Não há fallback para writes separados se faltar.
+   */
+  applyClaimedTelegramStep?(input: {
+    claim: TelegramFollowupClaim;
+    enrollment_id: string;
+    revision: number;
+    node_id: string;
+    event_type: string;
+    payload: Record<string, unknown>;
+    idempotency_key: string;
+    patch: EnrollmentPatch | null;
+  }): Promise<{ applied: boolean }>;
+  /**
    * #3974 — "quando o cliente responder, mover o card para a etapa X": leva o
    * negócio do contato que está em `etapa_de_origem` para `etapa_de_destino`.
    *
@@ -216,6 +232,60 @@ export interface ReactivityAdminClient {
 export interface ReactivitySummary {
   matched: boolean;
   reacted: number;
+}
+
+export interface TelegramFollowupClaim {
+  event_id: string;
+  claim_token: string;
+  organization_id: string;
+  archive_id: string;
+  channel_session_id: string;
+  message_id: string;
+  contact_id: string;
+  conversation_id: string;
+}
+
+export interface TelegramClaimedFollowupInput extends TelegramFollowupClaim {
+  text: string;
+  sent_at: string;
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/**
+ * Só reconhece a linha sintética construída enquanto o evento Telegram segue
+ * reclamado. Marcador presente mas incompleto é erro fechado, nunca caminho
+ * genérico sem fencing.
+ */
+function telegramFollowupClaim(row: EventRow): TelegramFollowupClaim | null {
+  const marker = row.payload.telegram_claimed_ingress_event_id;
+  if (marker === undefined || marker === null) return null;
+  if (typeof marker !== "string" || !UUID.test(marker)) {
+    throw new Error("telegram_followup_claim_scope_invalid");
+  }
+  const claim = {
+    event_id: row.id,
+    claim_token: row.claim_token ?? "",
+    organization_id: row.organization_id,
+    archive_id:
+      typeof row.payload.webhook_event_id === "string" ? row.payload.webhook_event_id : "",
+    channel_session_id:
+      typeof row.payload.channel_session_id === "string" ? row.payload.channel_session_id : "",
+    message_id: typeof row.payload.message_id === "string" ? row.payload.message_id : "",
+    contact_id: typeof row.payload.contact_id === "string" ? row.payload.contact_id : "",
+    conversation_id:
+      typeof row.payload.conversation_id === "string" ? row.payload.conversation_id : "",
+  };
+  if (
+    marker !== row.id ||
+    row.event_type !== "message.received" ||
+    row.entity_kind !== "message" ||
+    row.entity_id !== claim.message_id ||
+    Object.values(claim).some((value) => !UUID.test(value))
+  ) {
+    throw new Error("telegram_followup_claim_scope_invalid");
+  }
+  return claim;
 }
 
 function parseCancelOnReply(raw: unknown): boolean {
@@ -309,6 +379,29 @@ async function registrarRoboIgnorado(
   e: LiveEnrollmentRef,
 ): Promise<void> {
   const roboKey = `reactivity:${row.id}:${e.id}:${EVENTO_DE_ROBO_IGNORADO}`;
+  const claim = telegramFollowupClaim(row);
+  if (claim) {
+    const revision = e.revision;
+    if (
+      !db.applyClaimedTelegramStep ||
+      typeof revision !== "number" ||
+      !Number.isSafeInteger(revision) ||
+      revision < 1
+    ) {
+      throw new Error("telegram_followup_claimed_writer_unavailable");
+    }
+    await db.applyClaimedTelegramStep({
+      claim,
+      enrollment_id: e.id,
+      revision,
+      node_id: e.current_node_id,
+      event_type: EVENTO_DE_ROBO_IGNORADO,
+      payload: { reason: "bot_reply" },
+      idempotency_key: roboKey,
+      patch: null,
+    });
+    return;
+  }
   await db.insertEnrollmentEvent({
     organization_id: row.organization_id,
     enrollment_id: e.id,
@@ -354,6 +447,13 @@ async function moverCardAoResponder(
   contactId: string,
   mudanca: { origem: string; destino: string },
 ): Promise<boolean> {
+  if (telegramFollowupClaim(row)) {
+    // This writer reaches moveLeadHandler and event_log in separate calls. A
+    // claim check before or after it cannot fence a worker that becomes stale
+    // between those writes. Keep this Telegram branch closed until the lead
+    // stage move has its own transactional claim-aware contract.
+    throw new Error("telegram_followup_stage_move_not_fenced");
+  }
   const escritor = db.moverCardAoResponder;
   if (!escritor) return false;
 
@@ -412,13 +512,37 @@ async function moverCardAoResponder(
  *  marker 2x). Mesma doutrina do `applyResult` em engine.ts. */
 async function applyStep(
   db: ReactivityAdminClient,
+  row: EventRow,
   orgId: string,
-  enrollment: Pick<LiveEnrollmentRef, "id" | "current_node_id">,
+  enrollment: Pick<LiveEnrollmentRef, "id" | "current_node_id" | "revision">,
   idempotencyKey: string,
   eventType: string,
   eventPayload: Record<string, unknown>,
-  patch: EnrollmentPatch,
+  patch: EnrollmentPatch | null,
 ): Promise<boolean> {
+  const claim = telegramFollowupClaim(row);
+  if (claim) {
+    const revision = enrollment.revision;
+    if (
+      !db.applyClaimedTelegramStep ||
+      typeof revision !== "number" ||
+      !Number.isSafeInteger(revision) ||
+      revision < 1
+    ) {
+      throw new Error("telegram_followup_claimed_writer_unavailable");
+    }
+    const applied = await db.applyClaimedTelegramStep({
+      claim,
+      enrollment_id: enrollment.id,
+      revision,
+      node_id: enrollment.current_node_id,
+      event_type: eventType,
+      payload: eventPayload,
+      idempotency_key: idempotencyKey,
+      patch,
+    });
+    return applied.applied;
+  }
   const { inserted } = await db.insertEnrollmentEvent({
     organization_id: orgId,
     enrollment_id: enrollment.id,
@@ -428,7 +552,7 @@ async function applyStep(
     idempotency_key: idempotencyKey,
   });
   if (!inserted) return false; // já aplicado nesta ocupação — no-op
-  await db.updateEnrollment(enrollment.id, orgId, patch);
+  if (patch) await db.updateEnrollment(enrollment.id, orgId, patch);
   return true;
 }
 
@@ -447,7 +571,7 @@ function cancelPatch(clock: () => Date, outcome: EnrollmentOutcome, cancelReason
 async function cancelAll(
   db: ReactivityAdminClient,
   orgId: string,
-  eventLogRowId: string,
+  row: EventRow,
   enrollments: LiveEnrollmentRef[],
   outcome: EnrollmentOutcome,
   cancelReason: string,
@@ -456,8 +580,17 @@ async function cancelAll(
 ): Promise<number> {
   let reacted = 0;
   for (const e of enrollments) {
-    const key = `reactivity:${eventLogRowId}:${e.id}:${eventType}`;
-    const applied = await applyStep(db, orgId, e, key, eventType, { reason: cancelReason }, cancelPatch(clock, outcome, cancelReason));
+    const key = `reactivity:${row.id}:${e.id}:${eventType}`;
+    const applied = await applyStep(
+      db,
+      row,
+      orgId,
+      e,
+      key,
+      eventType,
+      { reason: cancelReason },
+      cancelPatch(clock, outcome, cancelReason),
+    );
     if (applied) reacted++;
   }
   return reacted;
@@ -498,7 +631,16 @@ async function reactToInbound(
   );
 
   if (isPersonal) {
-    const reacted = await cancelAll(db, row.organization_id, row.id, live, "opted_out", "pessoal", "reactivity_personal", clock);
+    const reacted = await cancelAll(
+      db,
+      row.organization_id,
+      row,
+      live,
+      "opted_out",
+      "pessoal",
+      "reactivity_personal",
+      clock,
+    );
     return { matched: true, reacted };
   }
 
@@ -506,7 +648,16 @@ async function reactToInbound(
     // STOP/opt-out (a regex já rodou em lib/waha/ingest.ts e setou is_blocked
     // ANTES de emitir este evento, na mesma request — ver header do arquivo).
     // Hard stop LGPD/anti-ban: cancela TUDO que está vivo, sem exceção de política.
-    const reacted = await cancelAll(db, row.organization_id, row.id, live, "opted_out", "stop_keyword", "reactivity_opted_out", clock);
+    const reacted = await cancelAll(
+      db,
+      row.organization_id,
+      row,
+      live,
+      "opted_out",
+      "stop_keyword",
+      "reactivity_opted_out",
+      clock,
+    );
     return { matched: true, reacted };
   }
 
@@ -516,6 +667,15 @@ async function reactToInbound(
   // no conjunto que reage.
   const waitingReply = live.filter((e) => e.status === "waiting_reply");
   const esperaAtiva = live.filter((e) => e.status === "active");
+  if (
+    telegramFollowupClaim(row) &&
+    !opcoes.semAcordar &&
+    [...waitingReply, ...esperaAtiva].some((e) => mudancaAoResponder(e.trigger_config))
+  ) {
+    // Fail before applying any per-enrollment effect: the stage writer is not
+    // yet fenced and must not leave a partial reaction behind.
+    throw new Error("telegram_followup_stage_move_not_fenced");
+  }
   // Só pergunta (e só paga as idas ao banco) quando alguém ali cancela na resposta.
   const inboundDeRobo =
     [...waitingReply, ...esperaAtiva].some((e) => parseCancelOnReply(e.trigger_config)) &&
@@ -545,6 +705,7 @@ async function reactToInbound(
       const key = `reactivity:${row.id}:${e.id}:reactivity_replied`;
       const applied = await applyStep(
         db,
+        row,
         row.organization_id,
         e,
         key,
@@ -583,6 +744,7 @@ async function reactToInbound(
       const key = `reactivity:${row.id}:${e.id}:reactivity_replied`;
       const applied = await applyStep(
         db,
+        row,
         row.organization_id,
         e,
         key,
@@ -619,6 +781,7 @@ async function acordarPorInbound(
   const agora = await db.agoraNoBanco();
   return applyStep(
     db,
+    row,
     row.organization_id,
     e,
     wakeKey,
@@ -648,8 +811,7 @@ async function reactToHandoffOpen(
   const conversationId = strOrNull(row.payload.conversation_id);
   if (!conversationId) return { matched: false, reacted: 0 };
 
-  const contactId =
-    strOrNull(row.payload.contact_id) ?? (await db.loadConversationContactId(row.organization_id, conversationId));
+  const contactId = strOrNull(row.payload.contact_id) ?? (await db.loadConversationContactId(row.organization_id, conversationId));
   if (!contactId) return { matched: true, reacted: 0 };
 
   const live = await db.loadLiveEnrollmentsForContact(row.organization_id, contactId);
@@ -661,6 +823,7 @@ async function reactToHandoffOpen(
       const key = `reactivity:${row.id}:${e.id}:reactivity_handoff_cancel`;
       const applied = await applyStep(
         db,
+        row,
         row.organization_id,
         e,
         key,
@@ -677,6 +840,7 @@ async function reactToHandoffOpen(
     const key = `reactivity:${row.id}:${e.id}:handoff_paused`;
     const applied = await applyStep(
       db,
+      row,
       row.organization_id,
       e,
       key,
@@ -712,6 +876,7 @@ async function reactToHandoffClose(
     const nextEvalAt = new Date(clock().getTime() + RESUME_GRACE_MS).toISOString();
     const applied = await applyStep(
       db,
+      row,
       row.organization_id,
       e,
       key,
@@ -745,6 +910,45 @@ export async function applyReactivityEvent(
     default:
       return { matched: false, reacted: 0 };
   }
+}
+
+/**
+ * Constrói a linha sintética sob a claim Telegram original e usa o mesmo
+ * avaliador de reatividade do restante do produto. O marker permite que o
+ * dispatcher genérico pule apenas esta mensagem; cada write passa pela RPC
+ * fenced do adapter de produção.
+ */
+export async function applyClaimedTelegramInbound(
+  admin: SupabaseClient,
+  input: TelegramClaimedFollowupInput,
+): Promise<ReactivitySummary> {
+  const sentAt = new Date(input.sent_at);
+  if (!Number.isFinite(sentAt.getTime()) || !input.text.trim()) {
+    throw new Error("telegram_followup_message_invalid");
+  }
+  const row: EventRow = {
+    id: input.event_id,
+    organization_id: input.organization_id,
+    event_type: "message.received",
+    entity_kind: "message",
+    entity_id: input.message_id,
+    payload: {
+      telegram_claimed_ingress_event_id: input.event_id,
+      webhook_event_id: input.archive_id,
+      channel_session_id: input.channel_session_id,
+      message_id: input.message_id,
+      contact_id: input.contact_id,
+      conversation_id: input.conversation_id,
+      body_preview: input.text.slice(0, 280),
+      sent_at: sentAt.toISOString(),
+    },
+    metadata: {},
+    consumed_by: [],
+    attempts: 1,
+    claim_token: input.claim_token,
+    created_at: sentAt.toISOString(),
+  };
+  return applyReactivityEvent(createSupabaseReactivityClient(admin), () => new Date(), row);
 }
 
 // ---------------------------------------------------------------------------
@@ -820,7 +1024,7 @@ export function createSupabaseReactivityClient(admin: SupabaseClient): Reactivit
       const ids = await idsDoContatoEGemeos(admin, orgId, contactId);
       const { data: enrollments, error } = await admin
         .from("followup_enrollments")
-        .select("id, status, current_node_id, steps_taken, pointer_id, updated_at")
+        .select("id, status, current_node_id, steps_taken, pointer_id, updated_at, revision")
         .eq("organization_id", orgId)
         .in("contact_id", ids)
         .in("status", statuses);
@@ -842,6 +1046,7 @@ export function createSupabaseReactivityClient(admin: SupabaseClient): Reactivit
           id: e.id,
           status: e.status as EnrollmentStatus,
           current_node_id: e.current_node_id,
+          revision: typeof e.revision === "number" ? e.revision : Number(e.revision),
           steps_taken: e.steps_taken,
           pointer_id: e.pointer_id,
           handoff_policy: (p?.handoff_policy as LiveEnrollmentRef["handoff_policy"]) ?? "pause",
@@ -859,8 +1064,42 @@ export function createSupabaseReactivityClient(admin: SupabaseClient): Reactivit
       return { inserted: true };
     },
     async updateEnrollment(id, orgId, patch) {
-      const { error } = await admin.from("followup_enrollments").update(patch).eq("id", id).eq("organization_id", orgId);
+      const { error } = await admin
+        .from("followup_enrollments")
+        .update(patch)
+        .eq("id", id)
+        .eq("organization_id", orgId);
       if (error) throw new Error(error.message);
+    },
+    async applyClaimedTelegramStep(input) {
+      const { data, error } = await admin.rpc(
+        "fn_telegram_followup_apply_step_claimed" as never,
+        {
+          p_event_id: input.claim.event_id,
+          p_claim_token: input.claim.claim_token,
+          p_organization_id: input.claim.organization_id,
+          p_archive_id: input.claim.archive_id,
+          p_channel_session_id: input.claim.channel_session_id,
+          p_message_id: input.claim.message_id,
+          p_contact_id: input.claim.contact_id,
+          p_conversation_id: input.claim.conversation_id,
+          p_enrollment_id: input.enrollment_id,
+          p_revision: input.revision,
+          p_patch: input.patch,
+          p_step: {
+            node_id: input.node_id,
+            event_type: input.event_type,
+            payload: input.payload,
+            idempotency_key: input.idempotency_key,
+          },
+        } as never,
+      );
+      if (error) throw new Error(error.message);
+      const result = data as { status?: unknown } | null;
+      if (!result || !["applied", "already_applied", "stale"].includes(String(result.status))) {
+        throw new Error("telegram_followup_claimed_result_invalid");
+      }
+      return { applied: result.status === "applied" };
     },
     /**
      * #3974 — o card que este gatilho armou vai para a etapa escolhida.

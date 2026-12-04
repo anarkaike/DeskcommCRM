@@ -221,6 +221,40 @@ function applyPageOrigin(
   )::text`);
 }
 
+function createFollowupEnrollment(f: ReturnType<typeof fixture>, contactId: string, conversationId: string): string {
+  const versionId = randomUUID();
+  const pointerId = randomUUID();
+  const enrollmentId = randomUUID();
+  const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
+  sql(`
+    insert into public.followup_flow_versions (id, organization_id, graph)
+    values ('${versionId}', '${f.organizationId}', '{}'::jsonb);
+    insert into public.followup_flow_pointers (id, organization_id, name, status, active_version_id)
+    values ('${pointerId}', '${f.organizationId}', 'Telegram claim follow-up ${suffix}', 'active', '${versionId}');
+    insert into public.followup_enrollments (
+      id, organization_id, pointer_id, version_id, contact_id, conversation_id,
+      current_node_id, status, next_eval_at
+    ) values (
+      '${enrollmentId}', '${f.organizationId}', '${pointerId}', '${versionId}',
+      '${contactId}', '${conversationId}', 'waiting', 'active', now()
+    );
+  `);
+  return enrollmentId;
+}
+
+function applyClaimedFollowupStep(
+  f: ReturnType<typeof fixture>, token: string, messageId: string, contactId: string,
+  conversationId: string, enrollmentId: string, revision: number,
+  eventType: "inbound_woke" | "reactivity_replied" = "inbound_woke",
+): string {
+  return sql(`select public.fn_telegram_followup_apply_step_claimed(
+    '${f.eventId}', '${token}', '${f.organizationId}', '${f.archiveId}', '${f.sessionId}',
+    '${messageId}', '${contactId}', '${conversationId}', '${enrollmentId}', ${revision},
+    '{"next_eval_at":"2026-12-04T20:00:00.000Z"}'::jsonb,
+    jsonb_build_object('node_id', 'waiting', 'event_type', '${eventType}', 'payload', '{}'::jsonb)
+  )::text`);
+}
+
 function closeProspectingLead(
   f: ReturnType<typeof fixture>,
   token: string,
@@ -282,6 +316,61 @@ function settle(f: ReturnType<typeof fixture>, token: string): string {
 }
 
 describe("Telegram P05.1: cada write core exige o claim vigente", () => {
+  it("aplica follow-up com CAS e evento atômicos, replay-safe e cercados pelo claim", () => {
+    const f = fixture();
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    expect(ingested).toMatchObject({ status: "ingested" });
+    expect(JSON.parse(applyPageOrigin(
+      f, f.tokenA, ingested.message_id, ingested.contact_id, ingested.conversation_id,
+    )).status).toBe("not_applicable");
+    const enrollmentId = createFollowupEnrollment(f, ingested.contact_id, ingested.conversation_id);
+
+    const snapshot = () => JSON.parse(sql(`select json_build_object(
+      'enrollment', (select json_build_object(
+        'revision', revision, 'status', status, 'current_node_id', current_node_id,
+        'next_eval_at', next_eval_at
+      ) from public.followup_enrollments
+        where id='${enrollmentId}' and organization_id='${f.organizationId}'),
+      'events', (select count(*) from public.followup_enrollment_events
+        where organization_id='${f.organizationId}' and enrollment_id='${enrollmentId}')
+    )::text`));
+
+    expect(JSON.parse(applyClaimedFollowupStep(
+      f, f.tokenA, ingested.message_id, ingested.contact_id, ingested.conversation_id, enrollmentId, 1,
+    ))).toEqual({ status: "applied", revision: 2 });
+    const afterApply = snapshot();
+    expect(afterApply.enrollment).toMatchObject({
+      revision: 2,
+      status: "active",
+      current_node_id: "waiting",
+    });
+    expect(afterApply.events).toBe(1);
+
+    expect(JSON.parse(applyClaimedFollowupStep(
+      f, f.tokenA, ingested.message_id, ingested.contact_id, ingested.conversation_id, enrollmentId, 1,
+    ))).toEqual({ status: "already_applied", revision: 2 });
+    expect(JSON.parse(applyClaimedFollowupStep(
+      f, f.tokenA, ingested.message_id, ingested.contact_id, ingested.conversation_id, enrollmentId, 1,
+      "reactivity_replied",
+    ))).toEqual({ status: "stale", revision: 2 });
+    expect(snapshot()).toEqual(afterApply);
+
+    sql(`update public.event_log set claim_token='${f.tokenB}', updated_at=now()
+      where id='${f.eventId}' and organization_id='${f.organizationId}'
+        and status='processing' and claim_token='${f.tokenA}'`);
+    const afterReclaim = snapshot();
+    expect(() => applyClaimedFollowupStep(
+      f, f.tokenA, ingested.message_id, ingested.contact_id, ingested.conversation_id, enrollmentId, 2,
+    )).toThrow(/event_log_claim_lost/);
+    expect(snapshot()).toEqual(afterReclaim);
+
+    expect(JSON.parse(applyClaimedFollowupStep(
+      f, f.tokenB, ingested.message_id, ingested.contact_id, ingested.conversation_id, enrollmentId, 1,
+    ))).toEqual({ status: "already_applied", revision: 2 });
+    expect(snapshot()).toEqual(afterApply);
+    expect(settle(f, f.tokenB)).toBe("1");
+  });
+
   it("marca o message.received no mesmo commit do inbound Telegram reclamado", () => {
     const f = fixture();
     const ingested = JSON.parse(ingest(f, f.tokenA));

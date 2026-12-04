@@ -14,6 +14,7 @@ import type { NascimentoDoLead } from "@/lib/leads/nascimento-do-lead";
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 import { classificarSemInteresse } from "@/lib/opt-out/sem-interesse";
+import type { TelegramClaimedFollowupInput } from "@/lib/followup/reactivity";
 import { readTelegramMessage } from "./webhook";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -42,6 +43,8 @@ export interface TelegramClaimHandlerDependencies {
   }): Promise<TelegramArchive | null>;
   /** Leitura tenant-scoped da marca que faz a mensagem encerrar no early-exit pessoal. */
   isPersonalContact(input: { organizationId: string; contactId: string }): Promise<boolean>;
+  /** Reage ao inbound pela lógica compartilhada, preservando a claim Telegram. */
+  applyFollowupClaimed(input: TelegramClaimedFollowupInput): Promise<void>;
   /** Planeja pelo fluxo canônico e grava o lead pela RPC Telegram cercada. */
   ensureLeadClaimed(input: {
     organizationId: string;
@@ -598,13 +601,30 @@ export function createTelegramClaimHandler(deps: TelegramClaimHandlerDependencie
           if ((campaignReply.data as Record<string, unknown>).status === "personal_contact") {
             return { consumer_key: "telegram-claimed-ingest", status: "ok" };
           }
+
+          try {
+            await deps.applyFollowupClaimed({
+              event_id: event.id,
+              claim_token: claimToken,
+              organization_id: event.organization_id,
+              archive_id: archiveId,
+              channel_session_id: sessionId,
+              message_id: messageId,
+              contact_id: contactId,
+              conversation_id: conversationId,
+              text: message.text,
+              sent_at: message.sentAt,
+            });
+          } catch {
+            return erro("telegram_followup_reactivity_claimed_failed");
+          }
         }
 
         // A mensagem já pode ter sido persistida pela RPC, mas os efeitos
-        // comerciais claim-aware ainda não foram compostos: pessoal/módulo,
-        // origem, lead, campanha, follow-up, menu, despacho e drenagem. Não
-        // confirmar uma mensagem comum como concluída até que essa cadeia
-        // esteja implementada; o replay retomará a partir do INSERT idempotente.
+        // posteriores continuam incompletos: aplicação de texto, movimento de
+        // card, menu, geração/resposta da IA, fila de despacho e drenagem. Não
+        // confirmar a mensagem comum até todos terem fronteiras claim-aware;
+        // o replay retomará pelos recibos idempotentes.
         return erro("telegram_post_entry_pipeline_incomplete");
       } catch {
         return erro("telegram_claimed_rpc_unavailable");
