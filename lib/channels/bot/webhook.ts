@@ -104,20 +104,32 @@ export function verifyTelegramSecretToken(header: string | null, secret: string 
   return timingSafeEqual(a, b);
 }
 
-/** Uma mensagem de texto que o bot recebeu, já no vocabulário do CRM. */
-export interface TelegramInbound {
-  /** `tg:<robô>:<conversa>:<mensagem>` — a chave do `unique (org, external_id)`. */
-  externalId: string;
+/** Campos de uma mensagem de texto Telegram sem identidade de transporte. */
+export interface TelegramMessageFields {
   /** `chat.id` — é o que endereça a resposta (`sendMessage.chat_id`). */
   chatId: string;
   /** `from.id` — a pessoa; entra em `contacts.social_identity`. */
   userId: string;
+  /** `message_id`, único dentro do chat do bot. */
+  messageId: string;
   text: string;
   /** Nome para a ficha: primeiro + último, ou o `@username`. */
   displayName: string | null;
   /** `message.date` (epoch em segundos) convertido — a hora em que o cliente escreveu. */
   sentAt: string;
 }
+
+/** Mensagem pronta para o caminho síncrono legado, com chave externa canônica. */
+export interface TelegramInbound extends TelegramMessageFields {
+  /** `tg:<robô>:<conversa>:<mensagem>` — a chave do `unique (org, external_id)`. */
+  externalId: string;
+}
+
+export type TelegramMessageRead =
+  | { ok: true; update: TelegramMessageFields }
+  /** JSON válido, mas fora do que a v1 atende (grupo, mídia, callback, edição). */
+  | { ok: false; motivo: "sem_interesse"; detalhe: string }
+  | { ok: false; motivo: "json_invalido"; detalhe: string };
 
 export type TelegramRead =
   | { ok: true; update: TelegramInbound }
@@ -177,7 +189,7 @@ function idDe(valor: unknown): string | null {
  * entrasse em laço de reentrega seria uma tempestade por um evento que nunca
  * vamos querer.
  */
-export function readTelegramUpdate(payload: unknown, botId: string): TelegramRead {
+export function readTelegramMessage(payload: unknown): TelegramMessageRead {
   // Array também é `typeof === "object"`, e nenhum update do Telegram é lista:
   // tratar `[]` como envelope faria o caminho seguir com campos undefined em vez
   // de recusar o corpo na porta.
@@ -235,12 +247,25 @@ export function readTelegramUpdate(payload: unknown, botId: string): TelegramRea
   return {
     ok: true,
     update: {
-      externalId: telegramExternalId(botId, chatId, messageId),
       chatId,
       userId,
+      messageId,
       text,
       displayName,
       sentAt: segundos ? new Date(segundos * 1000).toISOString() : new Date().toISOString(),
+    },
+  };
+}
+
+/** Lê a mensagem e acrescenta a chave externa que depende do bot da sessão. */
+export function readTelegramUpdate(payload: unknown, botId: string): TelegramRead {
+  const result = readTelegramMessage(payload);
+  if (!result.ok) return result;
+  return {
+    ok: true,
+    update: {
+      ...result.update,
+      externalId: telegramExternalId(botId, result.update.chatId, result.update.messageId),
     },
   };
 }

@@ -645,6 +645,8 @@ const schema = z.object({
    * dos webhooks da Meta (#1426), permitindo isolar a interface interna/VPN da URL pública.
    */
   META_WEBHOOK_BASE_URL: z.string().optional().default(""),
+  /** Base HTTPS pública opcional, exclusiva dos webhooks recebidos pelo Telegram. */
+  TELEGRAM_WEBHOOK_BASE_URL: z.string().optional().default(""),
   /**
    * Base (host) da Graph API do canal oficial, e a do eixo de anúncio (#817).
    *

@@ -26,6 +26,7 @@ import {
 import { traduzir } from "@/lib/i18n/dicionario";
 import type { PushPayload } from "./push_payload";
 import { rotuloDoContato, SEM_NOME } from "@/lib/contacts/rotulo-do-contato";
+import { HREF_MINHAS_TAREFAS } from "@/lib/tarefas/tipos";
 
 export const WEB_PUSH_INBOUND_KEY = "web-push-inbound.v1";
 
@@ -216,6 +217,32 @@ async function handleAvisoQuePedeGente(row: EventRow): Promise<HandlerResult> {
   return { consumer_key: WEB_PUSH_INBOUND_KEY, status: "ok", detail: `sent:${sent}` };
 }
 
+/** Push da tarefa criada pelo adiamento Telegram, solicitado via event_log outbox. */
+async function handleTaskCreated(row: EventRow): Promise<HandlerResult> {
+  const taskId = typeof row.payload.task_id === "string" ? row.payload.task_id : row.entity_id;
+  const toUserId = typeof row.payload.to_user_id === "string" ? row.payload.to_user_id : null;
+  if (!taskId || !toUserId) {
+    return { consumer_key: WEB_PUSH_INBOUND_KEY, status: "skipped", detail: "sem_destinatario_ou_tarefa" };
+  }
+  const { data, error } = await createAdminClient()
+    .from("crm_tasks")
+    .select("title, assigned_to")
+    .eq("id", taskId)
+    .eq("organization_id", row.organization_id)
+    .maybeSingle();
+  if (error) throw new Error("task_push_lookup_failed");
+  if (!data || data.assigned_to !== toUserId) {
+    return { consumer_key: WEB_PUSH_INBOUND_KEY, status: "skipped", detail: "tarefa_sem_atribuicao_corrente" };
+  }
+  const titulo = typeof data.title === "string" && data.title.trim() ? data.title.trim() : "Nova tarefa";
+  return enviarParaUsuario(row.organization_id, toUserId, {
+    title: "Nova tarefa",
+    body: truncar(titulo),
+    tag: `task:${taskId}`,
+    href: HREF_MINHAS_TAREFAS,
+  });
+}
+
 async function leadBits(organizationId: string, leadId: string): Promise<{
   title: string;
   ownerUserId: string | null;
@@ -270,6 +297,7 @@ export const webPushInboundHandler: EventHandler = {
     "lead.won",
     "lead.lost",
     "user.mentioned",
+    "crm_task.created",
     // Os avisos que pedem gente (migration 0442) — ver `./push-dos-avisos.ts`.
     "central.aviso_criado",
   ],
@@ -280,6 +308,7 @@ export const webPushInboundHandler: EventHandler = {
     if (row.event_type === "message.received") return handleInbound(row);
     if (row.event_type === "message.group_received") return handleGroupInbound(row);
     if (row.event_type === "central.aviso_criado") return handleAvisoQuePedeGente(row);
+    if (row.event_type === "crm_task.created") return handleTaskCreated(row);
 
     // Os títulos saem no idioma da ORGANIZAÇÃO: ninguém está logado quando o
     // push sai. O fuso diz onde começa o "hoje" da soma dos ganhos.

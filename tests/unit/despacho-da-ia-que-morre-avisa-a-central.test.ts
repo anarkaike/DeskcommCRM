@@ -19,7 +19,13 @@ import type pg from "pg";
 
 import { drainTick } from "@/lib/agent-engine/edge/crm/drain";
 
-const KNOBS = { batchSize: 10, intervalMs: 0, idleIntervalMs: 0, debounceMs: 0, reapTimeoutMs: 60_000 };
+const KNOBS = {
+  batchSize: 10,
+  intervalMs: 0,
+  idleIntervalMs: 0,
+  debounceMs: 0,
+  reapTimeoutMs: 60_000,
+};
 const ORG = "abcd0000-0000-4000-8000-000000000001";
 const MOTIVO = "insert or update on table job_queue violates foreign key constraint";
 
@@ -34,6 +40,7 @@ function evento(attempts: number) {
     organization_id: ORG,
     attempts,
     created_at: new Date().toISOString(),
+    claim_token: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
     payload: {
       conversation_id: "11111111-1111-4111-8111-111111111111",
       contact_id: "22222222-2222-4222-8222-222222222222",
@@ -76,8 +83,8 @@ describe("drainTick — o despacho que morre abre `event_dead` na Central", () =
 
     await drainTick(pool, KNOBS, log() as never);
 
-    const morte = chamadas.find((c) => c.sql.includes("last_error = $3"));
-    expect(morte?.params[1], "o evento não foi dado como morto").toBe("dead");
+    const morte = chamadas.find((c) => c.sql.includes("last_error = $4"));
+    expect(morte?.params[2], "o evento não foi dado como morto").toBe("dead");
 
     const [aviso] = avisos(chamadas);
     expect(aviso, "o despacho da IA morreu e ninguém ficou sabendo").toBeDefined();
@@ -117,9 +124,12 @@ describe("drainTick — o despacho que morre abre `event_dead` na Central", () =
 
     await drainTick(pool, KNOBS, log() as never);
 
-    const reagendado = chamadas.find((c) => c.sql.includes("last_error = $3"));
-    expect(reagendado?.params[1]).toBe("pending");
-    expect(avisos(chamadas), "avisou antes de o evento morrer — cinco avisos por despacho").toHaveLength(0);
+    const reagendado = chamadas.find((c) => c.sql.includes("last_error = $4"));
+    expect(reagendado?.params[2]).toBe("pending");
+    expect(
+      avisos(chamadas),
+      "avisou antes de o evento morrer — cinco avisos por despacho",
+    ).toHaveLength(0);
   });
 
   it("aviso que falha não derruba o tick — e fica no log", async () => {

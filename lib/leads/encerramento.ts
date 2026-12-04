@@ -79,6 +79,15 @@ export interface DemandaEncerrada {
   jaEstava: boolean;
 }
 
+export interface TelegramLeadClosureClaim {
+  eventId: string;
+  claimToken: string;
+  archiveId: string;
+  channelSessionId: string;
+  messageId: string;
+  conversationId: string;
+}
+
 function actorAuditPayload(actor: Actor): {
   actorUserId: string | null;
   metadataActor: Record<string, unknown>;
@@ -230,13 +239,10 @@ export async function preparaEncerramentoDemanda(
       (lead as { id: string }).id,
     ),
     destino: { stageId: stage.id, desfecho: input.desfecho },
-    motivoDeGanho: input.desfecho === "won" ? input.motivo ?? null : null,
+    motivoDeGanho: input.desfecho === "won" ? (input.motivo ?? null) : null,
   });
   if (vereditoDeCampos.faltando.length > 0) {
-    const recusa = recusaDeCamposObrigatorios(
-      vereditoDeCampos.faltando,
-      ctx.idioma,
-    );
+    const recusa = recusaDeCamposObrigatorios(vereditoDeCampos.faltando, ctx.idioma);
     throw new ApiError(
       422,
       recusa.codigo,
@@ -255,13 +261,7 @@ export async function preparaEncerramentoDemanda(
       idioma: ctx.idioma,
     });
     if (recusaGanho) {
-      throw new ApiError(
-        422,
-        recusaGanho.codigo,
-        undefined,
-        ctx.requestId,
-        recusaGanho.mensagem,
-      );
+      throw new ApiError(422, recusaGanho.codigo, undefined, ctx.requestId, recusaGanho.mensagem);
     }
   }
 
@@ -285,8 +285,7 @@ export async function preparaEncerramentoDemanda(
 }
 
 type PreparacaoDoEncerramento =
-  | { lead: Record<string, unknown>; jaEstava: true }
-  | EncerramentoPreparado;
+  { lead: Record<string, unknown>; jaEstava: true } | EncerramentoPreparado;
 
 export interface EncerramentoPreparado {
   lead: Record<string, unknown>;
@@ -310,7 +309,10 @@ export async function encerraDemanda(
     .eq("id", input.leadId)
     .eq("organization_id", ctx.organization_id);
   const { data: alcancadas, error: updErr } = input.travaOtimista
-    ? await escrita.eq("status", "open").eq("stage_id", (lead as { stage_id: string }).stage_id).select("id")
+    ? await escrita
+        .eq("status", "open")
+        .eq("stage_id", (lead as { stage_id: string }).stage_id)
+        .select("id")
     : await escrita;
 
   if (updErr) {
@@ -340,6 +342,109 @@ export async function encerraDemanda(
   const finalLead = (fresh ?? lead) as Record<string, unknown>;
   await registraEncerramentoDemanda(supabase, ctx, input, preparo, finalLead);
   return { lead: finalLead, jaEstava: false };
+}
+
+/**
+ * STOP claim-aware: conserva a preparação canônica do CRM, mas grava a etapa e
+ * um recibo recuperável juntos; recorrência, timeline e auditoria são finalizadas
+ * pela RPC fenced e podem ser retomadas por outra claim do mesmo evento.
+ */
+export async function encerraDemandaTelegramClaimed(
+  supabase: SupabaseClient,
+  ctx: HandlerCtx,
+  input: EncerraDemandaInput,
+  claim: TelegramLeadClosureClaim,
+): Promise<DemandaEncerrada> {
+  const escopo = {
+    p_event_id: claim.eventId,
+    p_claim_token: claim.claimToken,
+    p_organization_id: ctx.organization_id,
+  };
+  const { data: pendentesRaw, error: pendentesErr } = await supabase.rpc(
+    "fn_telegram_opt_out_lead_closures_claimed" as never,
+    { ...escopo, p_lead_id: input.leadId } as never,
+  );
+  if (pendentesErr)
+    throw new ApiError(500, "internal_error", undefined, ctx.requestId, pendentesErr.message);
+  const pendentes = Array.isArray(pendentesRaw) ? pendentesRaw : [];
+  const pendente = pendentes.find(
+    (row): row is Record<string, unknown> =>
+      !!row && typeof row === "object" && (row as Record<string, unknown>).lead_id === input.leadId,
+  );
+  if (pendente) {
+    const closureId = pendente.closure_id;
+    if (typeof closureId !== "string") throw new Error("telegram_lead_closure_receipt_invalid");
+    const { data, error } = await supabase.rpc(
+      "fn_telegram_opt_out_lead_effects_claimed" as never,
+      { ...escopo, p_closure_id: closureId } as never,
+    );
+    if (error) throw new ApiError(500, "internal_error", undefined, ctx.requestId, error.message);
+    if (
+      !data ||
+      typeof data !== "object" ||
+      !["completed", "already_completed"].includes(String((data as Record<string, unknown>).status))
+    ) {
+      throw new Error("telegram_lead_closure_effects_failed");
+    }
+    return { lead: { id: input.leadId, status: "lost" }, jaEstava: true };
+  }
+
+  const preparo = await preparaEncerramentoDemanda(supabase, ctx, input);
+  if (preparo.jaEstava) return preparo;
+  const lead = preparo.lead as Record<string, unknown> & { stage_id: string; updated_at: string };
+  if (typeof lead.contact_id !== "string") {
+    throw new Error("telegram_lead_contact_scope_invalid");
+  }
+  const patch = preparo.patch;
+  const { data: closedRaw, error: closedErr } = await supabase.rpc(
+    "fn_telegram_opt_out_lead_claimed" as never,
+    {
+      ...escopo,
+      p_archive_id: claim.archiveId,
+      p_channel_session_id: claim.channelSessionId,
+      p_message_id: claim.messageId,
+      p_contact_id: String(lead.contact_id),
+      p_conversation_id: claim.conversationId,
+      p_lead_id: input.leadId,
+      p_expected_stage_id: lead.stage_id,
+      p_expected_updated_at: lead.updated_at,
+      p_to_stage_id: String(patch.stage_id),
+      p_position_in_stage: Number(patch.position_in_stage),
+      p_lost_reason: String(patch.lost_reason),
+    } as never,
+  );
+  if (closedErr)
+    throw new ApiError(500, "internal_error", undefined, ctx.requestId, closedErr.message);
+  if (!closedRaw || typeof closedRaw !== "object")
+    throw new Error("telegram_lead_close_result_invalid");
+  const closed = closedRaw as Record<string, unknown>;
+  if (closed.status === "not_open" || closed.status === "not_found") {
+    return { lead, jaEstava: true };
+  }
+  if (
+    !["closed", "resume", "completed"].includes(String(closed.status)) ||
+    typeof closed.closure_id !== "string"
+  ) {
+    throw new Error("telegram_lead_close_failed");
+  }
+  if (closed.status !== "completed") {
+    const { data, error } = await supabase.rpc(
+      "fn_telegram_opt_out_lead_effects_claimed" as never,
+      { ...escopo, p_closure_id: closed.closure_id } as never,
+    );
+    if (error) throw new ApiError(500, "internal_error", undefined, ctx.requestId, error.message);
+    if (
+      !data ||
+      typeof data !== "object" ||
+      !["completed", "already_completed"].includes(String((data as Record<string, unknown>).status))
+    ) {
+      throw new Error("telegram_lead_closure_effects_failed");
+    }
+  }
+  if (closed.status === "completed") {
+    return { lead: { id: input.leadId, status: "lost" }, jaEstava: true };
+  }
+  return { lead: { ...lead, ...patch, status: "lost" }, jaEstava: false };
 }
 
 /** Registra os efeitos do encerramento que já foi persistido. */
@@ -446,5 +551,4 @@ export async function registraEncerramentoDemanda(
         : {}),
     },
   });
-
 }

@@ -40,7 +40,11 @@
  */
 import { audit } from "@/lib/audit";
 import { idsDosCanaisDesativados } from "@/lib/channels/desativado";
-import { encerraDemanda } from "@/lib/leads/encerramento";
+import {
+  encerraDemanda,
+  encerraDemandaTelegramClaimed,
+  type TelegramLeadClosureClaim,
+} from "@/lib/leads/encerramento";
 import { garantirLeadDaConversa } from "@/lib/leads/nascimento-do-lead";
 import type { AtribuicaoDeAnuncio } from "@/lib/leads/atribuicao-de-anuncio";
 import type { CanonicalLostReason } from "@/lib/schemas/leads";
@@ -1078,6 +1082,80 @@ async function fecharNegociosAbertosDeQuemPediuParar(
       contact_id: entrada.contactId,
       detail: err instanceof Error ? err.message.slice(0, 160) : "desconhecido",
     });
+  }
+}
+
+/** Fecha os negócios de STOP pelo recibo Telegram fenced e retoma efeitos pendentes. */
+export async function fecharNegociosDeStopTelegramClaimed(
+  admin: Admin,
+  input: {
+    organizationId: string;
+    contactId: string;
+    eventId: string;
+    claimToken: string;
+    archiveId: string;
+    channelSessionId: string;
+    messageId: string;
+    conversationId: string;
+    requestId?: string;
+  },
+): Promise<void> {
+  const { data: leads, error } = await admin
+    .from("crm_leads")
+    .select("id")
+    .eq("organization_id", input.organizationId)
+    .eq("contact_id", input.contactId)
+    .eq("status", "open");
+  if (error) throw new Error("telegram_opt_out_leads_lookup_failed");
+
+  const { data: pendingRaw, error: pendingError } = await admin.rpc(
+    "fn_telegram_opt_out_lead_closures_claimed" as never,
+    {
+      p_event_id: input.eventId,
+      p_claim_token: input.claimToken,
+      p_organization_id: input.organizationId,
+    } as never,
+  );
+  if (pendingError) throw new Error("telegram_opt_out_lead_receipts_lookup_failed");
+  const pending = Array.isArray(pendingRaw) ? pendingRaw : [];
+  const ids = new Set((leads ?? []).map((lead) => lead.id));
+  for (const row of pending) {
+    if (
+      row &&
+      typeof row === "object" &&
+      (row as Record<string, unknown>).contact_id === input.contactId &&
+      typeof (row as Record<string, unknown>).lead_id === "string"
+    ) {
+      ids.add((row as Record<string, unknown>).lead_id as string);
+    }
+  }
+
+  const claim: TelegramLeadClosureClaim = {
+    eventId: input.eventId,
+    claimToken: input.claimToken,
+    archiveId: input.archiveId,
+    channelSessionId: input.channelSessionId,
+    messageId: input.messageId,
+    conversationId: input.conversationId,
+  };
+  const ctx = {
+    organization_id: input.organizationId,
+    actor: ATOR_DO_OPT_OUT,
+    requestId: input.requestId ?? `telegram-opt-out:${input.eventId}`,
+  };
+  for (const leadId of ids) {
+    await encerraDemandaTelegramClaimed(
+      admin,
+      ctx,
+      {
+        leadId,
+        desfecho: "lost",
+        motivo: MOTIVO_DA_PERDA_POR_OPT_OUT,
+        razaoNaTimeline: "O cliente pediu para não receber mais mensagens",
+        payloadNaTimeline: { conversation_id: input.conversationId },
+      },
+      claim,
+    );
   }
 }
 

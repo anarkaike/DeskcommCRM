@@ -23,6 +23,7 @@ import { followupGatilhoLeadHandler } from "@/lib/followup/gatilho-lead.handler"
 import { followupGatilhoCasoHandler } from "@/lib/followup/gatilho-caso.handler";
 import { casoNaCentralHandler } from "@/lib/escalacao/caso-na-central.handler";
 import { retomadaAoDevolverHandler } from "@/lib/escalacao/retomada-ao-devolver.handler";
+import { telegramCaseAlertHandler } from "@/lib/escalacao/telegram-case-alert.handler";
 import { mediaPersistHandler } from "@/workers/media-persist-worker.handler";
 import { mediaDeriveHandler } from "@/workers/media-derive-worker.handler";
 import { CONSUMIDORES_DOS_CANAIS } from "@/lib/channels/consumidores";
@@ -116,6 +117,8 @@ export function ensureHandlersRegistered(): void {
   // banco — inclusive o `followupGatilhoCasoHandler`, que consome o MESMO evento
   // e cuja falha custa um follow-up perdido. Ele também é o único handler que
   // adia a si mesmo quando o dreno está rodando dentro de uma requisição.
+  // Envio externo do Telegram fica depois dos consumidores que só escrevem no banco.
+  registerHandler(telegramCaseAlertHandler);
   registerHandler(avisoDeCasoAoSuporteHandler);
   registerHandler(avisoDeHandoffHandler);
   // Mesmo critério do de cima: sai por rede de terceiro, depois de quem só

@@ -17,7 +17,7 @@ const molde = vi.hoisted(() => ({
 vi.mock("@/lib/financeiro/recorrencia-do-negocio", () => molde);
 vi.mock("@/lib/supabase/admin", () => ({ createAdminClient: vi.fn(() => ({})) }));
 
-import { encerraDemanda } from "./encerramento";
+import { encerraDemanda, encerraDemandaTelegramClaimed } from "./encerramento";
 
 const ORG = "11111111-1111-4111-8111-111111111111";
 const OTHER_ORG = "22222222-2222-4222-8222-222222222222";
@@ -40,6 +40,7 @@ function makeDb({
   stages = [],
   pipelines = [],
   updateError,
+  rpcReplies = {},
 }: {
   leads?: Row[];
   stages?: Row[];
@@ -47,6 +48,7 @@ function makeDb({
   pipelines?: Row[];
   /** Simula o `error` que o Postgres devolveria no UPDATE de `crm_leads`. */
   updateError?: { code?: string; message?: string };
+  rpcReplies?: Record<string, { data?: unknown; error?: { message?: string } | null }>;
 } = {}) {
   const tables: Record<string, Row[]> = {
     crm_leads: leads,
@@ -140,7 +142,13 @@ function makeDb({
   }
 
   return {
-    client: { from, rpc: async (name: string) => (rpcs.push(name), { error: null }) },
+    client: {
+      from,
+      rpc: async (name: string) => {
+        rpcs.push(name);
+        return rpcReplies[name] ?? { data: null, error: null };
+      },
+    },
     tables,
     updates,
     rpcs,
@@ -166,9 +174,37 @@ function baseLead(overrides: Row = {}): Row {
 
 function baseStages(overrides: Row = {}) {
   return [
-    { id: OPEN_STAGE, organization_id: ORG, pipeline_id: PIPELINE, is_won: false, is_lost: false, is_archived: false, position: 1, name: "Aberto" },
-    { id: WON_STAGE, organization_id: ORG, pipeline_id: PIPELINE, is_won: true, is_lost: false, is_archived: false, position: 2, name: "Pago", ...overrides },
-    { id: LOST_STAGE, organization_id: ORG, pipeline_id: PIPELINE, is_won: false, is_lost: true, is_archived: false, position: 3, name: "Perdido" },
+    {
+      id: OPEN_STAGE,
+      organization_id: ORG,
+      pipeline_id: PIPELINE,
+      is_won: false,
+      is_lost: false,
+      is_archived: false,
+      position: 1,
+      name: "Aberto",
+    },
+    {
+      id: WON_STAGE,
+      organization_id: ORG,
+      pipeline_id: PIPELINE,
+      is_won: true,
+      is_lost: false,
+      is_archived: false,
+      position: 2,
+      name: "Pago",
+      ...overrides,
+    },
+    {
+      id: LOST_STAGE,
+      organization_id: ORG,
+      pipeline_id: PIPELINE,
+      is_won: false,
+      is_lost: true,
+      is_archived: false,
+      position: 3,
+      name: "Perdido",
+    },
   ];
 }
 
@@ -209,9 +245,36 @@ describe("encerraDemanda", () => {
     const db = makeDb({
       leads: [baseLead()],
       stages: [
-        { id: OPEN_STAGE, organization_id: ORG, pipeline_id: PIPELINE, is_won: false, is_lost: false, is_archived: false, position: 1, name: "Aberto" },
-        { id: SEGUNDA_GANHO, organization_id: ORG, pipeline_id: PIPELINE, is_won: true, is_lost: false, is_archived: false, position: 9, name: "Pago parcial" },
-        { id: WON_STAGE, organization_id: ORG, pipeline_id: PIPELINE, is_won: true, is_lost: false, is_archived: false, position: 2, name: "Pago" },
+        {
+          id: OPEN_STAGE,
+          organization_id: ORG,
+          pipeline_id: PIPELINE,
+          is_won: false,
+          is_lost: false,
+          is_archived: false,
+          position: 1,
+          name: "Aberto",
+        },
+        {
+          id: SEGUNDA_GANHO,
+          organization_id: ORG,
+          pipeline_id: PIPELINE,
+          is_won: true,
+          is_lost: false,
+          is_archived: false,
+          position: 9,
+          name: "Pago parcial",
+        },
+        {
+          id: WON_STAGE,
+          organization_id: ORG,
+          pipeline_id: PIPELINE,
+          is_won: true,
+          is_lost: false,
+          is_archived: false,
+          position: 2,
+          name: "Pago",
+        },
       ],
     });
 
@@ -226,15 +289,29 @@ describe("encerraDemanda", () => {
     const db = makeDb({
       leads: [
         baseLead(),
-        baseLead({ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", stage_id: WON_STAGE, position_in_stage: 4000, status: "won" }),
-        baseLead({ id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", stage_id: WON_STAGE, position_in_stage: 2000, status: "won" }),
+        baseLead({
+          id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          stage_id: WON_STAGE,
+          position_in_stage: 4000,
+          status: "won",
+        }),
+        baseLead({
+          id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+          stage_id: WON_STAGE,
+          position_in_stage: 2000,
+          status: "won",
+        }),
       ],
       stages: baseStages(),
     });
 
     const result = await encerraDemanda(db.client as never, ctx, { leadId: LEAD, desfecho: "won" });
 
-    expect(result.lead).toMatchObject({ status: "won", stage_id: WON_STAGE, position_in_stage: 1000 });
+    expect(result.lead).toMatchObject({
+      status: "won",
+      stage_id: WON_STAGE,
+      position_in_stage: 1000,
+    });
     expect(db.updates[0]).toMatchObject({ stage_id: WON_STAGE, position_in_stage: 1000 });
     expect(db.rpcs).toEqual([]);
   });
@@ -252,7 +329,11 @@ describe("encerraDemanda", () => {
   });
 
   it("é idempotente quando o lead já está ganho", async () => {
-    const lead = baseLead({ status: "won", stage_id: WON_STAGE, closed_at: "2026-08-19T00:00:00.000Z" });
+    const lead = baseLead({
+      status: "won",
+      stage_id: WON_STAGE,
+      closed_at: "2026-08-19T00:00:00.000Z",
+    });
     const db = makeDb({ leads: [lead], stages: baseStages() });
 
     const result = await encerraDemanda(db.client as never, ctx, { leadId: LEAD, desfecho: "won" });
@@ -272,7 +353,10 @@ describe("encerraDemanda", () => {
       let ehUpdate = false;
       const updOriginal = b.update;
       b.update = (v: Row) => ((ehUpdate = true), updOriginal(v));
-      b.eq = (c: string, v: unknown) => (ehUpdate && table === "crm_leads" && filtrosDoUpdate.push([c, v]), eqOriginal(c, v));
+      b.eq = (c: string, v: unknown) => (
+        ehUpdate && table === "crm_leads" && filtrosDoUpdate.push([c, v]),
+        eqOriginal(c, v)
+      );
       return b;
     };
 
@@ -282,10 +366,17 @@ describe("encerraDemanda", () => {
   });
 
   it("com `travaOtimista`: negócio já PERDIDO na leitura do fecho → 409 state_conflict e nenhum update", async () => {
-    const db = makeDb({ leads: [baseLead({ status: "lost", stage_id: LOST_STAGE })], stages: baseStages() });
+    const db = makeDb({
+      leads: [baseLead({ status: "lost", stage_id: LOST_STAGE })],
+      stages: baseStages(),
+    });
 
     await expect(
-      encerraDemanda(db.client as never, ctx, { leadId: LEAD, desfecho: "won", travaOtimista: true }),
+      encerraDemanda(db.client as never, ctx, {
+        leadId: LEAD,
+        desfecho: "won",
+        travaOtimista: true,
+      }),
     ).rejects.toMatchObject({ code: "state_conflict", status: 409 });
     expect(db.updates).toEqual([]);
   });
@@ -296,12 +387,17 @@ describe("encerraDemanda", () => {
     // Troca a LINHA (o dublê devolve a linha por referência ao fecho).
     const fromOriginal = db.client.from;
     db.client.from = (table: string) => {
-      if (table === "crm_pipelines") db.tables.crm_leads!.splice(0, 1, baseLead({ stage_id: LOST_STAGE, status: "lost" }));
+      if (table === "crm_pipelines")
+        db.tables.crm_leads!.splice(0, 1, baseLead({ stage_id: LOST_STAGE, status: "lost" }));
       return fromOriginal(table);
     };
 
     await expect(
-      encerraDemanda(db.client as never, ctx, { leadId: LEAD, desfecho: "won", travaOtimista: true }),
+      encerraDemanda(db.client as never, ctx, {
+        leadId: LEAD,
+        desfecho: "won",
+        travaOtimista: true,
+      }),
     ).rejects.toMatchObject({ code: "state_conflict", status: 409 });
     expect(db.tables.crm_leads?.[0]).toMatchObject({ stage_id: LOST_STAGE, status: "lost" });
   });
@@ -463,6 +559,79 @@ describe("encerraDemanda", () => {
     await expect(
       encerraDemanda(db.client as never, ctx, { leadId: LEAD, desfecho: "lost", motivo: "price" }),
     ).rejects.toMatchObject({ code: "internal_error", status: 500 });
+  });
+});
+
+describe("encerraDemandaTelegramClaimed", () => {
+  const CLAIM = {
+    eventId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    claimToken: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    archiveId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+    channelSessionId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+    messageId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+    conversationId: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+  };
+  const CONTACT = "12121212-1212-4212-8212-121212121212";
+  const UPDATED_AT = "2026-12-03T10:00:00.000Z";
+
+  it("usa o preparo canônico e delega mutação/efeitos às RPCs claim-aware", async () => {
+    const db = makeDb({
+      leads: [baseLead({ contact_id: CONTACT, updated_at: UPDATED_AT })],
+      stages: baseStages(),
+      pipelines: [{ id: PIPELINE, organization_id: ORG, settings: {} }],
+      rpcReplies: {
+        fn_telegram_opt_out_lead_closures_claimed: { data: [], error: null },
+        fn_telegram_opt_out_lead_claimed: {
+          data: { status: "closed", closure_id: "13131313-1313-4313-8313-131313131313" },
+          error: null,
+        },
+        fn_telegram_opt_out_lead_effects_claimed: { data: { status: "completed" }, error: null },
+      },
+    });
+
+    const result = await encerraDemandaTelegramClaimed(
+      db.client as never,
+      { ...ctx, actor: { type: "webhook_source", id: "canal-inbound" } },
+      { leadId: LEAD, desfecho: "lost", motivo: "opted_out_of_messages" },
+      CLAIM,
+    );
+
+    expect(result).toMatchObject({
+      jaEstava: false,
+      lead: { id: LEAD, status: "lost", stage_id: LOST_STAGE },
+    });
+    expect(db.updates).toEqual([]);
+    expect(db.rpcs).toEqual([
+      "fn_telegram_opt_out_lead_closures_claimed",
+      "fn_telegram_opt_out_lead_claimed",
+      "fn_telegram_opt_out_lead_effects_claimed",
+    ]);
+  });
+
+  it("retoma receipt pendente sem tentar mutar outra vez um lead terminal", async () => {
+    const closureId = "14141414-1414-4414-8414-141414141414";
+    const db = makeDb({
+      rpcReplies: {
+        fn_telegram_opt_out_lead_closures_claimed: {
+          data: [{ lead_id: LEAD, closure_id: closureId }],
+          error: null,
+        },
+        fn_telegram_opt_out_lead_effects_claimed: { data: { status: "completed" }, error: null },
+      },
+    });
+
+    const result = await encerraDemandaTelegramClaimed(
+      db.client as never,
+      ctx,
+      { leadId: LEAD, desfecho: "lost", motivo: "opted_out_of_messages" },
+      CLAIM,
+    );
+
+    expect(result).toEqual({ lead: { id: LEAD, status: "lost" }, jaEstava: true });
+    expect(db.rpcs).toEqual([
+      "fn_telegram_opt_out_lead_closures_claimed",
+      "fn_telegram_opt_out_lead_effects_claimed",
+    ]);
   });
 });
 

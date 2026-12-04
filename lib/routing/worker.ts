@@ -82,6 +82,7 @@ interface EventoDaFila {
 interface EventRow extends EventoDaFila {
   payload: Record<string, unknown>;
   metadata: Record<string, unknown> | null;
+  claim_token: string;
   claimed_at?: string;
 }
 
@@ -119,7 +120,7 @@ export async function runRoutingWorker(opts: RoutingWorkerOptions = {}): Promise
   // claim cerca o fechamento: um worker antigo não conclui a nova tentativa.
   const { data: abandoned, error: recoveryError } = await admin
     .from("event_log")
-    .select("id, organization_id, updated_at")
+    .select("id, organization_id, updated_at, claim_token")
     .eq("event_type", ROUTING_EVENT_TYPE)
     .eq("status", "processing")
     .lte("updated_at", new Date(now.getTime() - 300_000).toISOString())
@@ -129,14 +130,19 @@ export async function runRoutingWorker(opts: RoutingWorkerOptions = {}): Promise
     return summary;
   }
   for (const previous of abandoned ?? []) {
-    const { error } = await admin
+    const claimToken = (previous as { claim_token?: string | null }).claim_token;
+    if (!claimToken) continue;
+    const { data: recovered, error } = await admin
       .from("event_log")
-      .update({ status: "pending", next_attempt_at: now.toISOString() })
+      .update({ status: "pending", next_attempt_at: now.toISOString(), claim_token: null })
       .eq("organization_id", previous.organization_id)
       .eq("id", previous.id)
       .eq("status", "processing")
-      .eq("updated_at", previous.updated_at);
+      .eq("claim_token", claimToken)
+      .eq("updated_at", previous.updated_at)
+      .select("id");
     if (error) summary.errors.push("routing_recovery_failed");
+    else if (!recovered?.length) continue;
   }
   // ─── A VARREDURA NÃO LEVA O CORPO DO EVENTO (#3878, item 3) ────────────────
   //
@@ -591,6 +597,7 @@ async function avisarEsperaVencida(
 async function claimEvent(naFila: EventoDaFila): Promise<EventRow | null> {
   const admin = createAdminClient();
   const claimedAt = new Date().toISOString();
+  const claimToken = crypto.randomUUID();
   // O corpo do evento vem DAQUI (#3878, item 3): a varredura acima só trouxe
   // `id/organization_id/consumed_by/attempts`, e este `update ... select` — que
   // já existia para carimbar o claim e ler o `updated_at` — devolve a
@@ -598,22 +605,25 @@ async function claimEvent(naFila: EventoDaFila): Promise<EventRow | null> {
   // round-trip; nenhum evento que perde o claim paga o JSONB.
   const { data, error } = await admin
     .from("event_log")
-    .update({ status: "processing", updated_at: claimedAt })
+    .update({ status: "processing", claim_token: claimToken, updated_at: claimedAt })
     .eq("id", naFila.id)
     .eq("organization_id", naFila.organization_id)
     .eq("status", "pending")
-    .select("id, updated_at, payload, metadata")
+    .select("id, claim_token, updated_at, payload, metadata")
     .maybeSingle();
   if (error) {
     logger.warn("[routing-worker] claim failed", { event_id: naFila.id, error: error.message });
     return null;
   }
   if (!data) return null;
+  const claimed = data as unknown as { claim_token?: string | null; updated_at: string };
+  if (!claimed.claim_token) return null;
   return {
     ...naFila,
     payload: (data.payload ?? {}) as Record<string, unknown>,
     metadata: (data.metadata ?? null) as Record<string, unknown> | null,
-    claimed_at: data.updated_at,
+    claim_token: claimed.claim_token,
+    claimed_at: claimed.updated_at,
   };
 }
 
@@ -625,10 +635,11 @@ async function markDone(
   const admin = createAdminClient();
   const consumed = Array.isArray(event.consumed_by) ? event.consumed_by.slice() : [];
   if (!consumed.includes(ROUTING_WORKER_KEY)) consumed.push(ROUTING_WORKER_KEY);
-  const { error } = await admin
+  const { data, error } = await admin
     .from("event_log")
     .update({
       status: "done",
+      claim_token: null,
       consumed_by: consumed,
       metadata: { ...(event.metadata ?? {}), outcome, handled_by: ROUTING_WORKER_KEY, ...extra },
       updated_at: new Date().toISOString(),
@@ -636,9 +647,13 @@ async function markDone(
     .eq("id", event.id)
     .eq("organization_id", event.organization_id)
     .eq("status", "processing")
-    .eq("updated_at", event.claimed_at!);
+    .eq("claim_token", event.claim_token)
+    .eq("updated_at", event.claimed_at!)
+    .select("id");
   if (error)
     logger.warn("[routing-worker] markDone failed", { event_id: event.id, error: error.message });
+  else if (!data?.length)
+    logger.info("[routing-worker] markDone skipped after claim loss", { event_id: event.id });
 }
 
 async function requeueEvent(
@@ -650,10 +665,11 @@ async function requeueEvent(
 ): Promise<void> {
   const admin = createAdminClient();
   const next = nextAttemptAt ?? new Date(now.getTime() + 60_000).toISOString();
-  const { error } = await admin
+  const { data, error } = await admin
     .from("event_log")
     .update({
       status: "pending",
+      claim_token: null,
       attempts,
       next_attempt_at: next,
       metadata: { ...(event.metadata ?? {}), last_requeue: { ...extra, at: now.toISOString() } },
@@ -662,9 +678,13 @@ async function requeueEvent(
     .eq("id", event.id)
     .eq("organization_id", event.organization_id)
     .eq("status", "processing")
-    .eq("updated_at", event.claimed_at!);
+    .eq("claim_token", event.claim_token)
+    .eq("updated_at", event.claimed_at!)
+    .select("id");
   if (error)
     logger.warn("[routing-worker] requeue failed", { event_id: event.id, error: error.message });
+  else if (!data?.length)
+    logger.info("[routing-worker] requeue skipped after claim loss", { event_id: event.id });
 }
 
 async function notice(orgId: string, conversationId: string, reason: string): Promise<void> {

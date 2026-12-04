@@ -29,7 +29,8 @@ import type { Db } from "@/lib/db";
 import { traduzir } from "@/lib/i18n/dicionario";
 import { normalizarIdioma } from "@/lib/i18n/idiomas";
 import { normalizarTexto } from "@/lib/opt-out/deteccao";
-import { criarTarefaInterna } from "@/lib/tarefas/criar-tarefa";
+import { campanhaDeProspeccaoDaConversa } from "@/lib/lgpd/sem-interesse";
+import { criarTarefaInterna, interpolarTitulo } from "@/lib/tarefas/criar-tarefa";
 import { ORIGEM_ADIAMENTO_DA_PROSPECCAO } from "@/lib/tarefas/vocabulario-de-origem";
 
 /** Até quanto tempo depois da última abordagem a frase ainda responde à prospecção. */
@@ -113,6 +114,13 @@ export type ResultadoDaRetomada =
   | { criada: false; motivo: "sem_responsavel" | "ja_tem_tarefa_aberta" }
   | { criada: false; motivo: "falha"; erro: string };
 
+export interface PreparacaoDaRetomada {
+  responsavelId: string | null;
+  leadId: string | null;
+  titulo: string;
+  venceEm: string;
+}
+
 /**
  * O vendedor responsável, nesta ordem: o dono do negócio da prospecção, quem atende a
  * conversa, o dono da carteira do contato e, sem nenhum deles, o administrador mais
@@ -137,35 +145,60 @@ const SQL_DO_RESPONSAVEL = `
    order by array_position(c.ids, u.user_id) nulls last, u.created_at
    limit 1`;
 
-/** Cria a tarefa de retomar o contato que adiou. Uma por vez: com tarefa aberta, não duplica. */
-export async function criarTarefaDeRetomada(db: Db, pedido: PedidoDeRetomada): Promise<ResultadoDaRetomada> {
-  try {
-    const responsavel = await db.queryOne<{ user_id: string }>(SQL_DO_RESPONSAVEL, [
+/** Calcula a mesma tarefa de retomada para o writer legado ou para o comando fenced. */
+export async function prepararTarefaDeRetomada(
+  db: Db,
+  pedido: PedidoDeRetomada,
+  agora = new Date(),
+): Promise<PreparacaoDaRetomada> {
+  const [responsavel, org, contact] = await Promise.all([
+    db.queryOne<{ user_id: string }>(SQL_DO_RESPONSAVEL, [
       pedido.organizationId,
       pedido.contactId,
       pedido.negocio?.ownerUserId ?? null,
       pedido.atendenteDaConversa,
-    ]);
-    if (!responsavel) return { criada: false, motivo: "sem_responsavel" };
+    ]),
+    db.queryOne<{ locale: string | null }>(
+      "select locale from organizations where id = $1 limit 1",
+      [pedido.organizationId],
+    ),
+    db.queryOne<{ id: string; name: string | null; display_name: string | null }>(
+      "select id, name, display_name from contacts where id = $1 and organization_id = $2 limit 1",
+      [pedido.contactId, pedido.organizationId],
+    ),
+  ]);
+  const dias = prazoDaRetomadaEmDias(pedido.texto);
+  return {
+    responsavelId: responsavel?.user_id ?? null,
+    leadId: pedido.negocio?.id ?? null,
+    titulo: interpolarTitulo(traduzir(TITULO_DA_RETOMADA, normalizarIdioma(org?.locale)), {
+      lead: null,
+      contact,
+    }),
+    venceEm: new Date(agora.getTime() + dias * 86_400_000).toISOString(),
+  };
+}
+
+/** Cria a tarefa de retomar o contato que adiou. Uma por vez: com tarefa aberta, não duplica. */
+export async function criarTarefaDeRetomada(db: Db, pedido: PedidoDeRetomada): Promise<ResultadoDaRetomada> {
+  try {
+    const preparada = await prepararTarefaDeRetomada(db, pedido);
+    if (!preparada.responsavelId) return { criada: false, motivo: "sem_responsavel" };
 
     const aberta = await db.queryOne<{ id: string }>(
       `select id from crm_tasks
         where organization_id = $1 and contact_id = $2 and assigned_to = $3
           and status in ('pending', 'in_progress')
         limit 1`,
-      [pedido.organizationId, pedido.contactId, responsavel.user_id],
+      [pedido.organizationId, pedido.contactId, preparada.responsavelId],
     );
     if (aberta) return { criada: false, motivo: "ja_tem_tarefa_aberta" };
 
-    const org = await db.queryOne<{ locale: string | null }>(
-      "select locale from organizations where id = $1",
-      [pedido.organizationId],
-    );
     const r = await criarTarefaInterna(db, {
       organizationId: pedido.organizationId,
-      titulo: traduzir(TITULO_DA_RETOMADA, normalizarIdioma(org?.locale)),
-      venceEmDias: prazoDaRetomadaEmDias(pedido.texto),
-      atribuirA: { usuario_id: responsavel.user_id },
+      titulo: preparada.titulo,
+      venceEm: preparada.venceEm,
+      atribuirA: { usuario_id: preparada.responsavelId },
       prioridade: "medium",
       leadId: pedido.negocio?.id ?? null,
       contactId: pedido.contactId,
@@ -177,4 +210,71 @@ export async function criarTarefaDeRetomada(db: Db, pedido: PedidoDeRetomada): P
   } catch (err) {
     return { criada: false, motivo: "falha", erro: err instanceof Error ? err.message.slice(0, 160) : "desconhecido" };
   }
+}
+
+/** Aplica o adiamento Telegram pela RPC que une fencing, tarefa e cancelamento seletivo. */
+export async function aplicarAdiamentoTelegramClaimed(
+  admin: SupabaseClient,
+  db: Db,
+  input: {
+    organizationId: string;
+    eventId: string;
+    claimToken: string;
+    archiveId: string;
+    channelSessionId: string;
+    messageId: string;
+    contactId: string;
+    conversationId: string;
+    texto: string;
+  },
+): Promise<{ status: "outside_prospecting_window" } | { status: "applied" | "replayed"; taskId: string | null }> {
+  const campanha = await db.queryOne<{ metadata: unknown }>(
+    "select metadata from conversations where id = $1 and organization_id = $2 limit 1",
+    [input.conversationId, input.organizationId],
+  );
+  if (!campanhaDeProspeccaoDaConversa(campanha?.metadata)) return { status: "outside_prospecting_window" };
+
+  const janela = await lerJanelaDaProspeccao(admin, input.organizationId, input.contactId);
+  if (!janela || !dentroDaJanelaDaProspeccao(janela, Date.now()))
+    return { status: "outside_prospecting_window" };
+
+  const conversa = await db.queryOne<{ assigned_to_user_id: string | null }>(
+    "select assigned_to_user_id from conversations where id = $1 and organization_id = $2 limit 1",
+    [input.conversationId, input.organizationId],
+  );
+  const preparada = await prepararTarefaDeRetomada(db, {
+    organizationId: input.organizationId,
+    contactId: input.contactId,
+    texto: input.texto,
+    negocio: janela.negocioAberto,
+    atendenteDaConversa: conversa?.assigned_to_user_id ?? null,
+    requestId: `telegram:${input.eventId}`,
+  });
+
+  const { data, error } = await admin.rpc(
+    "fn_telegram_prospecting_defer_claimed" as never,
+    {
+      p_event_id: input.eventId,
+      p_claim_token: input.claimToken,
+      p_organization_id: input.organizationId,
+      p_archive_id: input.archiveId,
+      p_channel_session_id: input.channelSessionId,
+      p_message_id: input.messageId,
+      p_contact_id: input.contactId,
+      p_conversation_id: input.conversationId,
+      p_lead_id: preparada.leadId,
+      p_assignee_id: preparada.responsavelId,
+      p_due_at: preparada.venceEm,
+      p_title: preparada.titulo,
+    } as never,
+  );
+  if (error || !data || typeof data !== "object" || Array.isArray(data))
+    throw new Error("telegram_prospecting_defer_rpc_failed");
+  const resultado = data as Record<string, unknown>;
+  if (resultado.status !== "applied" && resultado.status !== "replayed")
+    throw new Error("telegram_prospecting_defer_rpc_rejected");
+  return {
+    status: resultado.status,
+    taskId: typeof resultado.task_id === "string" ? resultado.task_id : null,
+  };
 }

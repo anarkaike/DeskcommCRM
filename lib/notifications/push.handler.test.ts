@@ -382,6 +382,35 @@ describe("webPushInboundHandler", () => {
       expect(enviarPushAQuemVeAConversaMock.mock.calls[0]![2]).not.toHaveProperty("corpoSemPrevia");
     });
 
+    it("crm_task.created: envia ao responsável atual com tag estável da tarefa", async () => {
+      state.vapidPronto = true;
+      fromMock.mockImplementation(() => {
+        const q = {
+          select: () => q,
+          eq: () => q,
+          maybeSingle: async () => ({ data: { title: "Retomar a prospecção: Ana", assigned_to: "u-ana" }, error: null }),
+        };
+        return q;
+      });
+      await webPushInboundHandler.handle({
+        ...inbound({ task_id: "task-1", to_user_id: "u-ana" }),
+        event_type: "crm_task.created",
+        entity_kind: "crm_task",
+        entity_id: "task-1",
+      });
+      expect(enviarPushAoUsuarioMock).toHaveBeenCalledWith(
+        "org1",
+        "u-ana",
+        expect.objectContaining({
+          title: "Nova tarefa",
+          body: "Retomar a prospecção: Ana",
+          tag: "task:task-1",
+          href: "/app/tasks?assigned_to=me",
+        }),
+      );
+      fromMock.mockReset();
+    });
+
     it.each(["lead.assigned", "lead.won", "lead.lost"])("%s: o título do negócio é quem, e pode aparecer", async (tipo) => {
       fromMock.mockImplementation(() => {
         const q = {

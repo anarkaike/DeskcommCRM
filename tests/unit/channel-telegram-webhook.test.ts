@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  readTelegramMessage,
   readTelegramUpdate,
   telegramExternalId,
   telegramIdentity,
@@ -120,11 +121,40 @@ describe("readTelegramUpdate — o que entra na v1", () => {
     expect(r.ok && r.update.displayName).toBe("anasouza");
   });
 
+  it("considera NBSP e BOM como whitespace antes de escolher o @username", () => {
+    for (const whitespace of ["\u00a0", "\ufeff"]) {
+      const r = readTelegramUpdate(
+        update({}, { from: { id: 42, is_bot: false, first_name: whitespace, username: "ana" } }),
+        BOT,
+      );
+      expect(r.ok && r.update.displayName).toBe("ana");
+    }
+  });
+
+  it("recusa texto composto só de whitespace ECMAScript, inclusive NBSP e BOM", () => {
+    for (const whitespace of ["\u00a0", "\ufeff"]) {
+      expect(readTelegramUpdate(update({}, { text: whitespace }), BOT)).toEqual({
+        ok: false,
+        motivo: "sem_interesse",
+        detalhe: "sem_texto",
+      });
+    }
+  });
+
   it("sem `date`, a hora é a da chegada — não uma data inventada em 1970", () => {
     const r = readTelegramUpdate(update({}, { date: undefined }), BOT);
     expect(r.ok).toBe(true);
     if (!r.ok) return;
     expect(new Date(r.update.sentAt).getTime()).toBeGreaterThan(Date.now() - 60_000);
+  });
+});
+
+describe("readTelegramMessage sem dependência do bot da sessão", () => {
+  it("retorna o message_id validado sem fabricar uma identidade de transporte", () => {
+    expect(readTelegramMessage(update())).toMatchObject({
+      ok: true,
+      update: { messageId: "15", chatId: "5551", userId: "42", text: "oi, tudo bem?" },
+    });
   });
 });
 

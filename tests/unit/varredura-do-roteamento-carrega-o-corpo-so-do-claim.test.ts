@@ -37,6 +37,7 @@ function colunasDe(chamada: Chamada): string[] {
 }
 
 const CONVERSA = "11111111-1111-4111-8111-111111111111";
+const CLAIM_TOKEN = "00000000-0000-4000-8000-000000000002";
 
 function dublarAdmin(opcoes: {
   /** A fila como a varredura a vê: SEM `payload`/`metadata`. */
@@ -51,13 +52,14 @@ function dublarAdmin(opcoes: {
   function responder(registro: Chamada) {
     if (registro.op === "update") {
       const ehClaim = registro.dados?.status === "processing";
-      if (!ehClaim) return { data: null, error: null };
+      if (!ehClaim) return { data: [{ id: "e1" }], error: null };
       if (opcoes.claimPerdido) return { data: null, error: null };
       const id = registro.filtros.find(([c]) => c === "id")?.[1] as string;
       const corpo = opcoes.corpos?.[id] ?? { payload: {}, metadata: {} };
       return {
         data: {
           id,
+          claim_token: CLAIM_TOKEN,
           updated_at: new Date().toISOString(),
           payload: corpo.payload,
           metadata: corpo.metadata,
@@ -244,6 +246,12 @@ describe("varredura do roteamento — o corpo só do claim (#3878)", () => {
     expect(claim!.filtros).toContainEqual(["status", "pending"]);
     expect(claim!.filtros).toContainEqual(["id", "e1"]);
     expect(claim!.filtros).toContainEqual(["organization_id", "org-1"]);
+    expect(claim!.dados?.claim_token).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+    );
+    const settle = fechamento(duble.chamadas);
+    expect(settle.filtros).toContainEqual(["claim_token", CLAIM_TOKEN]);
+    expect(settle.dados?.claim_token).toBeNull();
   });
 
   it("fila vazia não faz claim nem leitura de conversa", async () => {

@@ -40,7 +40,9 @@ import type { NextRequest } from "next/server";
 import { fail, ok } from "@/lib/api/wrappers";
 import { ARCHIVED_AT, queryTolerantToMissingArchived } from "@/lib/channels/archived";
 import { acceptsInboundWebhook } from "@/lib/channels/inbound";
+import { logger } from "@/lib/logger";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { lerCorpoLimitado } from "@/lib/webhooks/ler-corpo-limitado";
 import { decryptWebhookSecret } from "@/lib/webhooks/secrets";
 
 import { processarEntradaDoCanal } from "../../_entrada-do-canal";
@@ -48,9 +50,12 @@ import { processarEntradaDoCanal } from "../../_entrada-do-canal";
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
+/** Bound request memory before the shared webhook archive receives the payload. */
+const LIMITE_CORPO_WEBHOOK_BYTES = 1_000_000;
+
 export async function POST(
   req: NextRequest,
-  ctx: { params: Promise<{ token: string }> },
+  ctx: { params: Promise<{ token: string }>; expectedProvider?: string },
 ): Promise<Response> {
   const requestId = randomUUID();
   const { token } = await ctx.params;
@@ -61,10 +66,9 @@ export async function POST(
     return fail("not_found", "unknown webhook token", 404, { requestId });
   }
 
-  const rawBody = await req.text();
   const admin = createAdminClient();
 
-  const { data } = await queryTolerantToMissingArchived(
+  const consulta = await queryTolerantToMissingArchived(
     () =>
       admin
         .from("channel_sessions")
@@ -78,6 +82,19 @@ export async function POST(
         .eq("webhook_path_token", token)
         .maybeSingle(),
   );
+  if (consulta.error) {
+    logger.error("[webhook-canal] leitura da sessão falhou", {
+      diagnosticCode: "CHANNEL_SESSION_LOOKUP_FAILED",
+      databaseCode: consulta.error.code ?? null,
+      request_id: requestId,
+    });
+    return fail("internal_error", "channel session lookup failed", 503, {
+      requestId,
+      details: { diagnosticCode: "CHANNEL_SESSION_LOOKUP_FAILED" },
+      headers: { "Retry-After": "5" },
+    });
+  }
+  const { data } = consulta;
 
   const sessao = data as {
     id: string;
@@ -91,6 +108,12 @@ export async function POST(
 
   if (!sessao) return fail("not_found", "unknown webhook token", 404, { requestId });
 
+  // Provider-specific compatibility paths must not turn into aliases for any
+  // other session merely because the neutral route resolves the same token.
+  if (ctx.expectedProvider && sessao.provider !== ctx.expectedProvider) {
+    return fail("not_found", "unknown webhook token", 404, { requestId });
+  }
+
   // Canal arquivado não ingere: o usuário mandou excluí-lo, e aceitar evento em
   // voo ressuscitaria a conversa no inbox com o operador sem poder responder.
   if (sessao.archived_at) {
@@ -99,6 +122,13 @@ export async function POST(
 
   if (!acceptsInboundWebhook(sessao.provider)) {
     return fail("invalid_request", "provider_mismatch", 400, { requestId });
+  }
+
+  // Bound streamed and chunked requests before allocating the body or archiving
+  // it. Telegram updates are capped at 1 MB; oversized bodies are not retried.
+  const rawBody = await lerCorpoLimitado(req, LIMITE_CORPO_WEBHOOK_BYTES);
+  if (rawBody === null) {
+    return fail("invalid_request", "payload_too_large", 413, { requestId });
   }
 
   const cifrado = sessao.webhook_secret_encrypted;

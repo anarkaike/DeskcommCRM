@@ -22,6 +22,27 @@ const MAX_ATTEMPTS = 5;
 /** Depois disto, um evento em `processing` é considerado órfão e volta à fila. */
 const PROCESSING_STALE_MS = 10 * 60 * 1000;
 
+async function settleClaim(
+  admin: SupabaseClient,
+  row: EventRow,
+  values: Record<string, unknown>,
+): Promise<boolean> {
+  if (!row.claim_token) return false;
+  const update = { ...values, claim_token: null };
+  const { data, error } = await admin
+    .from("event_log")
+    .update(update)
+    .eq("id", row.id)
+    .eq("status", "processing")
+    .eq("claim_token", row.claim_token)
+    .select("id");
+  if (error) {
+    logger.warn("[event-log.drain] settle failed", { event_id: row.id, error: error.message });
+    return false;
+  }
+  return Boolean(data?.length);
+}
+
 export interface DrainSummary {
   /**
    * Os `skipped` COM motivo, para o resumo poder ser lido de fora do banco.
@@ -231,7 +252,7 @@ export async function drainEventLog(
       ? { data: [] }
       : await admin
           .from("event_log")
-          .select("id, organization_id, event_type, attempts")
+          .select("id, organization_id, event_type, attempts, claim_token")
           .eq("status", "processing")
           .lt("updated_at", limiteDePresos);
 
@@ -270,6 +291,8 @@ export async function drainEventLog(
   // primeira a tocar incrementa — a segunda encontra `pending` e não faz nada.
   let reclamados = 0;
   for (const preso of presos ?? []) {
+    const claimToken = (preso as { claim_token?: string | null }).claim_token;
+    if (!claimToken) continue;
     const attempts = preso.attempts + 1;
     const dead = attempts >= MAX_ATTEMPTS;
     // `preso.attempts === 0` é a PRIMEIRA volta deste evento — ninguém o
@@ -284,9 +307,11 @@ export async function drainEventLog(
         last_error: motivo,
         next_attempt_at: dead || primeiraVolta ? null : backoffAt(attempts),
         updated_at: nowIso,
+        claim_token: null,
       })
       .eq("id", preso.id)
       .eq("status", "processing")
+      .eq("claim_token", claimToken)
       .select("id");
     if (!tocado?.length) continue;
     reclamados += 1;
@@ -397,17 +422,19 @@ export async function drainEventLog(
     // reclamada, ou seja, de UMA linha, a que vai ser processada agora. Zero
     // consulta a mais, e as 49 linhas do lote que não chegam ao handler nunca
     // pagam o JSONB delas.
+    const claimToken = crypto.randomUUID();
     const { data: claimed } = await admin
       .from("event_log")
-      .update({ status: "processing", updated_at: new Date().toISOString() })
+      .update({ status: "processing", claim_token: claimToken, updated_at: new Date().toISOString() })
       .eq("id", row.id)
       .eq("status", "pending")
       .or(`next_attempt_at.is.null,next_attempt_at.lte.${nowIso}`)
-      .select("id, consumed_by, attempts, payload, metadata, created_at");
+      .select("id, claim_token, consumed_by, attempts, payload, metadata, created_at");
     const reclamada = claimed?.[0] as Partial<
-      Pick<EventRow, "consumed_by" | "attempts" | "payload" | "metadata" | "created_at">
+      Pick<EventRow, "claim_token" | "consumed_by" | "attempts" | "payload" | "metadata" | "created_at">
     > | undefined;
-    if (!reclamada) continue;
+    if (!reclamada?.claim_token) continue;
+    row.claim_token = reclamada.claim_token;
     // ponytail: as colunas são NOT NULL e o `select` as pede, então no banco
     // sempre voltam; o `??` só cobre dublês de teste que devolvem `{ id }`.
     row.consumed_by = reclamada.consumed_by ?? row.consumed_by;
@@ -443,17 +470,15 @@ export async function drainEventLog(
         summary.pulados?.push(
           ...pulados.map((r) => `${row.event_type}/${r.consumer_key}: ${r.detail}`),
         );
-      await admin
-        .from("event_log")
-        .update({
-          status: faltaAlguem ? "pending" : "done",
-          consumed_by: consumedBy,
-          updated_at: new Date().toISOString(),
-          ...(pulados.length
-            ? { last_error: pulados.map((r) => `${r.consumer_key}: ${r.detail}`).join("; ") }
-            : {}),
-        })
-        .eq("id", row.id);
+      const settled = await settleClaim(admin, row, {
+        status: faltaAlguem ? "pending" : "done",
+        consumed_by: consumedBy,
+        updated_at: new Date().toISOString(),
+        ...(pulados.length
+          ? { last_error: pulados.map((r) => `${r.consumer_key}: ${r.detail}`).join("; ") }
+          : {}),
+      });
+      if (!settled) continue;
       if (!faltaAlguem) summary.done += 1;
       else if (falhas.length) summary.retried += 1;
       else summary.deixados_ao_worker = (summary.deixados_ao_worker ?? 0) + 1;
@@ -470,38 +495,34 @@ export async function drainEventLog(
       // retry_at é opcional no HandlerResult — sem ele, aplica o mesmo backoff
       // do branch de erro pra não busy-loop reprocessando a cada tick.
       const retryAt = retry.retry_at ?? backoffAt(row.attempts + 1);
-      await admin
-        .from("event_log")
-        .update({
-          status: "pending",
-          consumed_by: consumedBy,
-          next_attempt_at: retryAt,
-          updated_at: new Date().toISOString(),
-          ...(errors.length
-            ? {
-                last_error: errors
-                  .map((e) => `${e.consumer_key}: ${e.detail ?? "error"}`)
-                  .join("; "),
-              }
-            : {}),
-        })
-        .eq("id", row.id);
+      const settled = await settleClaim(admin, row, {
+        status: "pending",
+        consumed_by: consumedBy,
+        next_attempt_at: retryAt,
+        updated_at: new Date().toISOString(),
+        ...(errors.length
+          ? {
+              last_error: errors
+                .map((e) => `${e.consumer_key}: ${e.detail ?? "error"}`)
+                .join("; "),
+            }
+          : {}),
+      });
+      if (!settled) continue;
       summary.retried += 1;
     } else if (errors.length) {
       const attempts = row.attempts + 1;
       const dead = attempts >= MAX_ATTEMPTS;
       const motivo = errors.map((e) => `${e.consumer_key}: ${e.detail ?? "error"}`).join("; ");
-      await admin
-        .from("event_log")
-        .update({
-          status: dead ? "dead" : "pending",
-          attempts,
-          consumed_by: consumedBy,
-          last_error: motivo,
-          next_attempt_at: dead ? null : backoffAt(attempts),
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", row.id);
+      const settled = await settleClaim(admin, row, {
+        status: dead ? "dead" : "pending",
+        attempts,
+        consumed_by: consumedBy,
+        last_error: motivo,
+        next_attempt_at: dead ? null : backoffAt(attempts),
+        updated_at: new Date().toISOString(),
+      });
+      if (!settled) continue;
       if (dead) await avisarEventoMorto(admin, row, motivo);
       summary[dead ? "dead" : "failed"] += 1;
     } else {
@@ -526,17 +547,15 @@ export async function drainEventLog(
         summary.pulados?.push(
           ...pulados.map((r) => `${row.event_type}/${r.consumer_key}: ${r.detail}`),
         );
-      await admin
-        .from("event_log")
-        .update({
-          status: "done",
-          consumed_by: consumedBy,
-          updated_at: new Date().toISOString(),
-          ...(pulados.length
-            ? { last_error: pulados.map((r) => `${r.consumer_key}: ${r.detail}`).join("; ") }
-            : {}),
-        })
-        .eq("id", row.id);
+      const settled = await settleClaim(admin, row, {
+        status: "done",
+        consumed_by: consumedBy,
+        updated_at: new Date().toISOString(),
+        ...(pulados.length
+          ? { last_error: pulados.map((r) => `${r.consumer_key}: ${r.detail}`).join("; ") }
+          : {}),
+      });
+      if (!settled) continue;
       summary.done += 1;
     }
   }

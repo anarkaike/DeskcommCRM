@@ -424,7 +424,9 @@ describe("drainEventLog — cron driver genérico do event_log (migration 0037)"
     sql(`
       alter table public.event_log disable trigger trg_event_log_touch;
       update public.event_log
-         set status = 'processing', updated_at = now() - interval '30 minutes'
+         set status = 'processing',
+             claim_token = '00000000-0000-4000-8000-000000000009',
+             updated_at = now() - interval '30 minutes'
        where id = '${preso}';
       alter table public.event_log enable trigger trg_event_log_touch;
     `);
@@ -445,7 +447,8 @@ describe("drainEventLog — cron driver genérico do event_log (migration 0037)"
     // Aqui o trigger pode agir à vontade: o que se quer É o instante de agora.
     sql(`
       update public.event_log
-         set status = 'processing'
+         set status = 'processing',
+             claim_token = '00000000-0000-4000-8000-000000000010'
        where id = '${emCurso}';
     `);
 

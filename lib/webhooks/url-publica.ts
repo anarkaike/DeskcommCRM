@@ -12,6 +12,7 @@
  * defeito em potencial — duas telas dizendo URLs diferentes para o MESMO webhook.
  */
 import { env } from "@/lib/env";
+import { urlPublicaUsavel } from "@/lib/escalacao/url-publica";
 
 /** Aceita `NextRequest` e qualquer objeto com estas duas peças (testes). */
 export function basePublicaDaInstalacao(req: { headers: Headers; nextUrl: URL }): string {
@@ -40,6 +41,34 @@ export function basePublicaDoWebhookMeta(req: { headers: Headers; nextUrl: URL }
     return configurada.replace(/\/+$/, "");
   }
   return basePublicaDaInstalacao(req);
+}
+
+/** HTTPS pública configurada para webhooks Telegram; nunca usa Origin/Host recebido. */
+export function basePublicaDoWebhookTelegram(): string | null {
+  const override = env.TELEGRAM_WEBHOOK_BASE_URL.trim();
+  const configurada = override || env.NEXT_PUBLIC_APP_URL.trim();
+  if (!urlPublicaUsavel(configurada)) return null;
+
+  let url: URL;
+  try {
+    url = new URL(configurada);
+  } catch {
+    return null;
+  }
+  const tldReservado = /\.(?:local|internal|test|example|invalid)$/i.test(url.hostname);
+  const portaPermitida = new Set(["", "443", "80", "88", "8443"]).has(url.port);
+  if (
+    url.protocol !== "https:" ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash ||
+    tldReservado ||
+    !portaPermitida
+  ) {
+    return null;
+  }
+  return configurada.replace(/\/+$/, "");
 }
 
 const MAQUINA_LOCAL = new Set(["localhost", "127.0.0.1", "[::1]", "::1", "0.0.0.0"]);

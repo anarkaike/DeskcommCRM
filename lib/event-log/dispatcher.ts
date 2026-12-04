@@ -24,6 +24,8 @@ export interface EventRow {
   metadata: Record<string, unknown>;
   consumed_by: string[];
   attempts: number;
+  /** Presente somente no objeto que saiu de um claim ativo do event_log. */
+  claim_token?: string;
   /**
    * Quando o evento foi EMITIDO — não quando foi lido.
    *

@@ -58,6 +58,8 @@ interface Corpo {
   created_at?: string;
 }
 
+const CLAIM_TOKEN = "00000000-0000-4000-8000-000000000001";
+
 function dublarAdmin(opcoes: {
   /** O que a varredura devolve — linha SEM `payload`/`metadata`, como o select pede. */
   lote?: Array<Record<string, unknown>>;
@@ -86,6 +88,7 @@ function dublarAdmin(opcoes: {
             id,
             consumed_by: daFila.consumed_by ?? [],
             attempts: daFila.attempts ?? 0,
+            claim_token: CLAIM_TOKEN,
             payload: corpo.payload,
             metadata: corpo.metadata,
             created_at: corpo.created_at ?? new Date().toISOString(),
@@ -214,8 +217,18 @@ describe("varredura do event_log — o corpo só do item processado (#3878)", ()
 
     const [claim] = claims(chamadas);
     expect(claim, "o dreno não reclamou a linha").toBeDefined();
+    expect(claim!.dados?.claim_token).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+    );
     const doClaim = colunasDe(claim!);
-    for (const coluna of ["payload", "metadata", "created_at", "consumed_by", "attempts"]) {
+    for (const coluna of [
+      "payload",
+      "metadata",
+      "created_at",
+      "consumed_by",
+      "attempts",
+      "claim_token",
+    ]) {
       expect(doClaim, `o claim não traz ${coluna} — o handler ficaria sem o corpo`).toContain(
         coluna,
       );
@@ -223,7 +236,7 @@ describe("varredura do event_log — o corpo só do item processado (#3878)", ()
   });
 
   it("o handler recebe o corpo que veio do claim, e não uma casca vazia", async () => {
-    const { admin } = dublarAdmin({ lote: [LINHA_DA_FILA], corpos: { e1: CORPO } });
+    const { admin, chamadas } = dublarAdmin({ lote: [LINHA_DA_FILA], corpos: { e1: CORPO } });
 
     const resumo = await drainEventLog(admin as never);
 
@@ -237,6 +250,9 @@ describe("varredura do event_log — o corpo só do item processado (#3878)", ()
     });
     expect(resumo.done).toBe(1);
     expect(resumo.failed).toBe(0);
+    const settle = ultimoUpdateDeEvento(chamadas);
+    expect(settle.filtros).toContainEqual(["claim_token", CLAIM_TOKEN]);
+    expect(settle.dados?.claim_token).toBeNull();
   });
 
   it("fila vazia não faz leitura extra: uma varredura, zero claim", async () => {
@@ -264,6 +280,8 @@ describe("varredura do event_log — o corpo só do item processado (#3878)", ()
     expect(fim.dados?.status).toBe("pending");
     expect(fim.dados?.attempts).toBe(1);
     expect(fim.dados?.next_attempt_at, "sem backoff o evento volta no próximo tique").toBeTruthy();
+    expect(fim.filtros).toContainEqual(["claim_token", CLAIM_TOKEN]);
+    expect(fim.dados?.claim_token).toBeNull();
   });
 
   it("no teto de tentativas, o erro continua matando o evento como antes", async () => {

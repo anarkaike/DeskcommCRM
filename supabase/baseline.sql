@@ -9561,7 +9561,8 @@ alter table public.channel_sessions
 -- provider novo nascem ANTES das constraints abaixo, que as referenciam.
 alter table public.channel_sessions
   add column if not exists telegram_bot_id text,
-  add column if not exists telegram_token_encrypted bytea;
+  add column if not exists telegram_token_encrypted bytea,
+  add column if not exists telegram_bot_connection_id uuid;
 
 -- webchat (migration 9471, chat no site — Spec 36 F1): a chave pública e as origens
 -- nascem ANTES das constraints abaixo. A função das origens também, porque o CHECK
@@ -9620,8 +9621,10 @@ alter table public.channel_sessions
     (provider in ('zernio', 'zernio_social') and zernio_account_id is not null) or
     (provider = 'wacalls'    and wacalls_session_id    is not null) or
     (provider = 'datafy'     and datafy_phone_number_id is not null) or
-    -- Bot do Telegram (migration 9342): endereça pelo id do robô.
-    (provider = 'telegram'   and telegram_bot_id      is not null) or
+    -- Telegram nativo (9342) ou gerenciado (9703); ambos precisam sobreviver
+    -- ao UPDATE antes do backfill 9720 e da harmonização 9719.
+    (provider = 'telegram' and phone_number is null and
+      (telegram_bot_id is not null or telegram_bot_connection_id is not null)) or
     -- Chat no site (9471): endereça pela chave pública do widget.
     (provider = 'webchat'    and webchat_public_key   is not null)
   );
@@ -21798,8 +21801,17 @@ revoke all on function public.fn_google_redact_contact() from public,anon,authen
 drop trigger if exists trg_google_redact_contact on public.contacts;
 create trigger trg_google_redact_contact after update of is_anonymized on public.contacts for each row when(new.is_anonymized is true) execute function public.fn_google_redact_contact();
 -- Backlog sem consumer não era entrega. A revisão durável é a única pendência.
-update public.event_log set status='done',updated_at=now(),last_error='superseded: Google acompanha a revisão atual do compromisso'
- where event_type='agenda.appointment.push_to_google' and status in ('pending','processing');
+-- O baseline é reaplicado no UPDATE. A coluna é criada antes deste backfill
+-- para uma linha processing cumprir o guard claim_token já instalado.
+alter table public.event_log
+  add column if not exists claim_token uuid;
+update public.event_log
+   set status = 'done',
+       claim_token = null,
+       updated_at = now(),
+       last_error = 'superseded: Google acompanha a revisão atual do compromisso'
+ where event_type = 'agenda.appointment.push_to_google'
+   and status in ('pending', 'processing');
 notify pgrst,'reload schema';
 
 create or replace function public.fn_google_resolve(p_org uuid,p_id uuid,p_revision text,p_local_revision text,p_etag text,p_choice text)
@@ -23112,8 +23124,13 @@ with ranked as (
  select id,row_number() over(partition by organization_id,entity_id order by created_at,id) n
  from public.event_log where event_type='conversation.routing_requested' and status in('pending','processing') and entity_id is not null
 )
-update public.event_log e set status='done',metadata=e.metadata||'{"routing_duplicate_recovered":true}'::jsonb
- from ranked r where e.id=r.id and r.n>1;
+update public.event_log e
+   set status = 'done',
+       claim_token = null,
+       metadata = e.metadata || '{"routing_duplicate_recovered":true}'::jsonb
+  from ranked r
+ where e.id = r.id
+   and r.n > 1;
 create unique index if not exists event_log_routing_active_unique on public.event_log(organization_id,entity_id)
  where event_type='conversation.routing_requested' and status in('pending','processing');
 
@@ -87914,82 +87931,3262 @@ create trigger trg_contacts_fusao_e_anonimizacao_so_pelo_servidor_ao_criar
 revoke all on table public.storage_redaction_queue from authenticated;
 grant select on table public.storage_redaction_queue to authenticated;
 
--- ---- VARREDURA anon: função nova nasce exposta em quem ATUALIZA (migration 0116) ----
---
--- ⚠️ DE PROPÓSITO, NENHUMA FUNÇÃO É CRIADA DEPOIS DESTE BLOCO. Apêndice que cria
--- função entra ANTES dele — quem o empurrar para o meio desarma a cura para tudo
--- que vier depois. (O último bloco do arquivo é a chamada das travas do suporte,
--- migration 0274, que não cria função.)
--- Vigiado por `tests/unit/varredura-anon-e-o-ultimo-bloco.test.ts`.
---
--- A 0108 revogou anon numa LISTA de 8 funções, medida num banco instalado do
--- ZERO. Quem ATUALIZA tem outro estado: o `ALTER DEFAULT PRIVILEGES ... GRANT
--- ALL ON FUNCTIONS TO anon` do corpo deste arquivo grava uma entrada em
--- `pg_default_acl` que fica no catálogo PARA SEMPRE, e a partir daí toda função
--- criada em `public` nasce com EXECUTE para anon — inclusive as deste apêndice.
---
--- Medido numa VPS real (2026-08-07), comparando com o que um install fresco
--- produz: 6 definer expostas a anon e 5 a authenticated, entre elas
--- `fn_decrypt_oauth` — alcançável pela anon key, que vai para o browser.
---
--- Lista conserta o estoque e reabre no próximo `create function`. Esta varredura
--- é auto-curativa e roda DEPOIS de tudo que cria função, então cura no mesmo run
--- em que o defeito nasceria. Desfazer o ALTER DEFAULT PRIVILEGES não serve: ele
--- vem do `pg_dump` do Supabase e é reescrito a cada re-aplicação.
---
--- As duas origens de EXECUTE (a mesma lição da 0108): grant DIRETO a anon, que
--- `revoke from public` não remove; e grant a PUBLIC, do qual anon HERDA, que
--- `revoke from anon` não remove. O privilégio EFETIVO de authenticated e
--- service_role é medido ANTES e devolvido depois — tira anon sem tirar leitura.
-do $$
+
+-- ---- Integração Telegram multibot (migrations 9700–9719) ----
+
+
+-- Espelho da migration: supabase/migrations/20261021072100_9700_telegram_bot_connections.sql
+-- manifest: **Registro isolado de bots Telegram por tenant.** Guarda tokens cifrados e bindings de produto em domínio próprio; conexão validada ainda não ativa webhook nem concede papel ou acesso a dados.
+
+create table if not exists public.telegram_bot_connections (
+  id uuid primary key default gen_random_uuid(),
+  organization_id uuid not null references public.organizations(id) on delete cascade,
+  telegram_bot_id text not null,
+  bot_username text,
+  display_name text not null,
+  token_encrypted bytea not null,
+  token_last4 text not null,
+  status text not null default 'draft',
+  created_by uuid references auth.users(id) on delete set null,
+  updated_by uuid references auth.users(id) on delete set null,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  constraint telegram_bot_connections_id_org_unique unique (organization_id, id),
+  constraint telegram_bot_connections_bot_id_format check (telegram_bot_id ~ '^[0-9]{1,20}$'),
+  constraint telegram_bot_connections_status_check check (status in ('draft', 'configured', 'paused', 'error'))
+);
+
+create unique index if not exists telegram_bot_connections_org_bot_unique
+  on public.telegram_bot_connections (organization_id, telegram_bot_id);
+create index if not exists telegram_bot_connections_org_status_idx
+  on public.telegram_bot_connections (organization_id, status, created_at desc);
+
+comment on table public.telegram_bot_connections is
+  'Conexões de bots Bot API Telegram, próprias por organização. Token cifrado por fn_encrypt_oauth e nunca devolvido ao browser. Status configured significa apenas cadastro e bindings salvos; não implica webhook ou envio ativo.';
+comment on column public.telegram_bot_connections.telegram_bot_id is
+  'ID remoto retornado por getMe, mantido como texto para evitar truncamento/conversão de precisão entre runtimes.';
+comment on column public.telegram_bot_connections.token_encrypted is
+  'Token Bot API cifrado por fn_encrypt_oauth. Só service_role acessa a linha; nunca selecionar esta coluna para resposta de API.';
+comment on column public.telegram_bot_connections.token_last4 is
+  'Sufixo curto para identificar a credencial sem revelar o token completo.';
+
+alter table public.telegram_bot_connections enable row level security;
+revoke all on public.telegram_bot_connections from anon, authenticated;
+grant select, insert, update, delete on public.telegram_bot_connections to service_role;
+
+drop trigger if exists trg_telegram_bot_connections_updated_at on public.telegram_bot_connections;
+create trigger trg_telegram_bot_connections_updated_at
+  before update on public.telegram_bot_connections
+  for each row execute function public.fn_set_updated_at();
+
+create table if not exists public.telegram_bot_bindings (
+  id uuid primary key default gen_random_uuid(),
+  organization_id uuid not null references public.organizations(id) on delete cascade,
+  connection_id uuid not null,
+  surface text not null,
+  created_by uuid references auth.users(id) on delete set null,
+  updated_by uuid references auth.users(id) on delete set null,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  constraint telegram_bot_bindings_connection_org_fk
+    foreign key (organization_id, connection_id)
+    references public.telegram_bot_connections (organization_id, id) on delete cascade,
+  constraint telegram_bot_bindings_surface_check
+    check (surface in ('inbox', 'team_alerts', 'human_cases', 'agent_tools', 'mini_app')),
+  constraint telegram_bot_bindings_org_connection_surface_unique unique (organization_id, connection_id, surface)
+);
+
+create index if not exists telegram_bot_bindings_org_surface_idx
+  on public.telegram_bot_bindings (organization_id, surface, connection_id);
+
+comment on table public.telegram_bot_bindings is
+  'Associação configurada entre conexão Telegram e superfície DeskcommCRM. Binding não concede papel, não habilita capacidade especial e só produz efeito quando existir consumidor/runtime correspondente.';
+
+alter table public.telegram_bot_bindings enable row level security;
+revoke all on public.telegram_bot_bindings from anon, authenticated;
+grant select, insert, update, delete on public.telegram_bot_bindings to service_role;
+
+drop trigger if exists trg_telegram_bot_bindings_updated_at on public.telegram_bot_bindings;
+create trigger trg_telegram_bot_bindings_updated_at
+  before update on public.telegram_bot_bindings
+  for each row execute function public.fn_set_updated_at();
+
+create table if not exists public.telegram_bot_surface_capabilities (
+  id uuid primary key default gen_random_uuid(),
+  organization_id uuid not null references public.organizations(id) on delete cascade,
+  connection_id uuid not null,
+  surface text not null,
+  capability text not null,
+  created_by uuid references auth.users(id) on delete set null,
+  created_at timestamptz not null default now(),
+  constraint telegram_bot_surface_capabilities_binding_fk
+    foreign key (organization_id, connection_id, surface)
+    references public.telegram_bot_bindings (organization_id, connection_id, surface) on delete cascade,
+  constraint telegram_bot_surface_capabilities_pair_check check (
+    (surface = 'inbox' and capability in ('receive_messages', 'human_replies', 'ai_replies', 'proactive_send', 'group_messages')) or
+    (surface = 'team_alerts' and capability in ('send_alerts')) or
+    (surface = 'human_cases' and capability in ('read_cases', 'reply_to_cases')) or
+    (surface = 'agent_tools' and capability in ('tool_read', 'tool_write')) or
+    (surface = 'mini_app' and capability in ('mini_app_access'))
+  ),
+  constraint telegram_bot_surface_capabilities_unique unique (connection_id, surface, capability)
+);
+
+create index if not exists telegram_bot_surface_capabilities_org_idx
+  on public.telegram_bot_surface_capabilities (organization_id, connection_id, surface);
+
+comment on table public.telegram_bot_surface_capabilities is
+  'Capacidades explicitamente concedidas ao binding de uma conexão Telegram. Ausência significa desabilitado; permissões administrativas de plataforma não são representáveis aqui.';
+
+alter table public.telegram_bot_surface_capabilities enable row level security;
+revoke all on public.telegram_bot_surface_capabilities from anon, authenticated;
+grant select, insert, update, delete on public.telegram_bot_surface_capabilities to service_role;
+
+create or replace function public.fn_telegram_bot_save_bindings(
+  p_organization_id uuid,
+  p_connection_id uuid,
+  p_bindings jsonb,
+  p_actor_user_id uuid
+) returns boolean
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
 declare
-  f record;
-  tinha_auth boolean;
-  tinha_service boolean;
+  v_binding jsonb;
+  v_capability jsonb;
+  v_surface text;
 begin
-  if to_regrole('anon') is null then
-    return;
+  if jsonb_typeof(p_bindings) is distinct from 'array' then
+    raise exception 'bindings_must_be_array' using errcode = '22023';
+  end if;
+  if not exists (
+    select 1 from public.telegram_bot_connections c
+     where c.organization_id = p_organization_id and c.id = p_connection_id
+  ) then
+    raise exception 'telegram_connection_not_found' using errcode = 'P0002';
   end if;
 
-  for f in
-    select p.oid, p.oid::regprocedure as assinatura
-      from pg_proc p
-      join pg_namespace n on n.oid = p.pronamespace
-     where n.nspname = 'public'
-       and p.prosecdef
+  delete from public.telegram_bot_bindings
+   where organization_id = p_organization_id and connection_id = p_connection_id;
+
+  for v_binding in select value from jsonb_array_elements(p_bindings)
   loop
-    tinha_auth := to_regrole('authenticated') is not null
-                  and has_function_privilege('authenticated', f.oid, 'EXECUTE');
-    tinha_service := to_regrole('service_role') is not null
-                     and has_function_privilege('service_role', f.oid, 'EXECUTE');
-
-    execute format('revoke execute on function %s from public, anon', f.assinatura);
-
-    if tinha_auth then
-      execute format('grant execute on function %s to authenticated', f.assinatura);
+    v_surface := v_binding ->> 'surface';
+    if jsonb_typeof(v_binding -> 'capabilities') is distinct from 'array' then
+      raise exception 'capabilities_must_be_array' using errcode = '22023';
     end if;
-    if tinha_service then
-      execute format('grant execute on function %s to service_role', f.assinatura);
-    end if;
+    insert into public.telegram_bot_bindings (
+      organization_id, connection_id, surface, created_by, updated_by
+    ) values (
+      p_organization_id, p_connection_id, v_surface, p_actor_user_id, p_actor_user_id
+    );
+    for v_capability in select value from jsonb_array_elements(v_binding -> 'capabilities')
+    loop
+      insert into public.telegram_bot_surface_capabilities (
+        organization_id, connection_id, surface, capability, created_by
+      ) values (
+        p_organization_id, p_connection_id, v_surface, v_capability #>> '{}', p_actor_user_id
+      );
+    end loop;
   end loop;
+
+  update public.telegram_bot_connections
+     set status = 'configured', updated_by = p_actor_user_id
+   where organization_id = p_organization_id and id = p_connection_id;
+  return true;
+end;
+$$;
+revoke execute on function public.fn_telegram_bot_save_bindings(uuid, uuid, jsonb, uuid) from public, anon, authenticated;
+grant execute on function public.fn_telegram_bot_save_bindings(uuid, uuid, jsonb, uuid) to service_role;
+
+
+-- Espelho da migration: supabase/migrations/20261021072200_9701_telegram_webhook_lifecycle.sql
+-- manifest: **Ciclo de vida do webhook por bot Telegram.** Persiste apenas o token de caminho opaco e o segredo de verificação cifrado; ativa/pausa/desconecta sem descartar updates pendentes.
+
+alter table public.telegram_bot_connections
+  add column if not exists webhook_path_token text,
+  add column if not exists webhook_secret_encrypted bytea,
+  add column if not exists webhook_last_error text,
+  add column if not exists webhook_last_error_at timestamptz,
+  add column if not exists webhook_connected_at timestamptz;
+
+alter table public.telegram_bot_connections
+  drop constraint if exists telegram_bot_connections_status_check;
+alter table public.telegram_bot_connections
+  add constraint telegram_bot_connections_status_check
+  check (status in ('draft', 'configured', 'active', 'paused', 'disconnected', 'error', 'deleted'));
+
+create unique index if not exists telegram_bot_connections_webhook_path_unique
+  on public.telegram_bot_connections (webhook_path_token)
+  where webhook_path_token is not null;
+-- Um bot só pode ter UM webhook na Bot API; aceitar o mesmo token em dois
+-- tenants faria a última ativação sequestrar silenciosamente o recebimento.
+create unique index if not exists telegram_bot_connections_bot_global_unique
+  on public.telegram_bot_connections (telegram_bot_id);
+
+comment on column public.telegram_bot_connections.webhook_path_token is
+  'Segredo aleatório de URL para resolver webhook do bot; nunca retornado na API autenticada.';
+comment on column public.telegram_bot_connections.webhook_secret_encrypted is
+  'secret_token do header X-Telegram-Bot-Api-Secret-Token cifrado com fn_encrypt_oauth.';
+
+
+-- Espelho da migration: supabase/migrations/20261021072300_9702_telegram_webhook_updates.sql
+-- manifest: **Entrada autenticada e idempotente de updates Telegram.** Persiste o payload para consumo/reprocessamento antes de responder 200 ao Telegram.
+
+create table if not exists public.telegram_webhook_updates (
+  id uuid primary key default gen_random_uuid(),
+  organization_id uuid not null references public.organizations(id) on delete cascade,
+  connection_id uuid not null,
+  update_id bigint not null,
+  update_type text not null,
+  payload jsonb not null,
+  status text not null default 'pending',
+  attempts integer not null default 0,
+  last_error text,
+  received_at timestamptz not null default now(),
+  processed_at timestamptz,
+  constraint telegram_webhook_updates_connection_org_fk
+    foreign key (organization_id, connection_id)
+    references public.telegram_bot_connections (organization_id, id) on delete cascade,
+  constraint telegram_webhook_updates_status_check
+    check (status in ('pending', 'processing', 'processed', 'ignored', 'error')),
+  constraint telegram_webhook_updates_attempts_check check (attempts >= 0),
+  constraint telegram_webhook_updates_connection_update_unique unique (connection_id, update_id)
+);
+
+create index if not exists telegram_webhook_updates_pending_idx
+  on public.telegram_webhook_updates (received_at, id)
+  where status in ('pending', 'error');
+create index if not exists telegram_webhook_updates_org_connection_idx
+  on public.telegram_webhook_updates (organization_id, connection_id, received_at desc);
+
+alter table public.telegram_webhook_updates enable row level security;
+revoke all on public.telegram_webhook_updates from public, anon, authenticated;
+grant select, insert, update, delete on public.telegram_webhook_updates to service_role;
+comment on table public.telegram_webhook_updates is
+  'Fila durável e idempotente dos updates aceitos pelo webhook Telegram. Payload tem dados pessoais e só é acessível via service_role; consumidores devem apagar/reter conforme política LGPD.';
+
+
+-- Espelho da migration: supabase/migrations/20261021072400_9703_telegram_inbox_runtime.sql
+-- manifest: **Canal Telegram no ledger compartilhado da Inbox.** Cria sessão
+-- sem número/engine WAHA, identidade opaca de contato e conversa `telegram`;
+-- não habilita grupos, IA nem envio proativo.
+
+alter table public.channel_sessions add column if not exists telegram_bot_connection_id uuid;
+alter table public.channel_sessions alter column engine drop not null;
+alter table public.telegram_webhook_updates add column if not exists processing_at timestamptz;
+alter table public.telegram_webhook_updates drop constraint if exists telegram_webhook_updates_status_check;
+alter table public.telegram_webhook_updates add constraint telegram_webhook_updates_status_check
+  check (status in ('pending', 'processing', 'processed', 'ignored', 'error', 'deferred'));
+alter table public.telegram_bot_connections add column if not exists deleted_at timestamptz;
+drop index if exists public.telegram_bot_connections_bot_global_unique;
+create unique index if not exists telegram_bot_connections_bot_global_unique
+  on public.telegram_bot_connections (telegram_bot_id) where deleted_at is null;
+drop index if exists public.telegram_bot_connections_org_bot_unique;
+create unique index if not exists telegram_bot_connections_org_bot_unique
+  on public.telegram_bot_connections (organization_id, telegram_bot_id) where deleted_at is null;
+create unique index if not exists channel_sessions_telegram_connection_unique
+  on public.channel_sessions (telegram_bot_connection_id) where telegram_bot_connection_id is not null;
+do $$ begin
+  alter table public.channel_sessions add constraint channel_sessions_telegram_connection_fk
+    foreign key (organization_id, telegram_bot_connection_id)
+    references public.telegram_bot_connections (organization_id, id) on delete restrict;
+exception when duplicate_object then null; end $$;
+
+create or replace function public.fn_upsert_telegram_contact(
+  p_org uuid, p_identity text, p_display_name text
+) returns uuid language plpgsql security definer set search_path = '' as $$
+declare
+  v_id uuid;
+  v_identifier text;
+  v_user_id text;
+  v_identity_contact_id uuid;
+begin
+  if p_identity ~ '^telegram:[0-9]{1,20}:[0-9]{1,20}$' then
+    v_identifier := substring(p_identity from '^telegram:(.*)$');
+    v_user_id := split_part(v_identifier, ':', 2);
+
+    select ci.contact_id into v_id
+      from public.contact_identities ci
+      join public.contacts c on c.organization_id = ci.organization_id and c.id = ci.contact_id
+     where ci.organization_id = p_org and ci.canal = 'telegram'
+       and ci.identificador = v_identifier
+       and c.is_merged_into is null and not coalesce(c.is_anonymized, false);
+    if found then
+      update public.contacts set display_name = coalesce(display_name, nullif(p_display_name, '')),
+        updated_at = now()
+       where id = v_id and organization_id = p_org;
+      return v_id;
+    end if;
+
+    select c.id into v_id from public.contacts c
+     where c.organization_id = p_org and c.social_identity = 'telegram:' || v_user_id
+       and c.is_merged_into is null and not coalesce(c.is_anonymized, false)
+     limit 1;
+    if found then
+      insert into public.contact_identities (organization_id, contact_id, canal, identificador)
+      values (p_org, v_id, 'telegram', v_identifier)
+      on conflict (organization_id, canal, identificador) do nothing;
+      select ci.contact_id into v_identity_contact_id from public.contact_identities ci
+       where ci.organization_id = p_org and ci.canal = 'telegram' and ci.identificador = v_identifier;
+      if v_identity_contact_id <> v_id then
+        raise exception 'telegram_identity_owned_by_another_contact' using errcode = '23505';
+      end if;
+      return v_id;
+    end if;
+
+    insert into public.contacts (organization_id, source, social_identity, display_name, source_metadata)
+    values (p_org, 'telegram', p_identity, nullif(p_display_name, ''), jsonb_build_object('telegram', true))
+    on conflict (organization_id, social_identity) where social_identity is not null and is_merged_into is null
+    do update set display_name = coalesce(contacts.display_name, excluded.display_name), updated_at = now()
+    returning id into v_id;
+
+    insert into public.contact_identities (organization_id, contact_id, canal, identificador)
+    values (p_org, v_id, 'telegram', v_identifier)
+    on conflict (organization_id, canal, identificador) do nothing;
+    select ci.contact_id into v_identity_contact_id from public.contact_identities ci
+     where ci.organization_id = p_org and ci.canal = 'telegram' and ci.identificador = v_identifier;
+    if v_identity_contact_id <> v_id then
+      raise exception 'telegram_identity_owned_by_another_contact' using errcode = '23505';
+    end if;
+    return v_id;
+  end if;
+
+  -- Group identities are not person identities in `contact_identities`.
+  insert into public.contacts (organization_id, source, social_identity, display_name, source_metadata)
+  values (p_org, 'telegram', p_identity, nullif(p_display_name, ''), jsonb_build_object('telegram', true))
+  on conflict (organization_id, social_identity) where social_identity is not null and is_merged_into is null
+  do update set display_name = coalesce(contacts.display_name, excluded.display_name), updated_at = now()
+  returning id into v_id;
+  return v_id;
+end; $$;
+revoke all on function public.fn_upsert_telegram_contact(uuid, text, text) from public, anon, authenticated;
+grant execute on function public.fn_upsert_telegram_contact(uuid, text, text) to service_role;
+
+create or replace function public.fn_upsert_telegram_conversation(
+  p_org uuid, p_contact uuid, p_session uuid
+) returns uuid language plpgsql security definer set search_path = public as $$
+declare v_id uuid;
+begin
+  insert into public.conversations (organization_id, contact_id, channel_session_id, channel, status, is_group, unread_count_for_assignee)
+  values (p_org, p_contact, p_session, 'telegram', 'open', false, 0)
+  on conflict (organization_id, contact_id, channel_session_id) where is_group = false
+  do update set updated_at = now()
+  returning id into v_id;
+  return v_id;
+end; $$;
+revoke all on function public.fn_upsert_telegram_conversation(uuid, uuid, uuid) from public, anon, authenticated;
+grant execute on function public.fn_upsert_telegram_conversation(uuid, uuid, uuid) to service_role;
+
+
+-- Espelho da migration: supabase/migrations/20261021072500_9704_telegram_conversation_destination.sql
+-- manifest: **O destino de resposta Telegram fica na conversa.** A Inbox monta o adapter a partir de conversations.provider_conversation_id; sem persistir o chat_id ali, toda resposta humana era recusada como destinatário ausente.
+
+drop function if exists public.fn_upsert_telegram_conversation(uuid, uuid, uuid);
+
+create or replace function public.fn_upsert_telegram_conversation(
+  p_org uuid, p_contact uuid, p_session uuid, p_provider_conversation_id text
+) returns uuid language plpgsql security definer set search_path = public as $$
+declare v_id uuid;
+begin
+  if p_provider_conversation_id is null or p_provider_conversation_id !~ '^-?[0-9]{1,20}$' then
+    raise exception 'telegram_conversation_id_invalid' using errcode = '22023';
+  end if;
+  insert into public.conversations (
+    organization_id, contact_id, channel_session_id, channel, status,
+    is_group, unread_count_for_assignee, provider_conversation_id
+  ) values (
+    p_org, p_contact, p_session, 'telegram', 'open', false, 0, p_provider_conversation_id
+  )
+  on conflict (organization_id, contact_id, channel_session_id) where is_group = false
+  do update set
+    provider_conversation_id = coalesce(conversations.provider_conversation_id, excluded.provider_conversation_id),
+    updated_at = now()
+  returning id into v_id;
+  return v_id;
+end; $$;
+revoke all on function public.fn_upsert_telegram_conversation(uuid, uuid, uuid, text) from public, anon, authenticated;
+grant execute on function public.fn_upsert_telegram_conversation(uuid, uuid, uuid, text) to service_role;
+
+
+-- Espelho da migration: supabase/migrations/20261021072600_9705_telegram_inbox_groups.sql
+-- manifest: **Grupos Telegram entram na Inbox por allowlist explícita.** IDs e títulos descobertos vêm de updates reais; conversas permanecem humanas e não acionam IA.
+
+alter table public.channel_session_groups
+  drop constraint if exists channel_session_groups_group_chat_id_check;
+alter table public.channel_session_groups
+  add constraint channel_session_groups_group_chat_id_check
+  check (group_chat_id like '%@g.us' or group_chat_id ~ '^-?[0-9]{1,20}$');
+
+drop function if exists public.fn_upsert_telegram_conversation(uuid, uuid, uuid, text);
+create or replace function public.fn_upsert_telegram_conversation(
+  p_org uuid,
+  p_contact uuid,
+  p_session uuid,
+  p_provider_conversation_id text,
+  p_is_group boolean,
+  p_group_chat_id text
+) returns uuid
+language plpgsql security definer set search_path = public as $$
+declare v_id uuid;
+begin
+  if p_provider_conversation_id is null or p_provider_conversation_id !~ '^-?[0-9]{1,20}$' then
+    raise exception 'telegram_conversation_id_invalid' using errcode = '22023';
+  end if;
+  if p_is_group and (p_group_chat_id is null or p_group_chat_id !~ '^-?[0-9]{1,20}$' or p_group_chat_id <> p_provider_conversation_id) then
+    raise exception 'telegram_group_id_invalid' using errcode = '22023';
+  end if;
+  if not p_is_group and p_group_chat_id is not null then
+    raise exception 'telegram_group_id_unexpected' using errcode = '22023';
+  end if;
+
+  if p_is_group then
+    insert into public.conversations (
+      organization_id, contact_id, channel_session_id, channel, status,
+      is_group, group_chat_id, unread_count_for_assignee, provider_conversation_id
+    ) values (
+      p_org, p_contact, p_session, 'telegram', 'open', true, p_group_chat_id, 0, p_provider_conversation_id
+    )
+    on conflict (organization_id, contact_id, channel_session_id, group_chat_id)
+    do update set provider_conversation_id = excluded.provider_conversation_id, updated_at = now()
+    returning id into v_id;
+  else
+    insert into public.conversations (
+      organization_id, contact_id, channel_session_id, channel, status,
+      is_group, unread_count_for_assignee, provider_conversation_id
+    ) values (
+      p_org, p_contact, p_session, 'telegram', 'open', false, 0, p_provider_conversation_id
+    )
+    on conflict (organization_id, contact_id, channel_session_id) where is_group = false
+    do update set
+      provider_conversation_id = coalesce(conversations.provider_conversation_id, excluded.provider_conversation_id),
+      updated_at = now()
+    returning id into v_id;
+  end if;
+  return v_id;
+end; $$;
+revoke all on function public.fn_upsert_telegram_conversation(uuid, uuid, uuid, text, boolean, text) from public, anon, authenticated;
+grant execute on function public.fn_upsert_telegram_conversation(uuid, uuid, uuid, text, boolean, text) to service_role;
+
+-- Compatibility facade for existing server callers; all behavior stays in the
+-- six-argument implementation above.
+create function public.fn_upsert_telegram_conversation(
+  p_org uuid, p_contact uuid, p_session uuid, p_provider_conversation_id text
+) returns uuid language sql security definer set search_path = public as $$
+  select public.fn_upsert_telegram_conversation(
+    p_org, p_contact, p_session, p_provider_conversation_id, false, null
+  );
+$$;
+revoke all on function public.fn_upsert_telegram_conversation(uuid, uuid, uuid, text) from public, anon, authenticated;
+grant execute on function public.fn_upsert_telegram_conversation(uuid, uuid, uuid, text) to service_role;
+
+
+-- Espelho da migration: supabase/migrations/20261021072700_9706_telegram_edit_active_bot.sql
+-- manifest: Mantém o bot Telegram ativo ao salvar alterações de bindings e capacidades; edição não interrompe webhook nem sessão.
+create or replace function public.fn_telegram_bot_save_bindings(
+  p_organization_id uuid,
+  p_connection_id uuid,
+  p_bindings jsonb,
+  p_actor_user_id uuid
+) returns boolean
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_binding jsonb;
+  v_capability jsonb;
+  v_surface text;
+begin
+  if jsonb_typeof(p_bindings) is distinct from 'array' then
+    raise exception 'bindings_must_be_array' using errcode = '22023';
+  end if;
+  if not exists (
+    select 1 from public.telegram_bot_connections c
+     where c.organization_id = p_organization_id and c.id = p_connection_id
+  ) then
+    raise exception 'telegram_connection_not_found' using errcode = 'P0002';
+  end if;
+
+  delete from public.telegram_bot_bindings
+   where organization_id = p_organization_id and connection_id = p_connection_id;
+
+  for v_binding in select value from jsonb_array_elements(p_bindings)
+  loop
+    v_surface := v_binding ->> 'surface';
+    if jsonb_typeof(v_binding -> 'capabilities') is distinct from 'array' then
+      raise exception 'capabilities_must_be_array' using errcode = '22023';
+    end if;
+    insert into public.telegram_bot_bindings (
+      organization_id, connection_id, surface, created_by, updated_by
+    ) values (
+      p_organization_id, p_connection_id, v_surface, p_actor_user_id, p_actor_user_id
+    );
+    for v_capability in select value from jsonb_array_elements(v_binding -> 'capabilities')
+    loop
+      insert into public.telegram_bot_surface_capabilities (
+        organization_id, connection_id, surface, capability, created_by
+      ) values (
+        p_organization_id, p_connection_id, v_surface, v_capability #>> '{}', p_actor_user_id
+      );
+    end loop;
+  end loop;
+
+  update public.telegram_bot_connections
+     set status = case when status = 'active' then 'active' else 'configured' end,
+         updated_by = p_actor_user_id
+   where organization_id = p_organization_id and id = p_connection_id;
+  return true;
+end;
+$$;
+revoke execute on function public.fn_telegram_bot_save_bindings(uuid, uuid, jsonb, uuid) from public, anon, authenticated;
+grant execute on function public.fn_telegram_bot_save_bindings(uuid, uuid, jsonb, uuid) to service_role;
+
+
+-- Espelho da migration: supabase/migrations/20261021072800_9707_telegram_human_cases_operators.sql
+-- manifest: Pareia operadores Telegram a usuários ativos do tenant para consulta e resposta auditável de casos humanos.
+create table if not exists public.telegram_case_pairing_challenges (
+  id uuid primary key default gen_random_uuid(),
+  organization_id uuid not null references public.organizations(id) on delete cascade,
+  connection_id uuid not null,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  code_hash text not null check (code_hash ~ '^[0-9a-f]{64}$'),
+  expires_at timestamptz not null,
+  consumed_at timestamptz,
+  created_at timestamptz not null default now(),
+  constraint telegram_case_pairing_challenges_connection_fk
+    foreign key (organization_id, connection_id)
+    references public.telegram_bot_connections (organization_id, id) on delete cascade
+);
+create index if not exists telegram_case_pairing_challenges_lookup_idx
+  on public.telegram_case_pairing_challenges (organization_id, connection_id, code_hash, expires_at)
+  where consumed_at is null;
+
+create table if not exists public.telegram_case_operators (
+  id uuid primary key default gen_random_uuid(),
+  organization_id uuid not null references public.organizations(id) on delete cascade,
+  connection_id uuid not null,
+  telegram_user_id text not null check (telegram_user_id ~ '^[0-9]{1,20}$'),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  paired_at timestamptz not null default now(),
+  revoked_at timestamptz,
+  constraint telegram_case_operators_connection_fk
+    foreign key (organization_id, connection_id)
+    references public.telegram_bot_connections (organization_id, id) on delete cascade,
+  constraint telegram_case_operators_identity_unique unique (organization_id, connection_id, telegram_user_id)
+);
+create index if not exists telegram_case_operators_active_idx
+  on public.telegram_case_operators (organization_id, connection_id, telegram_user_id)
+  where revoked_at is null;
+create unique index if not exists telegram_case_operators_active_user_unique
+  on public.telegram_case_operators (organization_id, connection_id, user_id)
+  where revoked_at is null;
+
+alter table public.telegram_case_pairing_challenges enable row level security;
+alter table public.telegram_case_operators enable row level security;
+revoke all on public.telegram_case_pairing_challenges from public, anon, authenticated;
+revoke all on public.telegram_case_operators from public, anon, authenticated;
+grant select, insert, update, delete on public.telegram_case_pairing_challenges to service_role;
+grant select, insert, update, delete on public.telegram_case_operators to service_role;
+
+create or replace function public.fn_telegram_case_operator_pair(
+  p_organization_id uuid, p_connection_id uuid, p_code_hash text, p_telegram_user_id text
+) returns uuid language plpgsql security definer set search_path = public, pg_temp as $$
+declare v_challenge public.telegram_case_pairing_challenges%rowtype;
+begin
+  if p_code_hash !~ '^[0-9a-f]{64}$' or p_telegram_user_id !~ '^[0-9]{1,20}$' then return null; end if;
+  select ch.* into v_challenge
+    from public.telegram_case_pairing_challenges ch
+    join public.user_organizations u on u.organization_id=ch.organization_id and u.user_id=ch.user_id
+      and u.revoked_at is null and u.role in ('agent','manager','admin')
+    join public.telegram_bot_connections c on c.organization_id=ch.organization_id and c.id=ch.connection_id
+      and c.status='active' and c.deleted_at is null
+   where ch.organization_id=p_organization_id and ch.connection_id=p_connection_id
+     and ch.code_hash=p_code_hash and ch.consumed_at is null and ch.expires_at>now()
+     and exists (
+       select 1 from public.telegram_bot_bindings b
+        join public.telegram_bot_surface_capabilities sc
+          on sc.organization_id=b.organization_id and sc.connection_id=b.connection_id and sc.surface=b.surface
+        where b.organization_id=p_organization_id and b.connection_id=p_connection_id and b.surface='human_cases'
+        group by b.connection_id
+        having bool_or(sc.capability='read_cases') and bool_or(sc.capability='reply_to_cases')
+     )
+   order by ch.created_at desc limit 1 for update of ch;
+  if not found then return null; end if;
+  update public.telegram_case_pairing_challenges set consumed_at=now()
+   where id=v_challenge.id and consumed_at is null;
+  if not found then return null; end if;
+  update public.telegram_case_operators set revoked_at=now()
+   where organization_id=p_organization_id and connection_id=p_connection_id and user_id=v_challenge.user_id
+     and revoked_at is null and telegram_user_id<>p_telegram_user_id;
+  insert into public.telegram_case_operators (organization_id,connection_id,telegram_user_id,user_id,paired_at,revoked_at)
+  values (p_organization_id,p_connection_id,p_telegram_user_id,v_challenge.user_id,now(),null)
+  on conflict (organization_id,connection_id,telegram_user_id)
+  do update set user_id=excluded.user_id,paired_at=now(),revoked_at=null;
+  return v_challenge.user_id;
+end;
+$$;
+revoke execute on function public.fn_telegram_case_operator_pair(uuid,uuid,text,text) from public, anon, authenticated;
+grant execute on function public.fn_telegram_case_operator_pair(uuid,uuid,text,text) to service_role;
+
+
+-- Espelho da migration: supabase/migrations/20261021072900_9708_telegram_selector_metadata_rls.sql
+-- manifest: Metadados mínimos dos bots Telegram ficam legíveis para membros do tenant via RLS, sem expor tokens cifrados.
+
+-- O seletor de canais usa o cliente autenticado. A tabela de bots continua sem
+-- privilégio de SELECT amplo: só os metadados usados pelo filtro podem ser lidos.
+-- `token_encrypted` e demais colunas de credencial permanecem exclusivos da
+-- service_role.
+revoke select on public.telegram_bot_connections from anon, authenticated;
+grant select (id, organization_id, status, deleted_at)
+  on public.telegram_bot_connections to authenticated;
+
+drop policy if exists telegram_bot_connections_select_tenant on public.telegram_bot_connections;
+create policy telegram_bot_connections_select_tenant
+  on public.telegram_bot_connections
+  for select to authenticated
+  using (organization_id in (select public.fn_user_org_ids()));
+
+-- As capacidades não são segredo, mas continuam isoladas por organização.
+revoke select on public.telegram_bot_surface_capabilities from anon, authenticated;
+grant select (organization_id, connection_id, surface, capability)
+  on public.telegram_bot_surface_capabilities to authenticated;
+
+drop policy if exists telegram_bot_surface_capabilities_select_tenant on public.telegram_bot_surface_capabilities;
+create policy telegram_bot_surface_capabilities_select_tenant
+  on public.telegram_bot_surface_capabilities
+  for select to authenticated
+  using (organization_id in (select public.fn_user_org_ids()));
+
+
+-- Espelho da migration: supabase/migrations/20261026220002_9718_telegram_team_groups.sql
+-- manifest: Configura capacidades internas independentes por grupo Telegram sem alterar a allowlist da Inbox.
+create unique index if not exists channel_session_groups_org_id_uidx
+  on public.channel_session_groups (organization_id, id);
+
+create table if not exists public.telegram_team_group_settings (
+  id uuid primary key default gen_random_uuid(),
+  organization_id uuid not null references public.organizations(id) on delete cascade,
+  connection_id uuid not null,
+  channel_session_group_id uuid not null,
+  group_chat_id text not null check (group_chat_id ~ '^-?[0-9]{1,20}$'),
+  case_alerts_enabled boolean not null default false,
+  case_actions_enabled boolean not null default false,
+  team_assistant_enabled boolean not null default false,
+  membership_state text not null default 'unknown'
+    check (membership_state in ('unknown','healthy','stale','suspended')),
+  membership_checked_at timestamptz,
+  membership_last_update_id bigint,
+  assistant_disabled_reason text,
+  created_by uuid references auth.users(id) on delete set null,
+  updated_by uuid references auth.users(id) on delete set null,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  constraint telegram_team_group_settings_connection_fk
+    foreign key (organization_id, connection_id)
+    references public.telegram_bot_connections (organization_id, id) on delete cascade,
+  constraint telegram_team_group_settings_group_fk
+    foreign key (organization_id, channel_session_group_id)
+    references public.channel_session_groups (organization_id, id) on delete cascade,
+  constraint telegram_team_group_settings_group_unique unique (organization_id, connection_id, group_chat_id),
+  constraint telegram_team_group_settings_row_unique unique (organization_id, id)
+);
+
+create table if not exists public.telegram_team_group_members (
+  id uuid primary key default gen_random_uuid(),
+  organization_id uuid not null references public.organizations(id) on delete cascade,
+  group_setting_id uuid not null,
+  telegram_user_id text not null check (telegram_user_id ~ '^[0-9]{1,20}$'),
+  paired_user_id uuid references auth.users(id) on delete set null,
+  display_name text,
+  username text,
+  membership_status text not null default 'unknown'
+    check (membership_status in ('unknown','member','left','restricted')),
+  observed_at timestamptz not null default now(),
+  last_update_id bigint,
+  can_use_assistant boolean not null default false,
+  can_act_on_cases boolean not null default false,
+  can_approve_members boolean not null default false,
+  reviewed_by uuid references auth.users(id) on delete set null,
+  reviewed_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  constraint telegram_team_group_members_setting_fk
+    foreign key (organization_id, group_setting_id)
+    references public.telegram_team_group_settings (organization_id, id) on delete cascade,
+  constraint telegram_team_group_members_identity_unique
+    unique (organization_id, group_setting_id, telegram_user_id)
+);
+
+create index if not exists telegram_team_group_settings_org_idx
+  on public.telegram_team_group_settings (organization_id, connection_id);
+create index if not exists telegram_team_group_members_lookup_idx
+  on public.telegram_team_group_members (organization_id, group_setting_id, membership_status);
+
+alter table public.telegram_team_group_settings enable row level security;
+alter table public.telegram_team_group_members enable row level security;
+revoke all on public.telegram_team_group_settings from public, anon, authenticated;
+revoke all on public.telegram_team_group_members from public, anon, authenticated;
+grant select, insert, update, delete on public.telegram_team_group_settings to service_role;
+grant select, insert, update, delete on public.telegram_team_group_members to service_role;
+
+drop policy if exists telegram_team_group_settings_select on public.telegram_team_group_settings;
+create policy telegram_team_group_settings_select on public.telegram_team_group_settings
+  for select to authenticated
+  using (organization_id in (
+    select org_id from public.fn_user_org_ids() org_id
+    where public.fn_user_role_in_org(org_id) in ('manager','admin')
+  ));
+drop policy if exists telegram_team_group_members_select on public.telegram_team_group_members;
+create policy telegram_team_group_members_select on public.telegram_team_group_members
+  for select to authenticated
+  using (organization_id in (
+    select org_id from public.fn_user_org_ids() org_id
+    where public.fn_user_role_in_org(org_id) in ('manager','admin')
+  ));
+
+comment on table public.telegram_team_group_settings is
+  'Canonical internal-capability settings per Telegram group; channel_session_groups.enabled remains only the Inbox allowlist.';
+comment on column public.telegram_team_group_settings.membership_state is
+  'Security state. AI and case writes require healthy; Telegram Bot API does not provide a complete member inventory.';
+
+
+-- Espelho da migration: supabase/migrations/20261026220100_9710_telegram_team_cases_runtime.sql
+-- manifest: Telegram team cases runtime.
+
+alter table public.telegram_team_group_settings
+  add column if not exists membership_attested_at timestamptz,
+  add column if not exists membership_attested_by uuid references auth.users(id) on delete set null;
+
+create table if not exists public.telegram_case_alert_config (
+  organization_id uuid primary key references public.organizations(id) on delete cascade,
+  group_setting_id uuid not null,
+  enabled boolean not null default false,
+  updated_by uuid references auth.users(id) on delete set null,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  constraint telegram_case_alert_config_group_fk foreign key (organization_id, group_setting_id)
+    references public.telegram_team_group_settings (organization_id, id) on delete cascade
+);
+
+create table if not exists public.telegram_case_alert_deliveries (
+  id uuid primary key default gen_random_uuid(),
+  organization_id uuid not null references public.organizations(id) on delete cascade,
+  case_id uuid not null references public.agent_cases(id) on delete cascade,
+  group_setting_id uuid not null,
+  connection_id uuid not null,
+  message_id text,
+  status text not null default 'pending' check (status in ('pending','sending','sent','failed','cancelled')),
+  error_code text,
+  attempts smallint not null default 0 check (attempts between 0 and 10),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  sent_at timestamptz,
+  constraint telegram_case_alert_deliveries_group_fk foreign key (organization_id, group_setting_id)
+    references public.telegram_team_group_settings (organization_id, id) on delete cascade,
+  constraint telegram_case_alert_deliveries_connection_fk foreign key (organization_id, connection_id)
+    references public.telegram_bot_connections (organization_id, id) on delete cascade,
+  constraint telegram_case_alert_deliveries_unique unique (organization_id, case_id, group_setting_id)
+);
+
+create table if not exists public.telegram_case_interactions (
+  id uuid primary key default gen_random_uuid(),
+  organization_id uuid not null references public.organizations(id) on delete cascade,
+  connection_id uuid not null,
+  group_setting_id uuid not null,
+  update_id bigint,
+  telegram_user_id text not null check (telegram_user_id ~ '^[0-9]{1,20}$'),
+  actor_user_id uuid references auth.users(id) on delete set null,
+  case_id uuid references public.agent_cases(id) on delete set null,
+  action text not null check (action in ('list_open','list_closed','view_case','guide_reply','guide_question','resolve','escalate','approve_member')),
+  status text not null default 'received' check (status in ('received','confirmed','completed','rejected','expired')),
+  callback_token_hash text unique,
+  group_message_id text,
+  reply_to_message_id text,
+  expires_at timestamptz,
+  consumed_at timestamptz,
+  created_at timestamptz not null default now(),
+  constraint telegram_case_interactions_connection_fk foreign key (organization_id, connection_id)
+    references public.telegram_bot_connections (organization_id, id) on delete cascade,
+  constraint telegram_case_interactions_group_fk foreign key (organization_id, group_setting_id)
+    references public.telegram_team_group_settings (organization_id, id) on delete cascade,
+  constraint telegram_case_interactions_update_unique unique (connection_id, update_id)
+);
+
+create index if not exists telegram_case_alert_deliveries_pending_idx
+  on public.telegram_case_alert_deliveries (organization_id, status, created_at);
+create index if not exists telegram_case_interactions_expiry_idx
+  on public.telegram_case_interactions (expires_at) where status in ('received','confirmed');
+
+alter table public.telegram_case_alert_config enable row level security;
+alter table public.telegram_case_alert_deliveries enable row level security;
+alter table public.telegram_case_interactions enable row level security;
+revoke all on public.telegram_case_alert_config, public.telegram_case_alert_deliveries, public.telegram_case_interactions from public, anon, authenticated;
+grant select, insert, update, delete on public.telegram_case_alert_config, public.telegram_case_alert_deliveries, public.telegram_case_interactions to service_role;
+
+comment on column public.telegram_team_group_settings.membership_attested_at is
+  'Explicit admin attestation of observed Telegram roster; Bot API cannot enumerate all group members. New membership event clears this attestation.';
+comment on table public.telegram_case_alert_config is
+  'Organization alert destination references canonical per-group settings; group permissions are not duplicated.';
+comment on table public.telegram_case_alert_deliveries is
+  'Idempotent minimal Telegram alert receipts; no case text, contact data or transcript.';
+comment on table public.telegram_case_interactions is
+  'Idempotent Telegram group action/callback correlation; no message body retained.';
+
+
+-- Espelho da migration: supabase/migrations/20261026220200_9711_shared_case_alert_destination.sql
+-- manifest: use one canonical case-alert destination for WhatsApp or a Telegram team group.
+alter table public.config_aviso_de_caso
+  add column if not exists destino_tipo text not null default 'whatsapp',
+  add column if not exists telegram_group_setting_id uuid;
+
+alter table public.config_aviso_de_caso
+  alter column telefone_destino drop not null;
+
+alter table public.config_aviso_de_caso
+  drop constraint if exists config_aviso_de_caso_destino_tipo_check;
+alter table public.config_aviso_de_caso
+  add constraint config_aviso_de_caso_destino_tipo_check
+  check (destino_tipo in ('whatsapp','telegram'));
+
+alter table public.config_aviso_de_caso
+  drop constraint if exists config_aviso_de_caso_telegram_group_fk;
+alter table public.config_aviso_de_caso
+  add constraint config_aviso_de_caso_telegram_group_fk
+  foreign key (organization_id, telegram_group_setting_id)
+  references public.telegram_team_group_settings(organization_id, id)
+  on delete set null (telegram_group_setting_id);
+
+alter table public.config_aviso_de_caso
+  drop constraint if exists config_aviso_de_caso_destination_shape;
+alter table public.config_aviso_de_caso
+  add constraint config_aviso_de_caso_destination_shape check (
+    (destino_tipo='whatsapp' and telegram_group_setting_id is null
+      and (telefone_destino is not null or ligado=false))
+    or
+    (destino_tipo='telegram' and channel_session_id is null and telefone_destino is null
+      and destino_jid is null and resposta_whatsapp_habilitada=false
+      and (telegram_group_setting_id is not null or ligado=false))
+  );
+
+create or replace function public.fn_aviso_de_caso_coerente()
+returns trigger
+language plpgsql
+set search_path = public, pg_temp
+as $$
+begin
+  if new.channel_session_id is not null or new.telefone_destino is not null then
+    new.destino_tipo := 'whatsapp';
+    new.telegram_group_setting_id := null;
+  end if;
+  if new.destino_tipo = 'telegram' then
+    new.channel_session_id := null;
+    new.telefone_destino := null;
+    new.destino_jid := null;
+    new.resposta_whatsapp_habilitada := false;
+    if new.telegram_group_setting_id is null then
+      new.ligado := false;
+    end if;
+  else
+    new.telegram_group_setting_id := null;
+    if new.channel_session_id is null or new.telefone_destino is null then
+      new.ligado := false;
+    end if;
+  end if;
+  return new;
+end;
+$$;
+revoke all on function public.fn_aviso_de_caso_coerente() from public, anon, authenticated;
+
+-- Migrate the earlier Telegram-only pointer into the same canonical row.
+do $$
+declare
+  r record;
+begin
+  if to_regclass('public.telegram_case_alert_config') is not null then
+    for r in execute 'select organization_id, group_setting_id, enabled, updated_by from public.telegram_case_alert_config' loop
+      if r.enabled then
+        insert into public.config_aviso_de_caso
+          (organization_id, destino_tipo, telegram_group_setting_id, channel_session_id,
+           telefone_destino, destino_jid, rotulo, ligado, resposta_whatsapp_habilitada,
+           criado_por, atualizado_por)
+        values
+          (r.organization_id, 'telegram', r.group_setting_id, null, null, null, null, true, false,
+           r.updated_by, r.updated_by)
+        on conflict (organization_id) do update set
+          destino_tipo='telegram', telegram_group_setting_id=excluded.telegram_group_setting_id,
+          channel_session_id=null, telefone_destino=null, destino_jid=null,
+          resposta_whatsapp_habilitada=false, ligado=true, atualizado_por=excluded.atualizado_por,
+          updated_at=now();
+      end if;
+    end loop;
+    drop table public.telegram_case_alert_config;
+  end if;
+end;
+$$;
+
+create or replace function public.fn_definir_aviso_de_caso_telegram(
+  p_org uuid,
+  p_group_setting_id uuid
+) returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_group public.telegram_team_group_settings;
+begin
+  if auth.uid() is null or p_org is null
+     or not public.fn_role_at_least(p_org, 'admin')
+     or not public.fn_support_write_allowed(p_org) then
+    raise exception 'aviso_de_caso_forbidden' using errcode = '42501';
+  end if;
+  if not public.fn_session_mfa_proven() then
+    raise exception 'aviso_de_caso_mfa_required' using errcode = '42501';
+  end if;
+
+  if p_group_setting_id is not null then
+    select t.* into v_group
+      from public.telegram_team_group_settings t
+      join public.telegram_bot_connections c
+        on c.organization_id=t.organization_id and c.id=t.connection_id
+     where t.organization_id=p_org and t.id=p_group_setting_id
+       and t.case_alerts_enabled=true and t.membership_state='healthy'
+       and t.membership_attested_at is not null and c.status='active' and c.deleted_at is null
+       and exists (
+         select 1 from public.telegram_bot_surface_capabilities x
+          where x.organization_id=t.organization_id and x.connection_id=t.connection_id
+            and x.surface='team_alerts' and x.capability='send_alerts'
+       )
+     for update of t;
+    if not found then
+      raise exception 'telegram_case_alert_group_ineligible' using errcode = '22023';
+    end if;
+  end if;
+
+  insert into public.config_aviso_de_caso
+    (organization_id,destino_tipo,telegram_group_setting_id,channel_session_id,
+     telefone_destino,destino_jid,rotulo,ligado,resposta_whatsapp_habilitada,
+     criado_por,atualizado_por)
+  values
+    (p_org,'telegram',p_group_setting_id,null,null,null,null,p_group_setting_id is not null,false,auth.uid(),auth.uid())
+  on conflict (organization_id) do update set
+    destino_tipo='telegram', telegram_group_setting_id=excluded.telegram_group_setting_id,
+    channel_session_id=null, telefone_destino=null, destino_jid=null, rotulo=null,
+    ligado=excluded.ligado, resposta_whatsapp_habilitada=false,
+    atualizado_por=auth.uid(), updated_at=now();
+
+  return jsonb_build_object('saved',true,'destino_tipo','telegram','group_setting_id',p_group_setting_id);
+end;
+$$;
+revoke all on function public.fn_definir_aviso_de_caso_telegram(uuid,uuid) from public, anon;
+grant execute on function public.fn_definir_aviso_de_caso_telegram(uuid,uuid) to authenticated;
+
+comment on column public.config_aviso_de_caso.destino_tipo is
+  'Canonical case-alert destination kind; both WhatsApp and Telegram settings use this single organization row.';
+comment on column public.config_aviso_de_caso.telegram_group_setting_id is
+  'Selected Telegram team group when destino_tipo=telegram; group capabilities remain on telegram_team_group_settings.';
+
+
+-- Espelho da migration: supabase/migrations/20261026220400_9713_telegram_group_case_read_grant.sql
+-- manifest: Separe consulta de casos das permissões de resposta para permitir operadores observadores em grupos Telegram.
+alter table public.telegram_team_group_members
+  add column if not exists can_read_cases boolean not null default false;
+
+-- Preserva acesso de leitura já implícito para quem podia agir antes desta granularidade.
+update public.telegram_team_group_members
+   set can_read_cases=true
+ where can_act_on_cases=true and can_read_cases=false;
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+     where conname='telegram_team_group_members_act_requires_read'
+       and conrelid='public.telegram_team_group_members'::regclass
+  ) then
+    alter table public.telegram_team_group_members
+      add constraint telegram_team_group_members_act_requires_read
+      check (not can_act_on_cases or can_read_cases);
+  end if;
 end $$;
 
--- regra 2 (authenticated): as 5 que o update abriu e o install não abre. Aqui não
--- cabe varredura — `authenticated` PRECISA de EXECUTE nos helpers de RLS e em
--- `retrieve_top_k_chunks` (num install fresco ele tem). É julgamento por função,
--- e o alvo de cada linha é o valor que um install fresco produz, medido.
-revoke execute on function public.fn_audit_log_row() from authenticated;
-revoke execute on function public.fn_decrypt_oauth(bytea) from authenticated;
-revoke execute on function public.fn_encrypt_oauth(text) from authenticated;
-revoke execute on function public.fn_lgpd_cascade_redact_contact(uuid, uuid, uuid) from authenticated;
-revoke execute on function public.fn_update_budget_consumption() from authenticated;
+comment on column public.telegram_team_group_members.can_read_cases is
+  'Allows a paired, reviewed operator to list and inspect cases in this group without permission to act on them.';
 
-grant execute on function public.fn_audit_log_row() to service_role;
-grant execute on function public.fn_decrypt_oauth(bytea) to service_role;
-grant execute on function public.fn_encrypt_oauth(text) to service_role;
-grant execute on function public.fn_lgpd_cascade_redact_contact(uuid, uuid, uuid) to service_role;
-grant execute on function public.fn_update_budget_consumption() to service_role;
 
+-- 9714 amplia a constraint única criada no espelho de 9705 acima; não a recria.
+
+
+-- Espelho da migration: supabase/migrations/20261026220600_9715_telegram_team_assistant_runtime.sql
+-- manifest: Enable the isolated, read-only Telegram team case assistant.
+alter table public.telegram_case_interactions
+  drop constraint if exists telegram_case_interactions_action_check;
+
+alter table public.telegram_case_interactions
+  add constraint telegram_case_interactions_action_check
+  check (action in ('list_open','list_closed','view_case','guide_reply','guide_question','resolve','escalate','approve_member','deny_member','assistant_reply'));
+
+comment on column public.telegram_team_group_settings.team_assistant_enabled is
+  'Opt-in read-only assistant for verified members replying to case cards in this Telegram group; it cannot mutate cases or message customers.';
+
+
+-- Espelho da migration: supabase/migrations/20261027090000_9716_telegram_member_review_callbacks.sql
+-- manifest: Registra aprovação segura de participantes Telegram como observadores e correlaciona callbacks de aprovação.
+alter table public.telegram_team_group_members
+  add column if not exists approval_state text not null default 'pending';
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conname='telegram_team_group_members_approval_state_check'
+      and conrelid='public.telegram_team_group_members'::regclass
+  ) then
+    alter table public.telegram_team_group_members
+      add constraint telegram_team_group_members_approval_state_check
+      check (approval_state in ('pending','approved','observer','denied'));
+  end if;
+end $$;
+
+update public.telegram_team_group_members
+   set approval_state=case when reviewed_at is not null then 'approved' else 'pending' end
+ where approval_state='pending' and reviewed_at is not null;
+
+alter table public.telegram_case_interactions
+  add column if not exists target_telegram_user_id text
+  check (target_telegram_user_id ~ '^[0-9]{1,20}$');
+
+-- 9716 amplia a constraint única acima com a ação `deny_member`.
+
+comment on column public.telegram_team_group_members.approval_state is
+  'Review state for an observed Telegram participant. Observers and denied members never receive CRM action grants.';
+comment on column public.telegram_case_interactions.target_telegram_user_id is
+  'Observed Telegram participant targeted by a short-lived approve/deny membership callback.';
+
+
+-- Espelho da migration: supabase/migrations/20261125180001_9719_telegram_bot_managed_and_native.sql
+-- manifest: O provider `telegram` aceita os dois adaptadores do repositório:
+-- o canal nativo do Bot API (`telegram_bot_id`, migration 9342) e a integração
+-- gerenciada do fork (`telegram_bot_connection_id`, migrations 9700–9716).
+-- A migration 9342 passou a exigir `telegram_bot_id` depois de a 9703 já ter
+-- definido o identificador próprio da conexão gerenciada. A constraint precisa
+-- aceitar uma ou outra chave e continuar exigindo ausência de telefone.
+
+do $$
+begin
+  alter table public.channel_sessions
+    drop constraint if exists channel_sessions_provider_ref_check;
+
+  alter table public.channel_sessions
+    add constraint channel_sessions_provider_ref_check check (
+      (provider = 'waha' and waha_session_name is not null) or
+      (provider = 'meta_cloud' and meta_phone_number_id is not null) or
+      (provider in ('zernio', 'zernio_social') and zernio_account_id is not null) or
+      (provider = 'wacalls' and wacalls_session_id is not null) or
+      (provider = 'datafy' and datafy_phone_number_id is not null) or
+      (provider = 'telegram' and phone_number is null and
+        (telegram_bot_id is not null or telegram_bot_connection_id is not null)) or
+      (provider = 'webchat' and webchat_public_key is not null)
+    );
+end
+$$;
+
+-- manifest: **Canaliza o Telegram pela identidade de sessão do core e registra aliases do usuário em `contact_identities`.** Preenche `telegram_bot_id` sem tolerar colisões entre sessões e preserva contatos multibot legados ao mapear IDs por mensagens existentes.
+
+-- A sessão canônica passa a carregar a identidade provider em todas as
+-- conexões gerenciadas. Falha fechada: duas sessões não podem reivindicar um
+-- mesmo bot, pois o Telegram mantém um único webhook por bot.
+do $$
+begin
+  if exists (
+    select 1
+      from public.channel_sessions s
+      join public.telegram_bot_connections c
+        on c.organization_id = s.organization_id
+       and c.id = s.telegram_bot_connection_id
+     where s.provider = 'telegram'
+       and s.telegram_bot_id is not null
+       and s.telegram_bot_id <> c.telegram_bot_id
+  ) then
+    raise exception 'telegram_session_identity_mismatch' using errcode = '23514';
+  end if;
+
+  if exists (
+    select coalesce(s.telegram_bot_id, c.telegram_bot_id)
+      from public.channel_sessions s
+      left join public.telegram_bot_connections c
+        on c.organization_id = s.organization_id
+       and c.id = s.telegram_bot_connection_id
+     where s.provider = 'telegram'
+       and s.archived_at is null
+       and coalesce(s.telegram_bot_id, c.telegram_bot_id) is not null
+     group by coalesce(s.telegram_bot_id, c.telegram_bot_id)
+    having count(*) > 1
+  ) then
+    raise exception 'telegram_active_session_identity_collision' using errcode = '23505';
+  end if;
+
+  if exists (
+    select 1
+      from public.channel_sessions s
+      join public.telegram_bot_connections c
+        on c.organization_id = s.organization_id
+       and c.id = s.telegram_bot_connection_id
+      join public.channel_sessions other
+        on other.webhook_path_token = c.webhook_path_token
+       and other.id <> s.id
+     where s.provider = 'telegram'
+       and s.archived_at is null
+       and c.status = 'active'
+       and c.deleted_at is null
+       and c.webhook_path_token is not null
+       and c.webhook_secret_encrypted is not null
+  ) then
+    raise exception 'telegram_webhook_path_collision' using errcode = '23505';
+  end if;
+end
+$$;
+
+update public.channel_sessions s
+   set telegram_bot_id = c.telegram_bot_id,
+       telegram_token_encrypted = case when c.status = 'deleted' or c.deleted_at is not null then null else c.token_encrypted end,
+       display_name = c.display_name,
+       -- Core requires an opaque path even while stopped; keep its generated path
+       -- unless an active legacy webhook path is being adopted.
+       webhook_path_token = case when c.status = 'active' and c.deleted_at is null and c.webhook_path_token is not null and c.webhook_secret_encrypted is not null then c.webhook_path_token else s.webhook_path_token end,
+       webhook_secret_encrypted = case when c.status = 'active' and c.deleted_at is null and c.webhook_path_token is not null and c.webhook_secret_encrypted is not null then c.webhook_secret_encrypted else s.webhook_secret_encrypted end,
+       status = case when c.status = 'active' and c.deleted_at is null and c.webhook_path_token is not null and c.webhook_secret_encrypted is not null then 'WORKING' else 'STOPPED' end,
+       status_reason = case
+         when c.status = 'active' and c.deleted_at is null and c.webhook_path_token is not null and c.webhook_secret_encrypted is not null then null
+         when c.status = 'paused' then 'telegram_paused'
+         when c.status = 'disconnected' then 'telegram_disconnected'
+         when c.status = 'deleted' or c.deleted_at is not null then 'telegram_connection_deleted'
+         when c.status = 'error' then 'telegram_connection_error'
+         else 'telegram_webhook_pending'
+       end
+  from public.telegram_bot_connections c
+ where s.organization_id = c.organization_id
+   and s.telegram_bot_connection_id = c.id
+   and s.provider = 'telegram';
+
+-- The fork keyed message deliveries by connection id, while the core keys by
+-- provider bot id. Convert historical IDs before replay can meet these rows.
+-- Ambiguous/unresolvable data stops the migration; no message is deleted.
+do $$
+begin
+  if exists (
+    select 1
+      from public.messages m
+      join public.channel_sessions s
+        on s.organization_id = m.organization_id
+       and s.id = m.channel_session_id
+       and s.provider = 'telegram'
+     where m.external_id ~ '^telegram:[0-9a-fA-F-]{36}:-?[0-9]{1,20}:[0-9]{1,20}$'
+       and coalesce(s.telegram_bot_id, '') !~ '^[0-9]{1,20}$'
+  ) then
+    raise exception 'telegram_legacy_external_id_bot_unresolved' using errcode = '23503';
+  end if;
+
+  if exists (
+    select 1
+      from public.messages m
+      join public.channel_sessions s
+        on s.organization_id = m.organization_id
+       and s.id = m.channel_session_id
+       and s.provider = 'telegram'
+      join public.messages existing
+        on existing.organization_id = m.organization_id
+       and existing.external_id = 'tg:' || s.telegram_bot_id || ':'
+         || split_part(m.external_id, ':', 3) || ':' || split_part(m.external_id, ':', 4)
+       and existing.id <> m.id
+     where m.external_id ~ '^telegram:[0-9a-fA-F-]{36}:-?[0-9]{1,20}:[0-9]{1,20}$'
+  ) then
+    raise exception 'telegram_legacy_external_id_collision' using errcode = '23505';
+  end if;
+end
+$$;
+
+update public.messages m
+   set external_id = 'tg:' || s.telegram_bot_id || ':'
+     || split_part(m.external_id, ':', 3) || ':' || split_part(m.external_id, ':', 4)
+  from public.channel_sessions s
+ where s.organization_id = m.organization_id
+   and s.id = m.channel_session_id
+   and s.provider = 'telegram'
+   and m.external_id ~ '^telegram:[0-9a-fA-F-]{36}:-?[0-9]{1,20}:[0-9]{1,20}$';
+
+-- Telegram identity in the shared table is `<bot_id>:<user_id>`. It is scoped
+-- by bot because `contacts.social_identity` remains one field per CRM contact.
+create or replace function public.fn_identificador_canonico(p_canal text, p_valor text)
+returns text
+language sql
+immutable
+parallel safe
+set search_path = ''
+as $$
+  with perfil as (
+    select nullif(
+      regexp_replace(
+        regexp_replace(
+          regexp_replace(
+            regexp_replace(lower(btrim(coalesce(p_valor, ''))), '^https?://', ''),
+            '^(www\.|m\.)?(instagram\.com|facebook\.com|fb\.com|fb\.me)/', ''),
+          '[?#].*$', ''),
+        '/+$', ''),
+      '') as v
+  ),
+  limpo as (select nullif(regexp_replace(perfil.v, '^@+', ''), '') as v from perfil)
+  select case
+    when p_canal = 'instagram' then
+      case when l.v ~ '^[a-z0-9._]{1,30}$' and l.v !~ '^\.+$' then l.v else null end
+    when p_canal = 'facebook' then
+      case when l.v ~ '^[a-z0-9._-]{1,64}$' then l.v else null end
+    when p_canal = 'telegram' then
+      case when l.v ~ '^[0-9]{1,20}:[0-9]{1,20}$' then l.v else null end
+    else null
+  end
+  from limpo l;
+$$;
+revoke execute on function public.fn_identificador_canonico(text, text) from public, anon;
+grant execute on function public.fn_identificador_canonico(text, text) to authenticated, service_role;
+
+alter table public.contact_identities drop constraint if exists contact_identities_canal_check;
+alter table public.contact_identities add constraint contact_identities_canal_check
+  check (canal in ('instagram', 'facebook', 'telegram'));
+alter table public.contact_identities drop constraint if exists contact_identities_identificador_canonico;
+alter table public.contact_identities add constraint contact_identities_identificador_canonico
+  check (
+    identificador = public.fn_identificador_canonico(canal, identificador)
+    and char_length(identificador) between 1 and 320
+  );
+
+-- Both native and managed adapters call this single resolver. The legacy
+-- `telegram:<user>` contact is checked once for existing installs, then linked
+-- through the core identity catalog so the same person is not split by bot.
+create or replace function public.fn_upsert_telegram_contact(
+  p_org uuid, p_identity text, p_display_name text
+) returns uuid language plpgsql security definer set search_path = '' as $$
+declare
+  v_contact_id uuid;
+  v_identifier text;
+  v_user_id text;
+  v_identity_contact_id uuid;
+begin
+  if p_identity ~ '^telegram:[0-9]{1,20}:[0-9]{1,20}$' then
+    v_identifier := substring(p_identity from '^telegram:(.*)$');
+    v_user_id := split_part(v_identifier, ':', 2);
+
+    select ci.contact_id into v_contact_id
+      from public.contact_identities ci
+      join public.contacts c on c.organization_id = ci.organization_id and c.id = ci.contact_id
+     where ci.organization_id = p_org and ci.canal = 'telegram'
+       and ci.identificador = v_identifier
+       and c.is_merged_into is null and not coalesce(c.is_anonymized, false);
+    if found then
+      update public.contacts set display_name = coalesce(display_name, nullif(p_display_name, '')),
+        updated_at = now()
+       where id = v_contact_id and organization_id = p_org;
+      return v_contact_id;
+    end if;
+
+    -- Compatibility bridge for messages/contacts created before 9718. The
+    -- migration normally pre-populates this alias; this path closes races and
+    -- handles a contact created during a rolling deployment.
+    select c.id into v_contact_id from public.contacts c
+     where c.organization_id = p_org and c.social_identity = 'telegram:' || v_user_id
+       and c.is_merged_into is null and not coalesce(c.is_anonymized, false)
+     limit 1;
+    if found then
+      insert into public.contact_identities (organization_id, contact_id, canal, identificador)
+      values (p_org, v_contact_id, 'telegram', v_identifier)
+      on conflict (organization_id, canal, identificador) do nothing;
+      select ci.contact_id into v_identity_contact_id from public.contact_identities ci
+       where ci.organization_id = p_org and ci.canal = 'telegram' and ci.identificador = v_identifier;
+      if v_identity_contact_id <> v_contact_id then
+        raise exception 'telegram_identity_owned_by_another_contact' using errcode = '23505';
+      end if;
+      return v_contact_id;
+    end if;
+
+    insert into public.contacts (organization_id, source, social_identity, display_name, source_metadata)
+    values (p_org, 'telegram', p_identity, nullif(p_display_name, ''), jsonb_build_object('telegram', true))
+    on conflict (organization_id, social_identity) where social_identity is not null and is_merged_into is null
+    do update set display_name = coalesce(contacts.display_name, excluded.display_name), updated_at = now()
+    returning id into v_contact_id;
+
+    insert into public.contact_identities (organization_id, contact_id, canal, identificador)
+    values (p_org, v_contact_id, 'telegram', v_identifier)
+    on conflict (organization_id, canal, identificador) do nothing;
+    select ci.contact_id into v_identity_contact_id from public.contact_identities ci
+     where ci.organization_id = p_org and ci.canal = 'telegram' and ci.identificador = v_identifier;
+    if v_identity_contact_id <> v_contact_id then
+      raise exception 'telegram_identity_owned_by_another_contact' using errcode = '23505';
+    end if;
+    return v_contact_id;
+  end if;
+
+  -- Group identities are intentionally not person identities in
+  -- `contact_identities`; keep the existing group-contact contract.
+  insert into public.contacts (organization_id, source, social_identity, display_name, source_metadata)
+  values (p_org, 'telegram', p_identity, nullif(p_display_name, ''), jsonb_build_object('telegram', true))
+  on conflict (organization_id, social_identity) where social_identity is not null and is_merged_into is null
+  do update set display_name = coalesce(contacts.display_name, excluded.display_name), updated_at = now()
+  returning id into v_contact_id;
+  return v_contact_id;
+end;
+$$;
+revoke all on function public.fn_upsert_telegram_contact(uuid, text, text) from public, anon, authenticated;
+grant execute on function public.fn_upsert_telegram_contact(uuid, text, text) to service_role;
+
+-- Backfill native contacts whose identity already includes the bot, and fork
+-- contacts whose legacy `telegram:<user>` identity is still referenced by
+-- messages on one or more bot sessions. Preserve a shared contact as shared.
+do $$
+begin
+  if exists (
+    with candidatos as (
+      select c.organization_id,
+             coalesce(c.is_merged_into, c.id) as contact_id,
+             split_part(c.social_identity, ':', 2) || ':' || split_part(c.social_identity, ':', 3) as identificador
+        from public.contacts c
+       where c.social_identity ~ '^telegram:[0-9]{1,20}:[0-9]{1,20}$'
+         and not coalesce(c.is_anonymized, false)
+      union all
+      select c.organization_id,
+             coalesce(c.is_merged_into, c.id),
+             coalesce(s.telegram_bot_id, bc.telegram_bot_id) || ':' || (m.metadata ->> 'telegram_user_id')
+        from public.contacts c
+        join public.messages m on m.organization_id = c.organization_id and m.contact_id = c.id
+        join public.channel_sessions s on s.organization_id = m.organization_id and s.id = m.channel_session_id
+        left join public.telegram_bot_connections bc
+          on bc.organization_id = s.organization_id and bc.id = s.telegram_bot_connection_id
+       where c.social_identity ~ '^telegram:[0-9]{1,20}$'
+         and m.metadata ->> 'telegram_user_id' ~ '^[0-9]{1,20}$'
+         and coalesce(s.telegram_bot_id, bc.telegram_bot_id) ~ '^[0-9]{1,20}$'
+         and s.provider = 'telegram'
+         and not coalesce(c.is_anonymized, false)
+    )
+    select 1 from candidatos x
+    join public.contacts dono on dono.organization_id = x.organization_id and dono.id = x.contact_id
+     where dono.is_merged_into is not null or coalesce(dono.is_anonymized, false)
+  ) then
+    raise exception 'telegram_identity_backfill_target_unavailable' using errcode = 'P0002';
+  end if;
+
+  if exists (
+    with candidatos as (
+      select c.organization_id,
+             coalesce(c.is_merged_into, c.id) as contact_id,
+             split_part(c.social_identity, ':', 2) || ':' || split_part(c.social_identity, ':', 3) as identificador
+        from public.contacts c
+       where c.social_identity ~ '^telegram:[0-9]{1,20}:[0-9]{1,20}$'
+         and not coalesce(c.is_anonymized, false)
+      union all
+      select c.organization_id,
+             coalesce(c.is_merged_into, c.id),
+             coalesce(s.telegram_bot_id, bc.telegram_bot_id) || ':' || (m.metadata ->> 'telegram_user_id')
+        from public.contacts c
+        join public.messages m on m.organization_id = c.organization_id and m.contact_id = c.id
+        join public.channel_sessions s on s.organization_id = m.organization_id and s.id = m.channel_session_id
+        left join public.telegram_bot_connections bc
+          on bc.organization_id = s.organization_id and bc.id = s.telegram_bot_connection_id
+       where c.social_identity ~ '^telegram:[0-9]{1,20}$'
+         and m.metadata ->> 'telegram_user_id' ~ '^[0-9]{1,20}$'
+         and coalesce(s.telegram_bot_id, bc.telegram_bot_id) ~ '^[0-9]{1,20}$'
+         and s.provider = 'telegram'
+         and not coalesce(c.is_anonymized, false)
+    )
+    select 1 from candidatos group by organization_id, identificador
+    having count(distinct contact_id) > 1
+  ) then
+    raise exception 'telegram_contact_identity_collision' using errcode = '23505';
+  end if;
+end
+$$;
+
+with candidatos as (
+  select c.organization_id,
+         coalesce(c.is_merged_into, c.id) as contact_id,
+         split_part(c.social_identity, ':', 2) || ':' || split_part(c.social_identity, ':', 3) as identificador,
+         c.created_at,
+         c.id
+    from public.contacts c
+   where c.social_identity ~ '^telegram:[0-9]{1,20}:[0-9]{1,20}$'
+     and not coalesce(c.is_anonymized, false)
+  union all
+  select c.organization_id,
+         coalesce(c.is_merged_into, c.id),
+         coalesce(s.telegram_bot_id, bc.telegram_bot_id) || ':' || (m.metadata ->> 'telegram_user_id'),
+         c.created_at,
+         c.id
+    from public.contacts c
+    join public.messages m on m.organization_id = c.organization_id and m.contact_id = c.id
+    join public.channel_sessions s on s.organization_id = m.organization_id and s.id = m.channel_session_id
+    left join public.telegram_bot_connections bc
+      on bc.organization_id = s.organization_id and bc.id = s.telegram_bot_connection_id
+   where c.social_identity ~ '^telegram:[0-9]{1,20}$'
+     and m.metadata ->> 'telegram_user_id' ~ '^[0-9]{1,20}$'
+     and coalesce(s.telegram_bot_id, bc.telegram_bot_id) ~ '^[0-9]{1,20}$'
+     and s.provider = 'telegram'
+     and not coalesce(c.is_anonymized, false)
+), elegiveis as (
+  select distinct on (x.organization_id, x.identificador)
+         x.organization_id, x.contact_id, x.identificador
+    from candidatos x
+    join public.contacts dono
+      on dono.organization_id = x.organization_id and dono.id = x.contact_id
+     and dono.is_merged_into is null and not coalesce(dono.is_anonymized, false)
+   where public.fn_identificador_canonico('telegram', x.identificador) is not null
+   order by x.organization_id, x.identificador, x.created_at, x.id
+)
+insert into public.contact_identities (organization_id, contact_id, canal, identificador)
+select organization_id, contact_id, 'telegram', identificador from elegiveis
+on conflict (organization_id, canal, identificador) do nothing;
+
+notify pgrst, 'reload schema';
+
+-- manifest: **Migra recibos da fila antiga do Telegram ao arquivo durável do core e aposenta o cron dedicado.** Pendências recuperáveis continuam no webhook-replay; adiadas aguardam ativação da sessão.
+
+-- The shared webhook archive is the durable replay source. Keep the old table
+-- read-only-by-convention for this release as rollback evidence; a later
+-- authorized migration may drop it after upgrade/restore and reader checks.
+do $$
+begin
+  if exists (
+    select 1
+      from public.telegram_webhook_updates u
+      left join public.telegram_bot_connections c
+        on c.organization_id = u.organization_id and c.id = u.connection_id
+      left join public.channel_sessions s
+        on s.organization_id = u.organization_id
+       and s.telegram_bot_connection_id = u.connection_id
+       and s.provider = 'telegram'
+     where c.id is null or s.id is null
+  ) then
+    raise exception 'telegram_legacy_queue_session_unresolved' using errcode = '23503';
+  end if;
+end
+$$;
+
+insert into public.webhook_events_log (
+  organization_id, channel_session_id, provider, http_method, raw_body,
+  payload_parsed, valid_signature, event_type, external_id, status, attempts,
+  error_message, processed_at, received_at
+)
+select u.organization_id,
+       s.id,
+       'telegram',
+       'POST',
+       u.payload::text,
+       u.payload,
+       true,
+       case when u.status = 'deferred'
+         then 'telegram.legacy.deferred.' || left(u.update_type, 80)
+         else 'telegram.update.' || left(u.update_type, 80)
+       end,
+       'tg:' || c.telegram_bot_id || ':update:' || u.update_id::text,
+       case
+         when u.status in ('processed', 'ignored') then 'processed'
+         when u.status = 'deferred' then 'error'
+         when u.status = 'error' and u.attempts >= 8 then 'dead'
+         else 'received'
+       end,
+       u.attempts,
+       case
+         when u.status = 'deferred' then 'telegram_legacy_deferred_waiting_for_activation'
+         when u.status = 'ignored' then 'telegram_legacy_status_ignored'
+         else u.last_error
+       end,
+       case
+         when u.status in ('processed', 'ignored') then coalesce(u.processed_at, u.received_at)
+         when u.status = 'error' and u.attempts >= 8 then coalesce(u.processed_at, now())
+         else null
+       end,
+       u.received_at
+  from public.telegram_webhook_updates u
+  join public.telegram_bot_connections c
+    on c.organization_id = u.organization_id and c.id = u.connection_id
+  join public.channel_sessions s
+    on s.organization_id = u.organization_id
+   and s.telegram_bot_connection_id = u.connection_id
+   and s.provider = 'telegram'
+ where not exists (
+   select 1
+     from public.webhook_events_log e
+    where e.organization_id = u.organization_id
+      and e.channel_session_id = s.id
+      and e.provider = 'telegram'
+      and (
+        e.external_id = 'tg:' || c.telegram_bot_id || ':update:' || u.update_id::text
+        or e.payload_parsed ->> 'update_id' = u.update_id::text
+      )
+ );
+
+-- This is the only state the old queue represented that the core archive did
+-- not already express: wait until the paused bot is explicitly reactivated.
+-- The activation path releases only these marked rows to webhook-replay.
+-- Do not drop the legacy table here: the app and scheduler no longer consume
+-- it, while retaining it permits a controlled rollback/forensic comparison.
+
+-- manifest: **Expande a identidade gerenciada de cada bot para a sessão canônica do core.** Backfill idempotente, conserva UUIDs como aliases e falha quando a identidade/credencial diverge.
+
+-- Esta é somente a etapa EXPANDIR. A tabela legada ainda é a interface de
+-- escrita até o cutover de aplicação; cada registro ganha uma sessão completa
+-- antes de qualquer leitor ser transferido. Não remova nem renomeie a tabela
+-- nesta migration.
+do $$
+begin
+  if to_regclass('public.telegram_bot_connections') is null then
+    raise exception 'telegram_expand_legacy_connections_table_missing';
+  end if;
+
+  if exists (
+    select 1
+      from public.telegram_bot_connections c
+      join public.channel_sessions s
+        on s.organization_id = c.organization_id
+       and s.telegram_bot_connection_id = c.id
+     where s.provider <> 'telegram'
+        or (s.telegram_bot_id is not null and s.telegram_bot_id <> c.telegram_bot_id)
+  ) then
+    raise exception 'telegram_expand_alias_identity_mismatch' using errcode = '23514';
+  end if;
+
+  -- A native session may already own the provider identity. It can be adopted
+  -- only when the saved credentials decrypt to the same Telegram token. Never
+  -- select one credential by timestamp or ciphertext ordering.
+  if exists (
+    select 1
+      from public.telegram_bot_connections c
+      join public.channel_sessions s
+        on s.organization_id = c.organization_id
+       and s.provider = 'telegram'
+       and s.telegram_bot_id = c.telegram_bot_id
+       and s.archived_at is null
+       and s.telegram_bot_connection_id is null
+     where c.deleted_at is null
+       and s.telegram_token_encrypted is not null
+       and public.fn_decrypt_oauth(s.telegram_token_encrypted)
+           is distinct from public.fn_decrypt_oauth(c.token_encrypted)
+  ) then
+    raise exception 'telegram_expand_native_managed_credential_mismatch' using errcode = '23514';
+  end if;
+
+  if exists (
+    select 1
+      from public.telegram_bot_connections c
+      join public.channel_sessions s
+        on s.organization_id = c.organization_id
+       and s.provider = 'telegram'
+       and s.telegram_bot_id = c.telegram_bot_id
+       and s.archived_at is null
+       and s.telegram_bot_connection_id is null
+     where c.deleted_at is null
+       and c.status = 'active'
+       and s.status = 'WORKING'
+       and c.webhook_path_token is not null
+       and c.webhook_secret_encrypted is not null
+       and (
+         s.webhook_path_token is distinct from c.webhook_path_token
+         or public.fn_decrypt_oauth(s.webhook_secret_encrypted)
+             is distinct from public.fn_decrypt_oauth(c.webhook_secret_encrypted)
+       )
+  ) then
+    raise exception 'telegram_expand_two_active_webhook_owners' using errcode = '23514';
+  end if;
+
+  if exists (
+    select 1
+      from public.telegram_bot_connections c
+      join public.channel_sessions s
+        on s.organization_id = c.organization_id
+       and s.provider = 'telegram'
+       and s.telegram_bot_id = c.telegram_bot_id
+       and s.archived_at is null
+       and s.telegram_bot_connection_id is null
+     where c.deleted_at is null
+       and c.status in ('paused', 'disconnected', 'error')
+       and s.status = 'WORKING'
+  ) then
+    raise exception 'telegram_expand_native_legacy_state_conflict' using errcode = '23514';
+  end if;
+
+  if exists (
+    select 1
+      from public.telegram_bot_connections c
+      join public.channel_sessions s on s.id = c.id
+     where not exists (
+       select 1 from public.channel_sessions mapped
+        where mapped.organization_id = c.organization_id
+          and mapped.telegram_bot_connection_id = c.id
+     )
+  ) then
+    raise exception 'telegram_expand_legacy_uuid_session_id_collision' using errcode = '23505';
+  end if;
+end
+$$;
+
+-- No identity match: preserve the old UUID as both the first session ID and
+-- the compatibility alias. An inactive bot receives a fresh webhook secret,
+-- encrypted with the installation key; the activation flow rotates it again
+-- before registering the remote webhook. Missing encryption configuration
+-- aborts the whole migration rather than creating an unusable session.
+insert into public.channel_sessions (
+  id, organization_id, provider, telegram_bot_connection_id, telegram_bot_id,
+  telegram_token_encrypted, waha_session_name, engine, phone_number,
+  display_name, webhook_path_token, webhook_secret_encrypted,
+  status, status_reason, archived_at, created_at, updated_at, created_by, metadata
+)
+select c.id,
+       c.organization_id,
+       'telegram',
+       c.id,
+       c.telegram_bot_id,
+       case when c.deleted_at is null and c.status <> 'deleted' then c.token_encrypted else null end,
+       null,
+       null,
+       null,
+       c.display_name,
+       case
+         when c.status = 'active' and c.deleted_at is null
+           and c.webhook_path_token is not null
+           and c.webhook_secret_encrypted is not null
+           then c.webhook_path_token
+         else replace(gen_random_uuid()::text, '-', '')
+       end,
+       case
+         when c.status = 'active' and c.deleted_at is null
+           and c.webhook_secret_encrypted is not null
+           then c.webhook_secret_encrypted
+         else public.fn_encrypt_oauth(encode(extensions.gen_random_bytes(32), 'base64'))
+       end,
+       case
+         when c.status = 'active' and c.deleted_at is null
+           and c.webhook_path_token is not null
+           and c.webhook_secret_encrypted is not null then 'WORKING'
+         when c.status = 'error' then 'FAILED'
+         else 'STOPPED'
+       end,
+       case
+         when c.status = 'active' and c.deleted_at is null
+           and c.webhook_path_token is not null
+           and c.webhook_secret_encrypted is not null then null
+         when c.status = 'active' then 'telegram_webhook_pending'
+         when c.status = 'paused' then 'telegram_paused'
+         when c.status = 'disconnected' then 'telegram_disconnected'
+         when c.status = 'error' then 'telegram_connection_error'
+         when c.status = 'deleted' or c.deleted_at is not null then 'telegram_connection_deleted'
+         when c.status = 'configured' then 'telegram_configured'
+         else 'telegram_draft'
+       end,
+       coalesce(c.deleted_at, case when c.status = 'deleted' then c.updated_at else null end),
+       c.created_at,
+       c.updated_at,
+       c.created_by,
+       jsonb_build_object(
+         'telegram', jsonb_build_object(
+           'integration_mode', 'managed',
+           'bot_username', c.bot_username,
+           'token_last4', c.token_last4,
+           'last_updated_by', c.updated_by
+         ),
+         'telegram_webhook_secret_rotation_required', not (
+           c.status = 'active' and c.deleted_at is null
+           and c.webhook_path_token is not null
+           and c.webhook_secret_encrypted is not null
+         )
+       )
+  from public.telegram_bot_connections c
+ where not exists (
+   select 1 from public.channel_sessions s
+    where s.organization_id = c.organization_id
+      and s.telegram_bot_connection_id = c.id
+ )
+   and not exists (
+     select 1 from public.channel_sessions s
+      where c.deleted_at is null
+        and s.organization_id = c.organization_id
+        and s.provider = 'telegram'
+        and s.telegram_bot_id = c.telegram_bot_id
+        and s.archived_at is null
+        and s.telegram_bot_connection_id is null
+   );
+
+-- Adopt an unaliased native session only after the credential and active
+-- webhook checks above pass. Keep its session UUID and conversation history;
+-- expose the old connection UUID only as an alias for existing extension rows.
+update public.channel_sessions s
+   set telegram_bot_connection_id = c.id,
+       telegram_token_encrypted = coalesce(s.telegram_token_encrypted, c.token_encrypted),
+       display_name = coalesce(s.display_name, c.display_name),
+       webhook_path_token = case
+         when c.status = 'active' and c.deleted_at is null
+          and c.webhook_path_token is not null and c.webhook_secret_encrypted is not null
+          and s.status <> 'WORKING' then c.webhook_path_token
+         else s.webhook_path_token
+       end,
+       webhook_secret_encrypted = case
+         when c.status = 'active' and c.deleted_at is null
+          and c.webhook_path_token is not null and c.webhook_secret_encrypted is not null
+          and s.status <> 'WORKING' then c.webhook_secret_encrypted
+         else s.webhook_secret_encrypted
+       end,
+       status = case
+         when c.status = 'active' and c.deleted_at is null
+          and c.webhook_path_token is not null and c.webhook_secret_encrypted is not null
+          and s.status <> 'WORKING' then 'WORKING'
+         else s.status
+       end,
+       status_reason = case
+         when c.status = 'active' and c.deleted_at is null
+          and c.webhook_path_token is not null and c.webhook_secret_encrypted is not null
+          and s.status <> 'WORKING' then null
+         else s.status_reason
+       end,
+       metadata = coalesce(s.metadata, '{}'::jsonb) || jsonb_build_object(
+         'telegram', coalesce(s.metadata -> 'telegram', '{}'::jsonb) || jsonb_build_object(
+           'integration_mode', 'managed',
+           'bot_username', c.bot_username,
+           'token_last4', c.token_last4,
+           'last_updated_by', c.updated_by
+         )
+       )
+  from public.telegram_bot_connections c
+ where s.organization_id = c.organization_id
+   and s.provider = 'telegram'
+   and s.telegram_bot_id = c.telegram_bot_id
+   and s.archived_at is null
+   and s.telegram_bot_connection_id is null
+   and c.deleted_at is null;
+
+-- Existing linked sessions receive the same non-secret presentation metadata.
+update public.channel_sessions s
+   set metadata = coalesce(s.metadata, '{}'::jsonb) || jsonb_build_object(
+     'telegram', coalesce(s.metadata -> 'telegram', '{}'::jsonb) || jsonb_build_object(
+       'integration_mode', 'managed',
+       'bot_username', c.bot_username,
+       'token_last4', c.token_last4,
+       'last_updated_by', c.updated_by
+     )
+   )
+  from public.telegram_bot_connections c
+ where s.organization_id = c.organization_id
+   and s.telegram_bot_connection_id = c.id
+   and s.provider = 'telegram';
+
+-- Validate completeness, including deleted/draft rows, before allowing the
+-- expand phase to complete. These identifiers are not secrets and make the
+-- failure actionable without disclosing token or webhook-secret material.
+do $$
+begin
+  if exists (
+    select 1
+      from public.telegram_bot_connections c
+      left join public.channel_sessions s
+        on s.organization_id = c.organization_id
+       and s.telegram_bot_connection_id = c.id
+       and s.provider = 'telegram'
+     where s.id is null
+  ) then
+    raise exception 'telegram_expand_session_backfill_incomplete' using errcode = '23503';
+  end if;
+
+  if exists (
+    select 1
+      from public.channel_sessions s
+     where s.provider = 'telegram'
+       and s.telegram_bot_connection_id is not null
+       and s.webhook_secret_encrypted is null
+  ) then
+    raise exception 'telegram_expand_session_webhook_secret_missing' using errcode = '23502';
+  end if;
+end
+$$;
+
+comment on column public.channel_sessions.telegram_bot_connection_id is
+  'Temporary stable UUID alias for managed Telegram records during the expand/cutover window; channel_sessions owns all connection state.';
+
+notify pgrst, 'reload schema';
+
+-- manifest: **Transfere a propriedade relacional das extensões Telegram para `channel_sessions`.** IDs legados continuam estáveis como alias durante a compatibilidade de aplicação.
+
+-- Migration 9722 must have backfilled every managed record first. Keep the
+-- alias unique so existing extension rows can reference the canonical core row
+-- without rewriting their public/foreign identifiers during this phase.
+do $$
+begin
+  if exists (
+    select 1
+      from public.telegram_bot_connections c
+      left join public.channel_sessions s
+        on s.organization_id = c.organization_id
+       and s.telegram_bot_connection_id = c.id
+       and s.provider = 'telegram'
+     where s.id is null
+  ) then
+    raise exception 'telegram_fk_cutover_session_alias_missing' using errcode = '23503';
+  end if;
+end
+$$;
+
+create unique index if not exists channel_sessions_org_telegram_legacy_alias_unique
+  on public.channel_sessions (organization_id, telegram_bot_connection_id);
+
+do $$
+begin
+  -- Baseline update.sh executes statements in autocommit mode. Drop and add
+  -- every alias FK inside this single DO statement so an invalid mapping rolls
+  -- back the whole cutover and leaves the legacy guards in place.
+  alter table public.telegram_bot_bindings
+    drop constraint if exists telegram_bot_bindings_connection_org_fk;
+  alter table public.telegram_webhook_updates
+    drop constraint if exists telegram_webhook_updates_connection_org_fk;
+  alter table public.telegram_case_pairing_challenges
+    drop constraint if exists telegram_case_pairing_challenges_connection_fk;
+  alter table public.telegram_case_operators
+    drop constraint if exists telegram_case_operators_connection_fk;
+  alter table public.telegram_team_group_settings
+    drop constraint if exists telegram_team_group_settings_connection_fk;
+  alter table public.telegram_case_alert_deliveries
+    drop constraint if exists telegram_case_alert_deliveries_connection_fk;
+  alter table public.telegram_case_interactions
+    drop constraint if exists telegram_case_interactions_connection_fk;
+  alter table public.channel_sessions
+    drop constraint if exists channel_sessions_telegram_connection_fk;
+
+  if not exists (select 1 from pg_constraint where conname = 'telegram_bot_bindings_session_alias_fk' and conrelid = 'public.telegram_bot_bindings'::regclass) then
+    alter table public.telegram_bot_bindings add constraint telegram_bot_bindings_session_alias_fk
+      foreign key (organization_id, connection_id)
+      references public.channel_sessions (organization_id, telegram_bot_connection_id) on delete cascade;
+  end if;
+  if not exists (select 1 from pg_constraint where conname = 'telegram_webhook_updates_session_alias_fk' and conrelid = 'public.telegram_webhook_updates'::regclass) then
+    alter table public.telegram_webhook_updates add constraint telegram_webhook_updates_session_alias_fk
+      foreign key (organization_id, connection_id)
+      references public.channel_sessions (organization_id, telegram_bot_connection_id) on delete cascade;
+  end if;
+  if not exists (select 1 from pg_constraint where conname = 'telegram_case_pairing_challenges_session_alias_fk' and conrelid = 'public.telegram_case_pairing_challenges'::regclass) then
+    alter table public.telegram_case_pairing_challenges add constraint telegram_case_pairing_challenges_session_alias_fk
+      foreign key (organization_id, connection_id)
+      references public.channel_sessions (organization_id, telegram_bot_connection_id) on delete cascade;
+  end if;
+  if not exists (select 1 from pg_constraint where conname = 'telegram_case_operators_session_alias_fk' and conrelid = 'public.telegram_case_operators'::regclass) then
+    alter table public.telegram_case_operators add constraint telegram_case_operators_session_alias_fk
+      foreign key (organization_id, connection_id)
+      references public.channel_sessions (organization_id, telegram_bot_connection_id) on delete cascade;
+  end if;
+  if not exists (select 1 from pg_constraint where conname = 'telegram_team_group_settings_session_alias_fk' and conrelid = 'public.telegram_team_group_settings'::regclass) then
+    alter table public.telegram_team_group_settings add constraint telegram_team_group_settings_session_alias_fk
+      foreign key (organization_id, connection_id)
+      references public.channel_sessions (organization_id, telegram_bot_connection_id) on delete cascade;
+  end if;
+  if not exists (select 1 from pg_constraint where conname = 'telegram_case_alert_deliveries_session_alias_fk' and conrelid = 'public.telegram_case_alert_deliveries'::regclass) then
+    alter table public.telegram_case_alert_deliveries add constraint telegram_case_alert_deliveries_session_alias_fk
+      foreign key (organization_id, connection_id)
+      references public.channel_sessions (organization_id, telegram_bot_connection_id) on delete cascade;
+  end if;
+  if not exists (select 1 from pg_constraint where conname = 'telegram_case_interactions_session_alias_fk' and conrelid = 'public.telegram_case_interactions'::regclass) then
+    alter table public.telegram_case_interactions add constraint telegram_case_interactions_session_alias_fk
+      foreign key (organization_id, connection_id)
+      references public.channel_sessions (organization_id, telegram_bot_connection_id) on delete cascade;
+  end if;
+end
+$$;
+
+comment on index public.channel_sessions_org_telegram_legacy_alias_unique is
+  'Compatibility target for Telegram extension foreign keys while they retain stable legacy UUIDs; channel_sessions owns the referenced connection record.';
+
+notify pgrst, 'reload schema';
+
+-- manifest: **A gravação de permissões passa a validar e atualizar a sessão canônica.** Mantém a assinatura RPC para compatibilidade da UI e dos callers internos.
+
+create or replace function public.fn_telegram_bot_save_bindings(
+  p_organization_id uuid,
+  p_connection_id uuid,
+  p_bindings jsonb,
+  p_actor_user_id uuid
+) returns boolean
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_binding jsonb;
+  v_capability jsonb;
+  v_surface text;
+  v_session_id uuid;
+begin
+  if jsonb_typeof(p_bindings) is distinct from 'array' then
+    raise exception 'bindings_must_be_array' using errcode = '22023';
+  end if;
+
+  select s.id into v_session_id
+    from public.channel_sessions s
+   where s.organization_id = p_organization_id
+     and s.provider = 'telegram'
+     and coalesce(s.telegram_bot_connection_id, s.id) = p_connection_id
+     and s.archived_at is null
+   for update;
+  if v_session_id is null then
+    raise exception 'telegram_session_not_found' using errcode = 'P0002';
+  end if;
+
+  delete from public.telegram_bot_bindings
+   where organization_id = p_organization_id and connection_id = p_connection_id;
+
+  for v_binding in select value from jsonb_array_elements(p_bindings)
+  loop
+    v_surface := v_binding ->> 'surface';
+    if jsonb_typeof(v_binding -> 'capabilities') is distinct from 'array' then
+      raise exception 'capabilities_must_be_array' using errcode = '22023';
+    end if;
+    insert into public.telegram_bot_bindings (
+      organization_id, connection_id, surface, created_by, updated_by
+    ) values (
+      p_organization_id, p_connection_id, v_surface, p_actor_user_id, p_actor_user_id
+    );
+    for v_capability in select value from jsonb_array_elements(v_binding -> 'capabilities')
+    loop
+      insert into public.telegram_bot_surface_capabilities (
+        organization_id, connection_id, surface, capability, created_by
+      ) values (
+        p_organization_id, p_connection_id, v_surface, v_capability #>> '{}', p_actor_user_id
+      );
+    end loop;
+  end loop;
+
+  update public.channel_sessions
+     set status = case when status = 'WORKING' then 'WORKING' else 'STOPPED' end,
+         status_reason = case when status = 'WORKING' then status_reason else 'telegram_configured' end,
+         updated_at = now(),
+         metadata = jsonb_set(
+           coalesce(metadata, '{}'::jsonb),
+           '{telegram,last_updated_by}',
+           to_jsonb(p_actor_user_id::text),
+           true
+         )
+   where id = v_session_id and organization_id = p_organization_id;
+  return true;
+end;
+$$;
+
+revoke execute on function public.fn_telegram_bot_save_bindings(uuid, uuid, jsonb, uuid) from public, anon, authenticated;
+grant execute on function public.fn_telegram_bot_save_bindings(uuid, uuid, jsonb, uuid) to service_role;
+
+-- Pairing must consult the canonical session after the connection cutover.
+-- Lock the session before the challenge so lifecycle changes and operator revocation serialize safely.
+create or replace function public.fn_telegram_case_operator_pair(
+  p_organization_id uuid, p_connection_id uuid, p_code_hash text, p_telegram_user_id text
+) returns uuid language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_challenge public.telegram_case_pairing_challenges%rowtype;
+  v_session_id uuid;
+begin
+  if p_code_hash !~ '^[0-9a-f]{64}$' or p_telegram_user_id !~ '^[0-9]{1,20}$' then return null; end if;
+
+  select s.id into v_session_id
+    from public.channel_sessions s
+   where s.organization_id = p_organization_id
+     and s.provider = 'telegram'
+     and coalesce(s.telegram_bot_connection_id, s.id) = p_connection_id
+     and s.status = 'WORKING'
+     and s.archived_at is null
+   for share;
+  if v_session_id is null then return null; end if;
+
+  select ch.* into v_challenge
+    from public.telegram_case_pairing_challenges ch
+    join public.user_organizations u on u.organization_id=ch.organization_id and u.user_id=ch.user_id
+      and u.revoked_at is null and u.role in ('agent','manager','admin')
+   where ch.organization_id=p_organization_id and ch.connection_id=p_connection_id
+     and ch.code_hash=p_code_hash and ch.consumed_at is null and ch.expires_at>now()
+     and exists (
+       select 1 from public.telegram_bot_bindings b
+        join public.telegram_bot_surface_capabilities sc
+          on sc.organization_id=b.organization_id and sc.connection_id=b.connection_id and sc.surface=b.surface
+        where b.organization_id=p_organization_id and b.connection_id=p_connection_id and b.surface='human_cases'
+        group by b.connection_id
+        having bool_or(sc.capability='read_cases') and bool_or(sc.capability='reply_to_cases')
+     )
+   order by ch.created_at desc limit 1 for update of ch;
+  if not found then return null; end if;
+
+  update public.telegram_case_pairing_challenges set consumed_at=now()
+   where id=v_challenge.id and consumed_at is null;
+  if not found then return null; end if;
+  update public.telegram_case_operators set revoked_at=now()
+   where organization_id=p_organization_id and connection_id=p_connection_id and user_id=v_challenge.user_id
+     and revoked_at is null and telegram_user_id<>p_telegram_user_id;
+  insert into public.telegram_case_operators (organization_id,connection_id,telegram_user_id,user_id,paired_at,revoked_at)
+  values (p_organization_id,p_connection_id,p_telegram_user_id,v_challenge.user_id,now(),null)
+  on conflict (organization_id,connection_id,telegram_user_id)
+  do update set user_id=excluded.user_id,paired_at=now(),revoked_at=null;
+  return v_challenge.user_id;
+end;
+$$;
+
+revoke execute on function public.fn_telegram_case_operator_pair(uuid,uuid,text,text) from public, anon, authenticated;
+grant execute on function public.fn_telegram_case_operator_pair(uuid,uuid,text,text) to service_role;
+
+notify pgrst, 'reload schema';
+
+-- manifest: **A entrada imediata, o worker e a recuperação compartilham um único evento claimável do core.** O arquivo de webhook continua sendo a cópia durável do corpo; não é uma segunda fila.
+
+-- Reentregas do mesmo update Telegram convergem para um único evento core.
+create unique index if not exists event_log_channel_ingress_idempotency_unique
+  on public.event_log (organization_id, (metadata ->> 'idempotency_key'))
+  where event_type = 'channel.update_received' and entity_kind = 'webhook_event';
+
+create or replace function public.fn_telegram_ingress_idempotency_key(
+  p_organization_id uuid,
+  p_session_id uuid,
+  p_raw_body text,
+  p_archive_id uuid
+) returns text
+language plpgsql
+security definer
+stable
+set search_path = ''
+as $$
+declare
+  v_bot_id text;
+  v_update_id text;
+begin
+  select s.telegram_bot_id into v_bot_id
+    from public.channel_sessions s
+   where s.id = p_session_id
+     and s.organization_id = p_organization_id
+     and s.provider = 'telegram';
+  begin
+    v_update_id := (p_raw_body::jsonb ->> 'update_id');
+  exception when others then
+    v_update_id := null;
+  end;
+  if v_bot_id ~ '^[0-9]{1,20}$' and v_update_id ~ '^[0-9]{1,20}$' then
+    return 'telegram:' || v_bot_id || ':update:' || v_update_id;
+  end if;
+  return 'webhook_event:' || p_archive_id::text;
+end;
+$$;
+revoke all on function public.fn_telegram_ingress_idempotency_key(uuid, uuid, text, uuid) from public, anon, authenticated;
+grant execute on function public.fn_telegram_ingress_idempotency_key(uuid, uuid, text, uuid) to service_role;
+
+create or replace function public.fn_webhook_log_enqueue_channel_ingress()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_idempotency_key text;
+  v_event_rows integer;
+  v_existing_archive_id uuid;
+  v_existing_raw_body text;
+begin
+  if new.provider <> 'telegram'
+     or new.organization_id is null
+     or new.valid_signature is distinct from true
+     or new.status <> 'received'
+     or (tg_op = 'UPDATE' and old.valid_signature is not distinct from true) then
+    return new;
+  end if;
+
+  v_idempotency_key := public.fn_telegram_ingress_idempotency_key(
+    new.organization_id, new.channel_session_id, new.raw_body, new.id
+  );
+
+  insert into public.event_log (
+    organization_id, event_type, entity_kind, entity_id, payload, metadata
+  ) values (
+    new.organization_id,
+    'channel.update_received',
+    'webhook_event',
+    new.id,
+    jsonb_build_object(
+      'webhook_event_id', new.id,
+      'channel_session_id', new.channel_session_id,
+      'provider', new.provider
+    ),
+    jsonb_build_object(
+      'source', 'telegram_webhook',
+      'idempotency_key', v_idempotency_key,
+      'retry_policy', jsonb_build_object('max_attempts', 8)
+    )
+  )
+  on conflict (organization_id, (metadata ->> 'idempotency_key'))
+    where event_type = 'channel.update_received' and entity_kind = 'webhook_event'
+    do nothing;
+  get diagnostics v_event_rows = row_count;
+
+  -- A repeated update_id belongs to the first archive. Close a duplicate archive
+  -- in this same transaction so a process killed before Next after() cannot
+  -- leave an accepted, permanently unclaimable webhook_events_log row.
+  if v_event_rows = 0 then
+    select e.entity_id::uuid into v_existing_archive_id
+      from public.event_log e
+     where e.organization_id = new.organization_id
+       and e.event_type = 'channel.update_received'
+       and e.entity_kind = 'webhook_event'
+       and e.metadata ->> 'idempotency_key' = v_idempotency_key;
+    if v_existing_archive_id is null then
+      raise exception 'telegram_ingress_idempotency_conflict_without_owner' using errcode = '23505';
+    end if;
+
+    if v_existing_archive_id <> new.id then
+      select e.raw_body into v_existing_raw_body
+        from public.webhook_events_log e
+       where e.id = v_existing_archive_id
+         and e.organization_id = new.organization_id
+         and e.provider = 'telegram'
+         and e.valid_signature is true;
+      if not found then
+        raise exception 'telegram_ingress_idempotency_owner_archive_missing' using errcode = '23503';
+      end if;
+
+      if v_existing_raw_body is distinct from new.raw_body then
+        update public.webhook_events_log
+           set status = 'error',
+               error_message = 'telegram_update_idempotency_conflict_payload_mismatch',
+               processed_at = now()
+         where id = new.id;
+      else
+        update public.webhook_events_log
+           set status = 'processed',
+               error_message = null,
+               processed_at = now()
+         where id = new.id;
+      end if;
+    end if;
+  end if;
+  return new;
+end;
+$$;
+
+revoke all on function public.fn_webhook_log_enqueue_channel_ingress() from public, anon, authenticated;
+grant execute on function public.fn_webhook_log_enqueue_channel_ingress() to service_role;
+
+drop trigger if exists trg_webhook_log_enqueue_channel_ingress on public.webhook_events_log;
+create trigger trg_webhook_log_enqueue_channel_ingress
+  after insert or update of valid_signature on public.webhook_events_log
+  for each row
+  when (new.provider = 'telegram' and new.valid_signature is true and new.status = 'received')
+  execute function public.fn_webhook_log_enqueue_channel_ingress();
+
+-- Pending accepted rows from earlier deployments gain their canonical core
+-- event before the old replay owner is retired.
+insert into public.event_log (
+  organization_id, event_type, entity_kind, entity_id, payload, metadata, created_at
+)
+select e.organization_id,
+       'channel.update_received',
+       'webhook_event',
+       e.id,
+       jsonb_build_object(
+         'webhook_event_id', e.id,
+         'channel_session_id', e.channel_session_id,
+         'provider', e.provider
+       ),
+       jsonb_build_object(
+         'source', 'telegram_webhook_backfill',
+         'idempotency_key', public.fn_telegram_ingress_idempotency_key(
+           e.organization_id, e.channel_session_id, e.raw_body, e.id
+         ),
+         'retry_policy', jsonb_build_object('max_attempts', 8)
+       ),
+       e.received_at
+  from public.webhook_events_log e
+ where e.provider = 'telegram'
+   and e.valid_signature is true
+   and e.status = 'received'
+on conflict (organization_id, (metadata ->> 'idempotency_key'))
+  where event_type = 'channel.update_received' and entity_kind = 'webhook_event'
+  do nothing;
+
+-- manifest: **Telegram compartilha a reserva de conexões do core por identidade do bot antes de cada mutação remota do webhook.** Impede que requisições concorrentes deixem o Telegram apontando para a sessão local perdedora.
+-- Telegram changes a single remote webhook per bot token. Serialize activation
+-- and legacy reconnect through the core connection receipt table before calling
+-- Bot API, so concurrent requests cannot leave the remote URL pointing at a
+-- losing local session.
+alter table public.channel_connection_requests
+  add column if not exists provider text,
+  add column if not exists provider_account_id text;
+
+alter table public.channel_connection_requests
+  drop constraint if exists channel_connection_requests_provider_pair_check;
+alter table public.channel_connection_requests
+  add constraint channel_connection_requests_provider_pair_check
+  check ((provider is null) = (provider_account_id is null));
+
+create index if not exists channel_connection_requests_provider_account_idx
+  on public.channel_connection_requests(provider, provider_account_id, state, lease_until)
+  where provider is not null;
+
+create or replace function public.fn_reserve_telegram_channel_connection(
+  p_org uuid,
+  p_key uuid,
+  p_hash text,
+  p_session uuid,
+  p_bot_id text,
+  p_allow_archived boolean default false
+)
+returns jsonb language plpgsql security definer set search_path=public as $$
+declare
+  receipt public.channel_connection_requests;
+  channel public.channel_sessions;
+  token uuid := gen_random_uuid();
+begin
+  if auth.uid() is null or not public.fn_role_at_least(p_org,'admin')
+     or not public.fn_support_write_allowed(p_org) then
+    raise exception 'connection_forbidden' using errcode='42501';
+  end if;
+  if not public.fn_session_mfa_proven() then
+    raise exception 'connection_mfa_required' using errcode='42501';
+  end if;
+  if p_key is null or p_hash is null or length(p_hash)<>64 or p_session is null
+     or p_bot_id is null or length(p_bot_id) not between 1 and 32 then
+    raise exception 'telegram_connection_invalid_request' using errcode='22023';
+  end if;
+
+  -- Bot identity is global to the Telegram installation, not tenant-scoped.
+  perform pg_advisory_xact_lock(hashtextextended('telegram:'||p_bot_id, 2281));
+  select * into channel from public.channel_sessions
+    where organization_id=p_org and id=p_session and provider='telegram'
+      and telegram_bot_id=p_bot_id
+      and (archived_at is null or p_allow_archived) for update;
+  if not found then raise exception 'telegram_connection_not_found' using errcode='P0002'; end if;
+  if exists(select 1 from public.channel_sessions s
+      where s.provider='telegram' and s.telegram_bot_id=p_bot_id
+        and s.archived_at is null and s.id<>p_session) then
+    raise exception 'telegram_bot_already_registered' using errcode='23505';
+  end if;
+
+  select * into receipt from public.channel_connection_requests
+    where organization_id=p_org and idempotency_key=p_key for update;
+  if found then
+    if receipt.request_hash<>p_hash or receipt.provider is distinct from 'telegram'
+       or receipt.provider_account_id is distinct from p_bot_id
+       or receipt.channel_session_id is distinct from p_session then
+      raise exception 'idempotency_conflict' using errcode='22023';
+    end if;
+    if receipt.state='succeeded' then
+      return jsonb_build_object('replay',true,'receipt_id',receipt.id);
+    end if;
+    if receipt.state='processing' and receipt.lease_until>now() then
+      raise exception 'telegram_connection_in_progress' using errcode='55P03';
+    end if;
+    if exists(select 1 from public.channel_connection_requests r
+        where r.provider='telegram' and r.provider_account_id=p_bot_id
+          and r.id<>receipt.id and r.state='processing' and r.lease_until>now()) then
+      raise exception 'telegram_connection_in_progress' using errcode='55P03';
+    end if;
+    update public.channel_connection_requests
+      set state='processing', lease_token=token, lease_until=now()+interval '5 minutes',
+          remote_created=false, updated_at=now()
+      where id=receipt.id returning * into receipt;
+  else
+    if exists(select 1 from public.channel_connection_requests r
+        where r.provider='telegram' and r.provider_account_id=p_bot_id
+          and r.state='processing' and r.lease_until>now()) then
+      raise exception 'telegram_connection_in_progress' using errcode='55P03';
+    end if;
+    insert into public.channel_connection_requests(
+      organization_id,idempotency_key,request_hash,channel_session_id,
+      provider,provider_account_id,lease_token,lease_until
+    ) values (
+      p_org,p_key,p_hash,p_session,'telegram',p_bot_id,token,now()+interval '5 minutes'
+    ) returning * into receipt;
+  end if;
+  return jsonb_build_object('replay',false,'receipt_id',receipt.id,'lease_token',token);
+end;
+$$;
+revoke all on function public.fn_reserve_telegram_channel_connection(uuid,uuid,text,uuid,text,boolean)
+  from public,anon;
+grant execute on function public.fn_reserve_telegram_channel_connection(uuid,uuid,text,uuid,text,boolean)
+  to authenticated;
+
+create or replace function public.fn_finish_telegram_channel_connection(
+  p_org uuid,
+  p_receipt uuid,
+  p_lease uuid,
+  p_status text
+)
+returns jsonb language plpgsql security definer set search_path=public as $$
+declare receipt public.channel_connection_requests;
+begin
+  if p_status not in ('succeeded','failed') then
+    raise exception 'telegram_connection_invalid_status' using errcode='22023';
+  end if;
+  select * into receipt from public.channel_connection_requests
+    where organization_id=p_org and id=p_receipt and provider='telegram' for update;
+  if not found or receipt.state<>'processing' or receipt.lease_token<>p_lease
+     or receipt.lease_until<=now() then
+    raise exception 'connection_lease_lost' using errcode='55P03';
+  end if;
+  update public.channel_connection_requests
+    set state=p_status, updated_at=now()
+    where id=p_receipt;
+  return jsonb_build_object('finished',true,'state',p_status);
+end;
+$$;
+revoke all on function public.fn_finish_telegram_channel_connection(uuid,uuid,uuid,text)
+  from public,anon,authenticated;
+grant execute on function public.fn_finish_telegram_channel_connection(uuid,uuid,uuid,text)
+  to service_role;
+
+-- manifest: Reaponta as referências das extensões Telegram ao ID canônico de channel_sessions, validando mapeamento e unicidade antes do cutover.
+
+-- Fail closed: aliases e IDs canônicos são aceitos como entrada, mas cada linha
+-- filha precisa resolver exatamente uma sessão Telegram dentro da organização.
+do $telegram_rekey_preflight$
+begin
+  if exists (
+    select 1
+      from (select distinct organization_id, connection_id from (
+        select organization_id, connection_id from public.telegram_bot_bindings
+        union all select organization_id, connection_id from public.telegram_bot_surface_capabilities
+        union all select organization_id, connection_id from public.telegram_webhook_updates
+        union all select organization_id, connection_id from public.telegram_case_pairing_challenges
+        union all select organization_id, connection_id from public.telegram_case_operators
+        union all select organization_id, connection_id from public.telegram_team_group_settings
+        union all select organization_id, connection_id from public.telegram_case_alert_deliveries
+        union all select organization_id, connection_id from public.telegram_case_interactions
+      ) all_refs) refs
+      left join public.channel_sessions s
+        on s.organization_id = refs.organization_id
+       and s.provider = 'telegram'
+       and (s.id = refs.connection_id or s.telegram_bot_connection_id = refs.connection_id)
+     group by refs.organization_id, refs.connection_id
+    having count(s.id) <> 1
+  ) then
+    raise exception 'telegram_session_rekey_mapping_missing_or_ambiguous; run scripts/fork/telegram-session-id-preflight.sql'
+      using errcode = '23503';
+  end if;
+
+  -- Detect post-map key collisions before changing any row. Pairing challenges
+  -- have no business-key unique constraint; alert deliveries include group ID,
+  -- which is unchanged by this migration.
+  if exists (
+    with refs as (
+      select 'telegram_bot_bindings'::text t, id row_id, organization_id, connection_id, 'surface' k, surface v from public.telegram_bot_bindings
+      union all select 'telegram_bot_surface_capabilities', id, organization_id, connection_id, 'capability', surface || ':' || capability from public.telegram_bot_surface_capabilities
+      union all select 'telegram_webhook_updates', id, organization_id, connection_id, 'update', update_id::text from public.telegram_webhook_updates
+      union all select 'telegram_case_operators', id, organization_id, connection_id, 'telegram_user', telegram_user_id from public.telegram_case_operators
+      union all select 'telegram_case_operators', id, organization_id, connection_id, 'active_user', user_id::text from public.telegram_case_operators where revoked_at is null
+      union all select 'telegram_team_group_settings', id, organization_id, connection_id, 'group', group_chat_id from public.telegram_team_group_settings
+      union all select 'telegram_case_interactions', id, organization_id, connection_id, 'update', update_id::text from public.telegram_case_interactions where update_id is not null
+    ), mapped as (
+      select r.*, s.id session_id
+        from refs r
+        join public.channel_sessions s on s.organization_id=r.organization_id and s.provider='telegram'
+         and (s.id=r.connection_id or s.telegram_bot_connection_id=r.connection_id)
+    )
+    select 1 from mapped group by t, organization_id, session_id, k, v having count(*) > 1
+  ) then
+    raise exception 'telegram_session_rekey_unique_collision; run scripts/fork/telegram-session-id-preflight.sql and resolve duplicates without deleting history'
+      using errcode = '23505';
+  end if;
+end
+$telegram_rekey_preflight$;
+
+-- The capability FK temporarily leaves the binding key while both sides are
+-- normalized in the same migration transaction.
+alter table public.telegram_bot_surface_capabilities
+  drop constraint if exists telegram_bot_surface_capabilities_binding_fk;
+
+alter table public.telegram_bot_bindings drop constraint if exists telegram_bot_bindings_session_alias_fk;
+alter table public.telegram_webhook_updates drop constraint if exists telegram_webhook_updates_session_alias_fk;
+alter table public.telegram_case_pairing_challenges drop constraint if exists telegram_case_pairing_challenges_session_alias_fk;
+alter table public.telegram_case_operators drop constraint if exists telegram_case_operators_session_alias_fk;
+alter table public.telegram_team_group_settings drop constraint if exists telegram_team_group_settings_session_alias_fk;
+alter table public.telegram_case_alert_deliveries drop constraint if exists telegram_case_alert_deliveries_session_alias_fk;
+alter table public.telegram_case_interactions drop constraint if exists telegram_case_interactions_session_alias_fk;
+
+update public.telegram_bot_bindings t set connection_id=s.id
+  from public.channel_sessions s where s.organization_id=t.organization_id and s.provider='telegram'
+    and (s.id=t.connection_id or s.telegram_bot_connection_id=t.connection_id);
+update public.telegram_bot_surface_capabilities t set connection_id=s.id
+  from public.channel_sessions s where s.organization_id=t.organization_id and s.provider='telegram'
+    and (s.id=t.connection_id or s.telegram_bot_connection_id=t.connection_id);
+update public.telegram_webhook_updates t set connection_id=s.id
+  from public.channel_sessions s where s.organization_id=t.organization_id and s.provider='telegram'
+    and (s.id=t.connection_id or s.telegram_bot_connection_id=t.connection_id);
+update public.telegram_case_pairing_challenges t set connection_id=s.id
+  from public.channel_sessions s where s.organization_id=t.organization_id and s.provider='telegram'
+    and (s.id=t.connection_id or s.telegram_bot_connection_id=t.connection_id);
+update public.telegram_case_operators t set connection_id=s.id
+  from public.channel_sessions s where s.organization_id=t.organization_id and s.provider='telegram'
+    and (s.id=t.connection_id or s.telegram_bot_connection_id=t.connection_id);
+update public.telegram_team_group_settings t set connection_id=s.id
+  from public.channel_sessions s where s.organization_id=t.organization_id and s.provider='telegram'
+    and (s.id=t.connection_id or s.telegram_bot_connection_id=t.connection_id);
+update public.telegram_case_alert_deliveries t set connection_id=s.id
+  from public.channel_sessions s where s.organization_id=t.organization_id and s.provider='telegram'
+    and (s.id=t.connection_id or s.telegram_bot_connection_id=t.connection_id);
+update public.telegram_case_interactions t set connection_id=s.id
+  from public.channel_sessions s where s.organization_id=t.organization_id and s.provider='telegram'
+    and (s.id=t.connection_id or s.telegram_bot_connection_id=t.connection_id);
+
+do $telegram_rekey_constraints$
+begin
+  if not exists (select 1 from pg_constraint where conname='telegram_bot_bindings_session_fk' and conrelid='public.telegram_bot_bindings'::regclass) then
+    alter table public.telegram_bot_bindings add constraint telegram_bot_bindings_session_fk
+      foreign key (organization_id, connection_id) references public.channel_sessions (organization_id, id) on delete cascade;
+  end if;
+  if not exists (select 1 from pg_constraint where conname='telegram_webhook_updates_session_fk' and conrelid='public.telegram_webhook_updates'::regclass) then
+    alter table public.telegram_webhook_updates add constraint telegram_webhook_updates_session_fk
+      foreign key (organization_id, connection_id) references public.channel_sessions (organization_id, id) on delete cascade;
+  end if;
+  if not exists (select 1 from pg_constraint where conname='telegram_case_pairing_challenges_session_fk' and conrelid='public.telegram_case_pairing_challenges'::regclass) then
+    alter table public.telegram_case_pairing_challenges add constraint telegram_case_pairing_challenges_session_fk
+      foreign key (organization_id, connection_id) references public.channel_sessions (organization_id, id) on delete cascade;
+  end if;
+  if not exists (select 1 from pg_constraint where conname='telegram_case_operators_session_fk' and conrelid='public.telegram_case_operators'::regclass) then
+    alter table public.telegram_case_operators add constraint telegram_case_operators_session_fk
+      foreign key (organization_id, connection_id) references public.channel_sessions (organization_id, id) on delete cascade;
+  end if;
+  if not exists (select 1 from pg_constraint where conname='telegram_team_group_settings_session_fk' and conrelid='public.telegram_team_group_settings'::regclass) then
+    alter table public.telegram_team_group_settings add constraint telegram_team_group_settings_session_fk
+      foreign key (organization_id, connection_id) references public.channel_sessions (organization_id, id) on delete cascade;
+  end if;
+  if not exists (select 1 from pg_constraint where conname='telegram_case_alert_deliveries_session_fk' and conrelid='public.telegram_case_alert_deliveries'::regclass) then
+    alter table public.telegram_case_alert_deliveries add constraint telegram_case_alert_deliveries_session_fk
+      foreign key (organization_id, connection_id) references public.channel_sessions (organization_id, id) on delete cascade;
+  end if;
+  if not exists (select 1 from pg_constraint where conname='telegram_case_interactions_session_fk' and conrelid='public.telegram_case_interactions'::regclass) then
+    alter table public.telegram_case_interactions add constraint telegram_case_interactions_session_fk
+      foreign key (organization_id, connection_id) references public.channel_sessions (organization_id, id) on delete cascade;
+  end if;
+  if not exists (select 1 from pg_constraint where conname='telegram_bot_surface_capabilities_binding_fk' and conrelid='public.telegram_bot_surface_capabilities'::regclass) then
+    alter table public.telegram_bot_surface_capabilities add constraint telegram_bot_surface_capabilities_binding_fk
+      foreign key (organization_id, connection_id, surface)
+      references public.telegram_bot_bindings (organization_id, connection_id, surface) on delete cascade;
+  end if;
+end
+$telegram_rekey_constraints$;
+
+-- Keep the historical RPC parameter accepted at the boundary; resolve once
+-- under tenant scope and write extension rows only with the canonical session id.
+create or replace function public.fn_telegram_bot_save_bindings(
+  p_organization_id uuid, p_connection_id uuid, p_bindings jsonb, p_actor_user_id uuid
+) returns boolean language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_binding jsonb;
+  v_capability jsonb;
+  v_surface text;
+  v_session_id uuid;
+  v_session_matches integer;
+begin
+  if jsonb_typeof(p_bindings) is distinct from 'array' then
+    raise exception 'telegram_bindings_must_be_array' using errcode = '22023';
+  end if;
+  select count(*)::integer into v_session_matches from public.channel_sessions s
+   where s.organization_id=p_organization_id and s.provider='telegram'
+     and (s.id=p_connection_id or s.telegram_bot_connection_id=p_connection_id)
+     and s.archived_at is null;
+  if v_session_matches <> 1 then
+    if v_session_matches > 1 then raise exception 'ambiguous_telegram_session_reference' using errcode='P0001'; end if;
+    raise exception 'telegram_session_not_found' using errcode='P0002';
+  end if;
+  select s.id into v_session_id from public.channel_sessions s
+   where s.organization_id=p_organization_id and s.provider='telegram'
+     and (s.id=p_connection_id or s.telegram_bot_connection_id=p_connection_id)
+     and s.archived_at is null for update;
+
+  delete from public.telegram_bot_bindings where organization_id=p_organization_id and connection_id=v_session_id;
+  for v_binding in select value from jsonb_array_elements(p_bindings) loop
+    v_surface := v_binding ->> 'surface';
+    if jsonb_typeof(v_binding -> 'capabilities') is distinct from 'array' then
+      raise exception 'telegram_capabilities_must_be_array' using errcode='22023';
+    end if;
+    insert into public.telegram_bot_bindings (organization_id,connection_id,surface,created_by,updated_by)
+    values (p_organization_id,v_session_id,v_surface,p_actor_user_id,p_actor_user_id);
+    for v_capability in select value from jsonb_array_elements(v_binding -> 'capabilities') loop
+      insert into public.telegram_bot_surface_capabilities (organization_id,connection_id,surface,capability,created_by)
+      values (p_organization_id,v_session_id,v_surface,v_capability #>> '{}',p_actor_user_id);
+    end loop;
+  end loop;
+  update public.channel_sessions set
+    status=case when status='WORKING' then 'WORKING' else 'STOPPED' end,
+    status_reason=case when status='WORKING' then status_reason else 'telegram_configured' end,
+    updated_at=now(),
+    metadata=jsonb_set(coalesce(metadata,'{}'::jsonb),'{telegram,last_updated_by}',to_jsonb(p_actor_user_id::text),true)
+   where id=v_session_id and organization_id=p_organization_id;
+  return true;
+end;
+$$;
+revoke execute on function public.fn_telegram_bot_save_bindings(uuid,uuid,jsonb,uuid) from public, anon, authenticated;
+grant execute on function public.fn_telegram_bot_save_bindings(uuid,uuid,jsonb,uuid) to service_role;
+
+create or replace function public.fn_telegram_case_operator_pair(
+  p_organization_id uuid, p_connection_id uuid, p_code_hash text, p_telegram_user_id text
+) returns uuid language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_challenge public.telegram_case_pairing_challenges%rowtype;
+  v_session_id uuid;
+  v_session_matches integer;
+begin
+  if p_code_hash !~ '^[0-9a-f]{64}$' or p_telegram_user_id !~ '^[0-9]{1,20}$' then return null; end if;
+  select count(*)::integer into v_session_matches from public.channel_sessions s
+   where s.organization_id=p_organization_id and s.provider='telegram'
+     and (s.id=p_connection_id or s.telegram_bot_connection_id=p_connection_id)
+     and s.status='WORKING' and s.archived_at is null;
+  if v_session_matches <> 1 then return null; end if;
+  select s.id into v_session_id from public.channel_sessions s
+   where s.organization_id=p_organization_id and s.provider='telegram'
+     and (s.id=p_connection_id or s.telegram_bot_connection_id=p_connection_id)
+     and s.status='WORKING' and s.archived_at is null for share;
+  select ch.* into v_challenge from public.telegram_case_pairing_challenges ch
+    join public.user_organizations u on u.organization_id=ch.organization_id and u.user_id=ch.user_id
+      and u.revoked_at is null and u.role in ('agent','manager','admin')
+   where ch.organization_id=p_organization_id and ch.connection_id=v_session_id
+     and ch.code_hash=p_code_hash and ch.consumed_at is null and ch.expires_at>now()
+     and exists (
+       select 1 from public.telegram_bot_bindings b
+       join public.telegram_bot_surface_capabilities sc
+         on sc.organization_id=b.organization_id and sc.connection_id=b.connection_id and sc.surface=b.surface
+       where b.organization_id=p_organization_id and b.connection_id=v_session_id and b.surface='human_cases'
+       group by b.connection_id
+       having bool_or(sc.capability='read_cases') and bool_or(sc.capability='reply_to_cases')
+     )
+   order by ch.created_at desc limit 1 for update of ch;
+  if not found then return null; end if;
+  update public.telegram_case_pairing_challenges set consumed_at=now() where id=v_challenge.id and consumed_at is null;
+  if not found then return null; end if;
+  update public.telegram_case_operators set revoked_at=now()
+   where organization_id=p_organization_id and connection_id=v_session_id and user_id=v_challenge.user_id
+     and revoked_at is null and telegram_user_id<>p_telegram_user_id;
+  insert into public.telegram_case_operators (organization_id,connection_id,telegram_user_id,user_id,paired_at,revoked_at)
+  values (p_organization_id,v_session_id,p_telegram_user_id,v_challenge.user_id,now(),null)
+  on conflict (organization_id,connection_id,telegram_user_id)
+  do update set user_id=excluded.user_id,paired_at=now(),revoked_at=null;
+  return v_challenge.user_id;
+end;
+$$;
+revoke execute on function public.fn_telegram_case_operator_pair(uuid,uuid,text,text) from public, anon, authenticated;
+grant execute on function public.fn_telegram_case_operator_pair(uuid,uuid,text,text) to service_role;
+
+comment on column public.telegram_bot_bindings.connection_id is
+  'Canonical channel_sessions.id after Telegram migration 9727; APIs may resolve a legacy alias at their boundary.';
+comment on column public.telegram_bot_surface_capabilities.connection_id is
+  'Canonical channel_sessions.id after Telegram migration 9727.';
+comment on column public.telegram_webhook_updates.connection_id is
+  'Canonical channel_sessions.id after Telegram migration 9727; legacy queue retained only for rollback.';
+comment on column public.telegram_case_pairing_challenges.connection_id is
+  'Canonical channel_sessions.id after Telegram migration 9727.';
+comment on column public.telegram_case_operators.connection_id is
+  'Canonical channel_sessions.id after Telegram migration 9727.';
+comment on column public.telegram_team_group_settings.connection_id is
+  'Canonical channel_sessions.id after Telegram migration 9727.';
+comment on column public.telegram_case_alert_deliveries.connection_id is
+  'Canonical channel_sessions.id after Telegram migration 9727.';
+comment on column public.telegram_case_interactions.connection_id is
+  'Canonical channel_sessions.id after Telegram migration 9727.';
+notify pgrst, 'reload schema';
+
+-- manifest: Mantém updates Telegram ignorados distintos de mensagens processadas e de falhas no arquivo durável compartilhado.
+
+-- Upgrade aditivo: `ignored` é terminal como `processed`; leitores de retry
+-- continuam buscando somente `received` e `error`.
+do $$
+begin
+  alter table public.webhook_events_log
+    drop constraint if exists webhook_events_log_status_check;
+  alter table public.webhook_events_log
+    add constraint webhook_events_log_status_check
+      check (status = any (array['received'::text, 'processed'::text, 'ignored'::text, 'error'::text, 'dead'::text]));
+end
+$$;
+
+-- manifest: Resolve case-alert destination eligibility from the canonical Telegram channel session after migration 9727.
+
+create or replace function public.fn_definir_aviso_de_caso_telegram(
+  p_org uuid,
+  p_group_setting_id uuid
+) returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_group public.telegram_team_group_settings;
+begin
+  if auth.uid() is null or p_org is null
+     or not public.fn_role_at_least(p_org, 'admin')
+     or not public.fn_support_write_allowed(p_org) then
+    raise exception 'aviso_de_caso_forbidden' using errcode = '42501';
+  end if;
+  if not public.fn_session_mfa_proven() then
+    raise exception 'aviso_de_caso_mfa_required' using errcode = '42501';
+  end if;
+
+  if p_group_setting_id is not null then
+    -- connection_id was rekeyed to channel_sessions.id by migration 9727.
+    -- Lock the session, group and capability together so pause/revoke cannot
+    -- race this authorization decision while the canonical destination saves.
+    select t.* into v_group
+      from public.telegram_team_group_settings t
+      join public.channel_sessions s
+        on s.organization_id=t.organization_id and s.id=t.connection_id
+       and s.provider='telegram' and s.status='WORKING' and s.archived_at is null
+      join public.telegram_bot_surface_capabilities x
+        on x.organization_id=t.organization_id and x.connection_id=s.id
+       and x.surface='team_alerts' and x.capability='send_alerts'
+     where t.organization_id=p_org and t.id=p_group_setting_id
+       and t.case_alerts_enabled=true and t.membership_state='healthy'
+       and t.membership_attested_at is not null
+     for update of t,s,x;
+    if not found then
+      raise exception 'telegram_case_alert_group_ineligible' using errcode = '22023';
+    end if;
+  end if;
+
+  insert into public.config_aviso_de_caso
+    (organization_id,destino_tipo,telegram_group_setting_id,channel_session_id,
+     telefone_destino,destino_jid,rotulo,ligado,resposta_whatsapp_habilitada,
+     criado_por,atualizado_por)
+  values
+    (p_org,'telegram',p_group_setting_id,null,null,null,null,p_group_setting_id is not null,false,auth.uid(),auth.uid())
+  on conflict (organization_id) do update set
+    destino_tipo='telegram', telegram_group_setting_id=excluded.telegram_group_setting_id,
+    channel_session_id=null, telefone_destino=null, destino_jid=null, rotulo=null,
+    ligado=excluded.ligado, resposta_whatsapp_habilitada=false,
+    atualizado_por=auth.uid(), updated_at=now();
+
+  return jsonb_build_object('saved',true,'destino_tipo','telegram','group_setting_id',p_group_setting_id);
+end;
+$$;
+
+revoke all on function public.fn_definir_aviso_de_caso_telegram(uuid,uuid) from public, anon;
+grant execute on function public.fn_definir_aviso_de_caso_telegram(uuid,uuid) to authenticated;
+
+comment on function public.fn_definir_aviso_de_caso_telegram(uuid,uuid) is
+  'Configures the shared Telegram case-alert destination only when the canonical channel session, group attestation, and send_alerts capability are eligible.';
+
+notify pgrst, 'reload schema';
+
+-- manifest: Allows Telegram case operators to pair with read access alone; action and reply grants remain independently enforced.
+
+create or replace function public.fn_telegram_case_operator_pair(
+  p_organization_id uuid, p_connection_id uuid, p_code_hash text, p_telegram_user_id text
+) returns uuid language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_challenge public.telegram_case_pairing_challenges%rowtype;
+  v_session_id uuid;
+  v_session_matches integer;
+begin
+  if p_code_hash !~ '^[0-9a-f]{64}$' or p_telegram_user_id !~ '^[0-9]{1,20}$' then return null; end if;
+  select count(*)::integer into v_session_matches from public.channel_sessions s
+   where s.organization_id=p_organization_id and s.provider='telegram'
+     and (s.id=p_connection_id or s.telegram_bot_connection_id=p_connection_id)
+     and s.status='WORKING' and s.archived_at is null;
+  if v_session_matches <> 1 then return null; end if;
+  select s.id into v_session_id from public.channel_sessions s
+   where s.organization_id=p_organization_id and s.provider='telegram'
+     and (s.id=p_connection_id or s.telegram_bot_connection_id=p_connection_id)
+     and s.status='WORKING' and s.archived_at is null for share;
+  select ch.* into v_challenge from public.telegram_case_pairing_challenges ch
+    join public.user_organizations u on u.organization_id=ch.organization_id and u.user_id=ch.user_id
+      and u.revoked_at is null and u.role in ('agent','manager','admin')
+   where ch.organization_id=p_organization_id and ch.connection_id=v_session_id
+     and ch.code_hash=p_code_hash and ch.consumed_at is null and ch.expires_at>now()
+     and exists (
+       select 1 from public.telegram_bot_bindings b
+       join public.telegram_bot_surface_capabilities sc
+         on sc.organization_id=b.organization_id and sc.connection_id=b.connection_id and sc.surface=b.surface
+       where b.organization_id=p_organization_id and b.connection_id=v_session_id and b.surface='human_cases'
+         and sc.capability='read_cases'
+     )
+   order by ch.created_at desc limit 1 for update of ch;
+  if not found then return null; end if;
+  update public.telegram_case_pairing_challenges set consumed_at=now() where id=v_challenge.id and consumed_at is null;
+  if not found then return null; end if;
+  update public.telegram_case_operators set revoked_at=now()
+   where organization_id=p_organization_id and connection_id=v_session_id and user_id=v_challenge.user_id
+     and revoked_at is null and telegram_user_id<>p_telegram_user_id;
+  insert into public.telegram_case_operators (organization_id,connection_id,telegram_user_id,user_id,paired_at,revoked_at)
+  values (p_organization_id,v_session_id,p_telegram_user_id,v_challenge.user_id,now(),null)
+  on conflict (organization_id,connection_id,telegram_user_id)
+  do update set user_id=excluded.user_id,paired_at=now(),revoked_at=null;
+  return v_challenge.user_id;
+end;
+$$;
+revoke execute on function public.fn_telegram_case_operator_pair(uuid,uuid,text,text) from public, anon, authenticated;
+grant execute on function public.fn_telegram_case_operator_pair(uuid,uuid,text,text) to service_role;
+
+-- P05.1 schema dependency: the claim fence function below reads this column.
+alter table public.event_log add column if not exists claim_token uuid;
+
+create or replace function public.fn_event_log_assert_claim(
+  p_event_id uuid,
+  p_claim_token uuid,
+  p_organization_id uuid
+) returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  perform 1
+    from public.event_log e
+   where e.id = p_event_id
+     and e.organization_id = p_organization_id
+     and e.status = 'processing'
+     and e.claim_token = p_claim_token
+   for update;
+
+  if not found then
+    raise exception 'event_log_claim_lost' using errcode = '40001';
+  end if;
+end;
+$$;
+
+revoke all on function public.fn_event_log_assert_claim(uuid, uuid, uuid)
+  from public, anon, authenticated;
+grant execute on function public.fn_event_log_assert_claim(uuid, uuid, uuid)
+  to service_role;
+
+comment on function public.fn_event_log_assert_claim(uuid, uuid, uuid) is
+  'Locks the tenant event and fails closed unless the supplied fencing token owns its active processing claim. Call inside the same transaction as the protected writes.';
+
+create or replace function public.fn_telegram_ingest_claimed(
+  p_event_id uuid,
+  p_claim_token uuid,
+  p_organization_id uuid,
+  p_archive_id uuid,
+  p_channel_session_id uuid,
+  p_user_id text,
+  p_chat_id text,
+  p_message_id text,
+  p_text text,
+  p_sent_at timestamptz,
+  p_display_name text
+) returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_event_payload jsonb;
+  v_archive_body jsonb;
+  v_archive_status text;
+  v_bot_id text;
+  v_connection_id uuid;
+  v_contact_id uuid;
+  v_conversation_id uuid;
+  v_message_id uuid;
+  v_external_id text;
+  v_result text := 'ingested';
+  v_trim_chars text := E' \t\n\r\f' || chr(11) || chr(160) || chr(5760)
+    || chr(8192) || chr(8193) || chr(8194) || chr(8195) || chr(8196)
+    || chr(8197) || chr(8198) || chr(8199) || chr(8200) || chr(8201)
+    || chr(8202) || chr(8232) || chr(8233) || chr(8239) || chr(8287)
+    || chr(12288) || chr(65279);
+begin
+  perform public.fn_event_log_assert_claim(
+    p_event_id, p_claim_token, p_organization_id
+  );
+
+  select e.payload into v_event_payload
+    from public.event_log e
+   where e.id = p_event_id
+     and e.organization_id = p_organization_id
+     and e.event_type = 'channel.update_received'
+     and e.entity_kind = 'webhook_event'
+     and e.entity_id = p_archive_id;
+  if not found
+     or v_event_payload ->> 'provider' is distinct from 'telegram'
+     or v_event_payload ->> 'channel_session_id' is distinct from p_channel_session_id::text
+     or v_event_payload ->> 'webhook_event_id' is distinct from p_archive_id::text then
+    raise exception 'telegram_event_scope_mismatch' using errcode = '23503';
+  end if;
+
+  select w.raw_body::jsonb, w.status into v_archive_body, v_archive_status
+    from public.webhook_events_log w
+   where w.id = p_archive_id
+     and w.organization_id = p_organization_id
+     and w.channel_session_id = p_channel_session_id
+     and w.provider = 'telegram'
+     and w.status in ('received', 'processed')
+     and w.valid_signature is true
+     and w.raw_body is not null
+   for update;
+  if not found then
+    raise exception 'telegram_archive_not_accepted' using errcode = '40001';
+  end if;
+
+  if jsonb_typeof(v_archive_body) is distinct from 'object'
+     or jsonb_typeof(v_archive_body -> 'message') is distinct from 'object'
+     or v_archive_body #>> '{message,chat,type}' is distinct from 'private'
+     or v_archive_body #> '{message,from,is_bot}' = 'true'::jsonb
+     or nullif(btrim(v_archive_body #>> '{message,text}', v_trim_chars), '') is null then
+    raise exception 'telegram_message_not_supported' using errcode = '22023';
+  end if;
+
+  select s.telegram_bot_id, s.telegram_bot_connection_id
+    into v_bot_id, v_connection_id
+    from public.channel_sessions s
+   where s.id = p_channel_session_id
+     and s.organization_id = p_organization_id
+     and s.provider = 'telegram'
+     and s.archived_at is null
+   for share;
+  if not found or v_bot_id is null or v_connection_id is null then
+    raise exception 'telegram_session_unavailable' using errcode = '23503';
+  end if;
+
+  perform 1
+    from public.telegram_bot_connections c
+   where c.id = v_connection_id
+     and c.organization_id = p_organization_id
+     and c.telegram_bot_id = v_bot_id
+     and c.status = 'active'
+     and c.deleted_at is null
+   for share;
+  if not found then
+    raise exception 'telegram_connection_inactive' using errcode = '40001';
+  end if;
+
+  if p_user_id is null or p_user_id !~ '^[0-9]{1,20}$'
+     or p_chat_id is null or p_chat_id !~ '^-?[0-9]{1,20}$'
+     or p_message_id is null or p_message_id !~ '^[0-9]{1,20}$'
+     or p_text is null or p_sent_at is null then
+    raise exception 'telegram_message_contract_invalid' using errcode = '22023';
+  end if;
+
+  if v_archive_body #>> '{message,from,id}' is distinct from p_user_id
+     or v_archive_body #>> '{message,chat,id}' is distinct from p_chat_id
+     or v_archive_body #>> '{message,message_id}' is distinct from p_message_id
+     or v_archive_body #>> '{message,text}' is distinct from p_text then
+    raise exception 'telegram_message_does_not_match_archive' using errcode = '22023';
+  end if;
+
+  if jsonb_typeof(v_archive_body #> '{message,date}') = 'number'
+     and date_trunc('milliseconds', p_sent_at) is distinct from
+         date_trunc('milliseconds', to_timestamp((v_archive_body #>> '{message,date}')::double precision)) then
+    raise exception 'telegram_message_timestamp_does_not_match_archive' using errcode = '22023';
+  end if;
+
+  if p_display_name is distinct from (
+    case
+      when (jsonb_typeof(v_archive_body #> '{message,from,first_name}') = 'string'
+            and btrim(v_archive_body #>> '{message,from,first_name}', v_trim_chars) <> '')
+        or (jsonb_typeof(v_archive_body #> '{message,from,last_name}') = 'string'
+            and btrim(v_archive_body #>> '{message,from,last_name}', v_trim_chars) <> '')
+      then concat_ws(
+        ' ',
+        case when jsonb_typeof(v_archive_body #> '{message,from,first_name}') = 'string'
+                   and btrim(v_archive_body #>> '{message,from,first_name}', v_trim_chars) <> ''
+             then v_archive_body #>> '{message,from,first_name}' end,
+        case when jsonb_typeof(v_archive_body #> '{message,from,last_name}') = 'string'
+                   and btrim(v_archive_body #>> '{message,from,last_name}', v_trim_chars) <> ''
+             then v_archive_body #>> '{message,from,last_name}' end
+      )
+      when jsonb_typeof(v_archive_body #> '{message,from,username}') = 'string'
+           and btrim(v_archive_body #>> '{message,from,username}', v_trim_chars) <> ''
+      then v_archive_body #>> '{message,from,username}'
+      else null
+    end
+  ) then
+    raise exception 'telegram_message_display_name_does_not_match_archive' using errcode = '22023';
+  end if;
+
+  v_external_id := 'tg:' || v_bot_id || ':' || p_chat_id || ':' || p_message_id;
+
+  -- A prior valid claim may commit the core message and archive status, then
+  -- lose its lease before post-ingest effects. The next claim must resume from
+  -- that committed message without reopening or mutating the processed archive.
+  if v_archive_status = 'processed' then
+    select m.id, m.contact_id, m.conversation_id
+      into v_message_id, v_contact_id, v_conversation_id
+      from public.messages m
+     where m.organization_id = p_organization_id
+       and m.channel_session_id = p_channel_session_id
+       and m.external_id = v_external_id
+       and m.direction = 'inbound'
+       and m.type = 'text'
+       and m.body = p_text
+       and m.metadata ->> 'telegram_chat_id' = p_chat_id
+       and m.metadata ->> 'telegram_user_id' = p_user_id;
+    if not found then
+      raise exception 'telegram_processed_archive_message_missing_or_mismatched' using errcode = '23503';
+    end if;
+
+    return jsonb_build_object(
+      'status', 'duplicate',
+      'contact_id', v_contact_id,
+      'conversation_id', v_conversation_id,
+      'message_id', v_message_id
+    );
+  end if;
+
+  v_contact_id := public.fn_upsert_telegram_contact(
+    p_organization_id,
+    'telegram:' || v_bot_id || ':' || p_user_id,
+    p_display_name
+  );
+  if v_contact_id is null then
+    raise exception 'telegram_contact_upsert_empty' using errcode = '23502';
+  end if;
+
+  v_conversation_id := public.fn_upsert_telegram_conversation(
+    p_organization_id,
+    v_contact_id,
+    p_channel_session_id,
+    p_chat_id,
+    false,
+    null
+  );
+  if v_conversation_id is null then
+    raise exception 'telegram_conversation_upsert_empty' using errcode = '23502';
+  end if;
+
+  -- This unique constraint is deferrable in existing installations. Force it
+  -- now so a replay can return the existing message without deferring failure
+  -- until after the surrounding transaction has escaped this handler.
+  begin
+    set constraints public.messages_org_external_id_unique immediate;
+    insert into public.messages (
+      organization_id,
+      conversation_id,
+      contact_id,
+      channel_session_id,
+      external_id,
+      direction,
+      sent_via,
+      status,
+      type,
+      body,
+      metadata,
+      sent_at
+    ) values (
+      p_organization_id,
+      v_conversation_id,
+      v_contact_id,
+      p_channel_session_id,
+      v_external_id,
+      'inbound',
+      'external_device',
+      'delivered',
+      'text',
+      p_text,
+      jsonb_build_object('telegram_chat_id', p_chat_id, 'telegram_user_id', p_user_id),
+      p_sent_at
+    ) returning id into v_message_id;
+  exception when unique_violation then
+    select m.id into v_message_id
+      from public.messages m
+     where m.organization_id = p_organization_id
+       and m.external_id = v_external_id;
+    if not found then raise; end if;
+    v_result := 'duplicate';
+  end;
+
+  if v_result = 'ingested' then
+    perform public.fn_mark_conversation_message(
+      v_conversation_id,
+      'inbound',
+      left(p_text, 200),
+      p_sent_at
+    );
+  end if;
+
+  update public.webhook_events_log
+     set status = 'processed',
+         valid_signature = true,
+         error_message = null,
+         processed_at = now()
+   where id = p_archive_id
+     and organization_id = p_organization_id
+     and channel_session_id = p_channel_session_id
+     and provider = 'telegram'
+     and status = 'received'
+     and valid_signature is true;
+  if not found then
+    raise exception 'telegram_archive_settle_lost' using errcode = '40001';
+  end if;
+
+  return jsonb_build_object(
+    'status', v_result,
+    'contact_id', v_contact_id,
+    'conversation_id', v_conversation_id,
+    'message_id', v_message_id
+  );
+end;
+$$;
+
+revoke all on function public.fn_telegram_ingest_claimed(
+  uuid, uuid, uuid, uuid, uuid, text, text, text, text, timestamptz, text
+) from public, anon, authenticated;
+grant execute on function public.fn_telegram_ingest_claimed(
+  uuid, uuid, uuid, uuid, uuid, text, text, text, text, timestamptz, text
+) to service_role;
+
+comment on function public.fn_telegram_ingest_claimed(
+  uuid, uuid, uuid, uuid, uuid, text, text, text, text, timestamptz, text
+) is
+  'Fenced Telegram core persistence. Locks the event claim, validates archive/session/connection tenant scope, then commits contact, conversation, message triggers and archive closure as one transaction.';
+
+create or replace function public.fn_telegram_ignore_claimed(
+  p_event_id uuid,
+  p_claim_token uuid,
+  p_organization_id uuid,
+  p_archive_id uuid,
+  p_channel_session_id uuid
+) returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_event_payload jsonb;
+  v_archive_body jsonb;
+  v_archive_status text;
+  v_archive_error text;
+  v_reason text;
+  v_trim_chars text := E' \t\n\r\f' || chr(11) || chr(160) || chr(5760)
+    || chr(8192) || chr(8193) || chr(8194) || chr(8195) || chr(8196)
+    || chr(8197) || chr(8198) || chr(8199) || chr(8200) || chr(8201)
+    || chr(8202) || chr(8232) || chr(8233) || chr(8239) || chr(8287)
+    || chr(12288) || chr(65279);
+begin
+  perform public.fn_event_log_assert_claim(
+    p_event_id, p_claim_token, p_organization_id
+  );
+
+  select e.payload into v_event_payload
+    from public.event_log e
+   where e.id = p_event_id
+     and e.organization_id = p_organization_id
+     and e.event_type = 'channel.update_received'
+     and e.entity_kind = 'webhook_event'
+     and e.entity_id = p_archive_id;
+  if not found
+     or v_event_payload ->> 'provider' is distinct from 'telegram'
+     or v_event_payload ->> 'channel_session_id' is distinct from p_channel_session_id::text
+     or v_event_payload ->> 'webhook_event_id' is distinct from p_archive_id::text then
+    raise exception 'telegram_event_scope_mismatch' using errcode = '23503';
+  end if;
+
+  select w.raw_body::jsonb, w.status, w.error_message
+    into v_archive_body, v_archive_status, v_archive_error
+    from public.webhook_events_log w
+   where w.id = p_archive_id
+     and w.organization_id = p_organization_id
+     and w.channel_session_id = p_channel_session_id
+     and w.provider = 'telegram'
+     and w.status in ('received', 'ignored')
+     and w.valid_signature is true
+     and w.raw_body is not null
+   for update;
+  if not found then
+    raise exception 'telegram_archive_not_accepted' using errcode = '40001';
+  end if;
+
+  if jsonb_typeof(v_archive_body) = 'object'
+     and jsonb_typeof(v_archive_body -> 'message') = 'object'
+     and v_archive_body #>> '{message,chat,type}' = 'private'
+     and v_archive_body #> '{message,from,is_bot}' is distinct from 'true'::jsonb
+     and nullif(btrim(v_archive_body #>> '{message,text}', v_trim_chars), '') is not null then
+    raise exception 'telegram_supported_message_cannot_be_ignored' using errcode = '22023';
+  end if;
+
+  v_reason := case
+    when jsonb_typeof(v_archive_body) is distinct from 'object'
+      or jsonb_typeof(v_archive_body -> 'message') is distinct from 'object'
+      then 'telegram_update_unsupported'
+    when v_archive_body #>> '{message,chat,type}' is distinct from 'private'
+      then 'telegram_chat_type_unsupported'
+    when v_archive_body #> '{message,from,is_bot}' = 'true'::jsonb
+      then 'telegram_bot_sender_unsupported'
+    else 'telegram_message_text_unsupported'
+  end;
+
+  if v_archive_status = 'ignored' then
+    if v_archive_error is distinct from v_reason then
+      raise exception 'telegram_ignored_archive_reason_mismatch' using errcode = '23503';
+    end if;
+    return jsonb_build_object('status', 'ignored', 'reason', v_reason);
+  end if;
+
+  update public.webhook_events_log
+     set status = 'ignored',
+         valid_signature = true,
+         error_message = v_reason,
+         processed_at = now()
+   where id = p_archive_id
+     and organization_id = p_organization_id
+     and channel_session_id = p_channel_session_id
+     and provider = 'telegram'
+     and status = 'received'
+     and valid_signature is true;
+  if not found then
+    raise exception 'telegram_archive_settle_lost' using errcode = '40001';
+  end if;
+
+  return jsonb_build_object('status', 'ignored', 'reason', v_reason);
+end;
+$$;
+
+revoke all on function public.fn_telegram_ignore_claimed(uuid, uuid, uuid, uuid, uuid)
+  from public, anon, authenticated;
+grant execute on function public.fn_telegram_ignore_claimed(uuid, uuid, uuid, uuid, uuid)
+  to service_role;
+
+comment on function public.fn_telegram_ignore_claimed(uuid, uuid, uuid, uuid, uuid) is
+  'Fenced terminal handling for accepted Telegram updates that the v1 private-text parser intentionally does not ingest.';
+
+notify pgrst, 'reload schema';
+
+create unique index if not exists api_audit_telegram_contact_blocked_event_unique
+  on public.api_audit_log (
+    organization_id,
+    resource_id,
+    (metadata ->> 'telegram_event_id')
+  )
+  where action = 'contact.blocked'
+    and resource_type = 'contact'
+    and metadata ? 'telegram_event_id';
+
+create or replace function public.fn_telegram_opt_out_claimed(
+  p_event_id uuid,
+  p_claim_token uuid,
+  p_organization_id uuid,
+  p_archive_id uuid,
+  p_channel_session_id uuid,
+  p_message_id uuid,
+  p_contact_id uuid
+) returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_event_payload jsonb;
+  v_archive_body jsonb;
+  v_message_metadata jsonb;
+  v_message_external_id text;
+begin
+  perform public.fn_event_log_assert_claim(
+    p_event_id, p_claim_token, p_organization_id
+  );
+
+  select e.payload into v_event_payload
+    from public.event_log e
+   where e.id = p_event_id
+     and e.organization_id = p_organization_id
+     and e.event_type = 'channel.update_received'
+     and e.entity_kind = 'webhook_event'
+     and e.entity_id = p_archive_id;
+  if not found
+     or v_event_payload ->> 'provider' is distinct from 'telegram'
+     or v_event_payload ->> 'channel_session_id' is distinct from p_channel_session_id::text
+     or v_event_payload ->> 'webhook_event_id' is distinct from p_archive_id::text then
+    raise exception 'telegram_event_scope_mismatch' using errcode = '23503';
+  end if;
+
+  select w.raw_body::jsonb into v_archive_body
+    from public.webhook_events_log w
+   where w.id = p_archive_id
+     and w.organization_id = p_organization_id
+     and w.channel_session_id = p_channel_session_id
+     and w.provider = 'telegram'
+     and w.status = 'processed'
+     and w.valid_signature is true
+     and w.raw_body is not null;
+  if not found then
+    raise exception 'telegram_archive_not_processed' using errcode = '40001';
+  end if;
+
+  select m.external_id, m.metadata into v_message_external_id, v_message_metadata
+    from public.messages m
+    join public.channel_sessions s
+      on s.id = m.channel_session_id
+     and s.organization_id = m.organization_id
+     and s.provider = 'telegram'
+   where m.id = p_message_id
+     and m.organization_id = p_organization_id
+     and m.channel_session_id = p_channel_session_id
+     and m.contact_id = p_contact_id
+     and m.direction = 'inbound'
+     and m.type = 'text'
+     and m.metadata ->> 'telegram_user_id' = v_archive_body #>> '{message,from,id}'
+     and m.metadata ->> 'telegram_chat_id' = v_archive_body #>> '{message,chat,id}';
+  if not found
+     or v_message_metadata is null
+     or v_archive_body #>> '{message,message_id}' is distinct from split_part(
+       v_message_external_id, ':', 4
+     ) then
+    raise exception 'telegram_opt_out_message_scope_mismatch' using errcode = '23503';
+  end if;
+
+  if exists (
+    select 1
+      from public.api_audit_log a
+     where a.organization_id = p_organization_id
+       and a.resource_type = 'contact'
+       and a.resource_id = p_contact_id
+       and a.action = 'contact.blocked'
+       and a.metadata ->> 'telegram_event_id' = p_event_id::text
+  ) then
+    return jsonb_build_object('status', 'already_applied');
+  end if;
+
+  update public.contacts
+     set is_blocked = true,
+         blocked_reason = 'stop_keyword',
+         blocked_at = now()
+   where id = p_contact_id
+     and organization_id = p_organization_id;
+  if not found then
+    raise exception 'telegram_opt_out_contact_missing' using errcode = '23503';
+  end if;
+
+  insert into public.api_audit_log (
+    organization_id,
+    action,
+    resource_type,
+    resource_id,
+    request_id,
+    metadata
+  ) values (
+    p_organization_id,
+    'contact.blocked',
+    'contact',
+    p_contact_id,
+    p_event_id::text,
+    jsonb_build_object(
+      'reason', 'stop_keyword',
+      'contact_id', p_contact_id,
+      'origem', 'telegram_webhook',
+      'telegram_event_id', p_event_id
+    )
+  ) on conflict (
+    organization_id,
+    resource_id,
+    (metadata ->> 'telegram_event_id')
+  ) where action = 'contact.blocked'
+    and resource_type = 'contact'
+    and metadata ? 'telegram_event_id'
+    do nothing;
+
+  return jsonb_build_object('status', 'blocked');
+end;
+$$;
+
+revoke all on function public.fn_telegram_opt_out_claimed(
+  uuid, uuid, uuid, uuid, uuid, uuid, uuid
+) from public, anon, authenticated;
+grant execute on function public.fn_telegram_opt_out_claimed(
+  uuid, uuid, uuid, uuid, uuid, uuid, uuid
+) to service_role;
+
+comment on function public.fn_telegram_opt_out_claimed(
+  uuid, uuid, uuid, uuid, uuid, uuid, uuid
+) is
+  'Fences Telegram STOP contact blocking and its audit row under the source event claim; idempotent per event. Lead and demand closures remain separate fenced effects.';
+
+notify pgrst, 'reload schema';
 
 -- ---- Criador provisório sai na entrega (migration 0237) ----
 -- As duas funções acima já saíram com a regra; aqui fica só a COLUNA, que é
@@ -95394,3 +98591,1287 @@ alter policy user_orgs_select on public.user_organizations
   using (((user_id = (select auth.uid())) OR public.fn_role_at_least(organization_id, 'manager'::text) OR (select public.fn_is_platform_admin())));
 
 notify pgrst, 'reload schema';
+
+-- P05.1 — fenceia cada posse de event_log. O baseline é usado em instalações
+-- limpas e atualizações; por isso adiciona a coluna idempotentemente, tokeniza
+-- claims que já estavam processing e só então instala o mesmo invariante da
+-- migration 9731. Não cria função nem concede EXECUTE.
+alter table public.event_log
+  add column if not exists claim_token uuid;
+
+update public.event_log
+   set claim_token = gen_random_uuid()
+ where status = 'processing'
+   and claim_token is null;
+
+do $event_log_claim_token_guard$
+begin
+  if not exists (
+    select 1
+      from pg_constraint
+     where conname = 'event_log_processing_claim_token_check'
+       and conrelid = 'public.event_log'::regclass
+  ) then
+    alter table public.event_log
+      add constraint event_log_processing_claim_token_check
+      check (
+        (status = 'processing' and claim_token is not null)
+        or (status <> 'processing' and claim_token is null)
+      );
+  end if;
+end
+$event_log_claim_token_guard$;
+
+comment on column public.event_log.claim_token is
+  'Fencing token for the current processing claim; cleared when the event leaves processing.';
+-- manifest: Closes open customer demands from Telegram STOP under the source event claim, through the canonical fn_demanda_encerrar contract.
+
+create unique index if not exists api_audit_telegram_demand_closed_event_unique
+  on public.api_audit_log (
+    organization_id,
+    resource_id,
+    (metadata ->> 'telegram_event_id')
+  )
+  where action = 'demanda.encerrada'
+    and resource_type = 'demanda'
+    and metadata ? 'telegram_event_id';
+
+create or replace function public.fn_telegram_opt_out_demands_claimed(
+  p_event_id uuid,
+  p_claim_token uuid,
+  p_organization_id uuid,
+  p_archive_id uuid,
+  p_channel_session_id uuid,
+  p_message_id uuid,
+  p_contact_id uuid
+) returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_event_payload jsonb;
+  v_archive_body jsonb;
+  v_message_external_id text;
+  v_message_metadata jsonb;
+  v_demand record;
+  v_closed_count integer := 0;
+  v_stale_count integer := 0;
+begin
+  perform public.fn_event_log_assert_claim(
+    p_event_id, p_claim_token, p_organization_id
+  );
+
+  select e.payload into v_event_payload
+    from public.event_log e
+   where e.id = p_event_id
+     and e.organization_id = p_organization_id
+     and e.event_type = 'channel.update_received'
+     and e.entity_kind = 'webhook_event'
+     and e.entity_id = p_archive_id;
+  if not found
+     or v_event_payload ->> 'provider' is distinct from 'telegram'
+     or v_event_payload ->> 'channel_session_id' is distinct from p_channel_session_id::text
+     or v_event_payload ->> 'webhook_event_id' is distinct from p_archive_id::text then
+    raise exception 'telegram_event_scope_mismatch' using errcode = '23503';
+  end if;
+
+  select w.raw_body::jsonb into v_archive_body
+    from public.webhook_events_log w
+   where w.id = p_archive_id
+     and w.organization_id = p_organization_id
+     and w.channel_session_id = p_channel_session_id
+     and w.provider = 'telegram'
+     and w.status = 'processed'
+     and w.valid_signature is true
+     and w.raw_body is not null;
+  if not found then
+    raise exception 'telegram_archive_not_processed' using errcode = '40001';
+  end if;
+
+  select m.external_id, m.metadata
+    into v_message_external_id, v_message_metadata
+    from public.messages m
+    join public.channel_sessions s
+      on s.id = m.channel_session_id
+     and s.organization_id = m.organization_id
+     and s.provider = 'telegram'
+   where m.id = p_message_id
+     and m.organization_id = p_organization_id
+     and m.channel_session_id = p_channel_session_id
+     and m.contact_id = p_contact_id
+     and m.direction = 'inbound'
+     and m.type = 'text'
+     and m.body = v_archive_body #>> '{message,text}'
+     and m.metadata ->> 'telegram_user_id' = v_archive_body #>> '{message,from,id}'
+     and m.metadata ->> 'telegram_chat_id' = v_archive_body #>> '{message,chat,id}';
+  if not found
+     or v_message_metadata is null
+     or v_archive_body #>> '{message,message_id}' is distinct from split_part(
+       v_message_external_id, ':', 4
+     ) then
+    raise exception 'telegram_opt_out_message_scope_mismatch' using errcode = '23503';
+  end if;
+
+  -- The preceding claim-aware opt-out RPC is the canonical detector boundary.
+  -- Its event-scoped audit proves this message was classified as STOP.
+  if not exists (
+    select 1
+      from public.contacts c
+      join public.api_audit_log a
+        on a.organization_id = c.organization_id
+       and a.resource_type = 'contact'
+       and a.resource_id = c.id
+       and a.action = 'contact.blocked'
+       and a.metadata ->> 'telegram_event_id' = p_event_id::text
+     where c.organization_id = p_organization_id
+       and c.id = p_contact_id
+       and c.is_blocked is true
+  ) then
+    raise exception 'telegram_opt_out_not_applied' using errcode = '23503';
+  end if;
+
+  for v_demand in
+    select d.id, d.revision
+      from public.demandas d
+     where d.organization_id = p_organization_id
+       and d.contact_id = p_contact_id
+       and d.fechada_em is null
+       and not exists (
+         select 1
+           from public.api_audit_log a
+          where a.organization_id = p_organization_id
+            and a.resource_type = 'demanda'
+            and a.resource_id = d.id
+            and a.action = 'demanda.encerrada'
+            and a.metadata ->> 'telegram_event_id' = p_event_id::text
+       )
+     order by d.id
+  loop
+    begin
+      -- Keep the canonical demand state machine and its activity insert. This
+      -- nested call shares the event claim lock and transaction with the audit.
+      perform public.fn_demanda_encerrar(
+        p_organization_id,
+        v_demand.id,
+        v_demand.revision,
+        'encerrada_pelo_cliente',
+        null
+      );
+
+      insert into public.api_audit_log (
+        organization_id,
+        action,
+        resource_type,
+        resource_id,
+        request_id,
+        metadata
+      ) values (
+        p_organization_id,
+        'demanda.encerrada',
+        'demanda',
+        v_demand.id,
+        p_event_id::text,
+        jsonb_build_object(
+          'desfecho', 'encerrada_pelo_cliente',
+          'contact_id', p_contact_id,
+          'actor_type', 'webhook_source',
+          'actor_id', 'canal-inbound',
+          'telegram_event_id', p_event_id
+        )
+      ) on conflict (
+        organization_id,
+        resource_id,
+        (metadata ->> 'telegram_event_id')
+      ) where action = 'demanda.encerrada'
+        and resource_type = 'demanda'
+        and metadata ? 'telegram_event_id'
+        do nothing;
+
+      v_closed_count := v_closed_count + 1;
+    exception when sqlstate '40001' then
+      -- A concurrent canonical close/revision change is retried with a fresh
+      -- event claim; other demands in this batch can still be completed now.
+      v_stale_count := v_stale_count + 1;
+    end;
+  end loop;
+
+  if v_stale_count > 0 then
+    return jsonb_build_object(
+      'status', 'retry',
+      'closed_count', v_closed_count,
+      'stale_count', v_stale_count
+    );
+  end if;
+  if v_closed_count = 0 then
+    return jsonb_build_object('status', 'already_applied', 'closed_count', 0);
+  end if;
+  return jsonb_build_object('status', 'closed', 'closed_count', v_closed_count);
+end;
+$$;
+
+revoke all on function public.fn_telegram_opt_out_demands_claimed(
+  uuid, uuid, uuid, uuid, uuid, uuid, uuid
+) from public, anon, authenticated;
+grant execute on function public.fn_telegram_opt_out_demands_claimed(
+  uuid, uuid, uuid, uuid, uuid, uuid, uuid
+) to service_role;
+
+comment on function public.fn_telegram_opt_out_demands_claimed(
+  uuid, uuid, uuid, uuid, uuid, uuid, uuid
+) is
+  'Closes Telegram STOP demands under the source event claim, delegating state and activity to fn_demanda_encerrar and writing an idempotent event-scoped audit. CRM lead closures remain a separate fenced effect.';
+
+notify pgrst, 'reload schema';
+create table if not exists public.telegram_opt_out_lead_closures (
+  id uuid primary key default gen_random_uuid(),
+  organization_id uuid not null,
+  event_id uuid not null,
+  archive_id uuid not null,
+  channel_session_id uuid not null,
+  message_id uuid not null,
+  contact_id uuid not null,
+  conversation_id uuid not null,
+  lead_id uuid not null,
+  from_stage_id uuid not null,
+  to_stage_id uuid not null,
+  position_in_stage numeric not null,
+  lost_reason text not null check (lost_reason = 'opted_out_of_messages'),
+  effects_completed boolean not null default false,
+  created_at timestamptz not null default now(),
+  effects_completed_at timestamptz,
+  unique (organization_id, event_id, lead_id)
+);
+
+create index if not exists telegram_opt_out_lead_closures_pending_idx
+  on public.telegram_opt_out_lead_closures (organization_id, event_id, lead_id)
+  where effects_completed is false;
+
+alter table public.telegram_opt_out_lead_closures enable row level security;
+revoke all on public.telegram_opt_out_lead_closures from public, anon, authenticated;
+revoke all on public.telegram_opt_out_lead_closures from service_role;
+grant select on public.telegram_opt_out_lead_closures to service_role;
+
+comment on table public.telegram_opt_out_lead_closures is
+  'Minimal per-event receipt for a prepared STOP lead closure. Stores IDs and stage plan only; pending effects are resumed under a later event claim.';
+
+create unique index if not exists crm_lead_activities_telegram_event_close_unique
+  on public.crm_lead_activities (
+    organization_id,
+    lead_id,
+    type,
+    (metadata ->> 'telegram_event_id')
+  )
+  where type = 'demand_closed'
+    and metadata ? 'telegram_event_id';
+
+create unique index if not exists api_audit_telegram_lead_lost_event_unique
+  on public.api_audit_log (
+    organization_id,
+    resource_type,
+    resource_id,
+    (metadata ->> 'telegram_event_id')
+  )
+  where action = 'lead.lost'
+    and resource_type = 'crm_lead'
+    and metadata ? 'telegram_event_id';
+
+create or replace function public.fn_telegram_opt_out_lead_claimed(
+  p_event_id uuid,
+  p_claim_token uuid,
+  p_organization_id uuid,
+  p_archive_id uuid,
+  p_channel_session_id uuid,
+  p_message_id uuid,
+  p_contact_id uuid,
+  p_conversation_id uuid,
+  p_lead_id uuid,
+  p_expected_stage_id uuid,
+  p_expected_updated_at timestamptz,
+  p_to_stage_id uuid,
+  p_position_in_stage numeric,
+  p_lost_reason text
+) returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_event_payload jsonb;
+  v_archive_body jsonb;
+  v_message_external_id text;
+  v_message_metadata jsonb;
+  v_lead public.crm_leads;
+  v_closure public.telegram_opt_out_lead_closures;
+begin
+  perform public.fn_event_log_assert_claim(
+    p_event_id, p_claim_token, p_organization_id
+  );
+
+  select e.payload into v_event_payload
+    from public.event_log e
+   where e.id = p_event_id
+     and e.organization_id = p_organization_id
+     and e.event_type = 'channel.update_received'
+     and e.entity_kind = 'webhook_event'
+     and e.entity_id = p_archive_id;
+  if not found
+     or v_event_payload ->> 'provider' is distinct from 'telegram'
+     or v_event_payload ->> 'channel_session_id' is distinct from p_channel_session_id::text
+     or v_event_payload ->> 'webhook_event_id' is distinct from p_archive_id::text then
+    raise exception 'telegram_event_scope_mismatch' using errcode = '23503';
+  end if;
+
+  select w.raw_body::jsonb into v_archive_body
+    from public.webhook_events_log w
+   where w.id = p_archive_id
+     and w.organization_id = p_organization_id
+     and w.channel_session_id = p_channel_session_id
+     and w.provider = 'telegram'
+     and w.status = 'processed'
+     and w.valid_signature is true
+     and w.raw_body is not null;
+  if not found then
+    raise exception 'telegram_archive_not_processed' using errcode = '40001';
+  end if;
+
+  select m.external_id, m.metadata into v_message_external_id, v_message_metadata
+    from public.messages m
+    join public.conversations c
+      on c.id = m.conversation_id
+     and c.organization_id = m.organization_id
+     and c.contact_id = p_contact_id
+    join public.channel_sessions s
+      on s.id = m.channel_session_id
+     and s.organization_id = m.organization_id
+     and s.provider = 'telegram'
+   where m.id = p_message_id
+     and m.organization_id = p_organization_id
+     and m.conversation_id = p_conversation_id
+     and m.channel_session_id = p_channel_session_id
+     and m.contact_id = p_contact_id
+     and m.direction = 'inbound'
+     and m.type = 'text'
+     and m.body = v_archive_body #>> '{message,text}'
+     and m.metadata ->> 'telegram_user_id' = v_archive_body #>> '{message,from,id}'
+     and m.metadata ->> 'telegram_chat_id' = v_archive_body #>> '{message,chat,id}';
+  if not found
+     or v_message_metadata is null
+     or v_archive_body #>> '{message,message_id}' is distinct from split_part(
+       v_message_external_id, ':', 4
+     ) then
+    raise exception 'telegram_opt_out_message_scope_mismatch' using errcode = '23503';
+  end if;
+
+  if not exists (
+    select 1
+      from public.contacts c
+      join public.api_audit_log a
+        on a.organization_id = c.organization_id
+       and a.resource_type = 'contact'
+       and a.resource_id = c.id
+       and a.action = 'contact.blocked'
+       and a.metadata ->> 'telegram_event_id' = p_event_id::text
+     where c.organization_id = p_organization_id
+       and c.id = p_contact_id
+       and c.is_blocked is true
+  ) then
+    raise exception 'telegram_opt_out_not_applied' using errcode = '23503';
+  end if;
+
+  select * into v_closure
+    from public.telegram_opt_out_lead_closures r
+   where r.organization_id = p_organization_id
+     and r.event_id = p_event_id
+     and r.lead_id = p_lead_id
+     and r.contact_id = p_contact_id;
+  if found then
+    return jsonb_build_object(
+      'status', case when v_closure.effects_completed then 'completed' else 'resume' end,
+      'closure_id', v_closure.id,
+      'effects_completed', v_closure.effects_completed
+    );
+  end if;
+
+  select l.* into v_lead
+    from public.crm_leads l
+   where l.organization_id = p_organization_id
+     and l.id = p_lead_id
+     and l.contact_id = p_contact_id
+   for update;
+  if not found then
+    return jsonb_build_object('status', 'not_found');
+  end if;
+  if v_lead.status <> 'open' then
+    return jsonb_build_object('status', 'not_open');
+  end if;
+  if v_lead.stage_id is distinct from p_expected_stage_id
+     or v_lead.updated_at is distinct from p_expected_updated_at then
+    raise exception 'telegram_lead_claimed_plan_stale' using errcode = '40001';
+  end if;
+  if p_lost_reason is distinct from 'opted_out_of_messages'
+     or not exists (
+       select 1
+         from public.crm_stages s
+        where s.organization_id = p_organization_id
+          and s.id = p_to_stage_id
+          and s.pipeline_id = v_lead.pipeline_id
+          and s.is_lost is true
+          and s.is_archived is false
+     ) then
+    raise exception 'telegram_lead_claimed_plan_invalid' using errcode = '23503';
+  end if;
+
+  update public.crm_leads
+     set stage_id = p_to_stage_id,
+         position_in_stage = p_position_in_stage,
+         lost_reason = p_lost_reason,
+         updated_at = clock_timestamp()
+   where organization_id = p_organization_id
+     and id = p_lead_id
+     and contact_id = p_contact_id
+     and status = 'open'
+     and stage_id = p_expected_stage_id
+     and updated_at = p_expected_updated_at;
+  if not found then
+    raise exception 'telegram_lead_claimed_plan_stale' using errcode = '40001';
+  end if;
+
+  insert into public.telegram_opt_out_lead_closures (
+    organization_id,
+    event_id,
+    archive_id,
+    channel_session_id,
+    message_id,
+    contact_id,
+    conversation_id,
+    lead_id,
+    from_stage_id,
+    to_stage_id,
+    position_in_stage,
+    lost_reason
+  ) values (
+    p_organization_id,
+    p_event_id,
+    p_archive_id,
+    p_channel_session_id,
+    p_message_id,
+    p_contact_id,
+    p_conversation_id,
+    p_lead_id,
+    p_expected_stage_id,
+    p_to_stage_id,
+    p_position_in_stage,
+    p_lost_reason
+  )
+  returning * into v_closure;
+
+  return jsonb_build_object(
+    'status', 'closed',
+    'closure_id', v_closure.id,
+    'effects_completed', false
+  );
+end;
+$$;
+
+create or replace function public.fn_telegram_opt_out_lead_effects_claimed(
+  p_event_id uuid,
+  p_claim_token uuid,
+  p_organization_id uuid,
+  p_closure_id uuid
+) returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_closure public.telegram_opt_out_lead_closures;
+begin
+  perform public.fn_event_log_assert_claim(
+    p_event_id, p_claim_token, p_organization_id
+  );
+
+  select * into v_closure
+    from public.telegram_opt_out_lead_closures r
+   where r.id = p_closure_id
+     and r.organization_id = p_organization_id
+     and r.event_id = p_event_id
+   for update;
+  if not found then
+    raise exception 'telegram_lead_closure_not_found' using errcode = '23503';
+  end if;
+  if v_closure.effects_completed then
+    return jsonb_build_object('status', 'already_completed');
+  end if;
+
+  -- The canonical lost-lead recurrence behavior is idempotent deactivation.
+  update public.recurring_entries
+     set is_active = false,
+         desativada_pela_perda = true,
+         updated_at = clock_timestamp()
+   where organization_id = p_organization_id
+     and crm_lead_id = v_closure.lead_id
+     and is_active is true;
+
+  insert into public.crm_lead_activities (
+    organization_id,
+    lead_id,
+    contact_id,
+    source_module,
+    source_id,
+    type,
+    payload,
+    metadata,
+    actor_kind,
+    actor_agent_id,
+    performed_by_user_id,
+    reason,
+    evidence
+  ) values (
+    p_organization_id,
+    v_closure.lead_id,
+    v_closure.contact_id,
+    'crm',
+    v_closure.lead_id,
+    'demand_closed',
+    jsonb_build_object(
+      'conversation_id', v_closure.conversation_id,
+      'desfecho', 'lost',
+      'from_stage_id', v_closure.from_stage_id,
+      'to_stage_id', v_closure.to_stage_id
+    ),
+    jsonb_build_object('telegram_event_id', p_event_id),
+    'system',
+    null,
+    null,
+    'O cliente pediu para não receber mais mensagens',
+    null
+  )
+  on conflict (
+    organization_id,
+    lead_id,
+    type,
+    (metadata ->> 'telegram_event_id')
+  ) where type = 'demand_closed'
+    and metadata ? 'telegram_event_id'
+    do nothing;
+
+  insert into public.api_audit_log (
+    organization_id,
+    action,
+    resource_type,
+    resource_id,
+    request_id,
+    metadata
+  ) values (
+    p_organization_id,
+    'lead.lost',
+    'crm_lead',
+    v_closure.lead_id,
+    p_event_id::text,
+    jsonb_build_object(
+      'actor_type', 'webhook_source',
+      'actor_id', 'canal-inbound',
+      'from_stage_id', v_closure.from_stage_id,
+      'to_stage_id', v_closure.to_stage_id,
+      'lost_reason', v_closure.lost_reason,
+      'telegram_event_id', p_event_id
+    )
+  )
+  on conflict (
+    organization_id,
+    resource_type,
+    resource_id,
+    (metadata ->> 'telegram_event_id')
+  ) where action = 'lead.lost'
+    and resource_type = 'crm_lead'
+    and metadata ? 'telegram_event_id'
+    do nothing;
+
+  update public.telegram_opt_out_lead_closures
+     set effects_completed = true,
+         effects_completed_at = clock_timestamp()
+   where id = p_closure_id
+     and organization_id = p_organization_id
+     and event_id = p_event_id;
+
+  return jsonb_build_object('status', 'completed');
+end;
+$$;
+
+create or replace function public.fn_telegram_opt_out_lead_closures_claimed(
+  p_event_id uuid,
+  p_claim_token uuid,
+  p_organization_id uuid,
+  p_lead_id uuid default null
+) returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_rows jsonb;
+begin
+  perform public.fn_event_log_assert_claim(
+    p_event_id, p_claim_token, p_organization_id
+  );
+
+  select coalesce(
+    jsonb_agg(
+      jsonb_build_object(
+        'closure_id', r.id,
+        'lead_id', r.lead_id,
+        'contact_id', r.contact_id,
+        'conversation_id', r.conversation_id,
+        'from_stage_id', r.from_stage_id,
+        'to_stage_id', r.to_stage_id,
+        'position_in_stage', r.position_in_stage,
+        'lost_reason', r.lost_reason,
+        'effects_completed', r.effects_completed
+      ) order by r.lead_id
+    ),
+    '[]'::jsonb
+  ) into v_rows
+    from public.telegram_opt_out_lead_closures r
+   where r.organization_id = p_organization_id
+     and r.event_id = p_event_id
+     and r.effects_completed is false
+     and (p_lead_id is null or r.lead_id = p_lead_id);
+
+  return v_rows;
+end;
+$$;
+
+revoke all on function public.fn_telegram_opt_out_lead_claimed(
+  uuid, uuid, uuid, uuid, uuid, uuid, uuid, uuid, uuid, uuid, timestamptz, uuid, numeric, text
+) from public, anon, authenticated;
+grant execute on function public.fn_telegram_opt_out_lead_claimed(
+  uuid, uuid, uuid, uuid, uuid, uuid, uuid, uuid, uuid, uuid, timestamptz, uuid, numeric, text
+) to service_role;
+
+revoke all on function public.fn_telegram_opt_out_lead_effects_claimed(uuid, uuid, uuid, uuid)
+  from public, anon, authenticated;
+grant execute on function public.fn_telegram_opt_out_lead_effects_claimed(uuid, uuid, uuid, uuid)
+  to service_role;
+revoke all on function public.fn_telegram_opt_out_lead_closures_claimed(uuid, uuid, uuid, uuid)
+  from public, anon, authenticated;
+grant execute on function public.fn_telegram_opt_out_lead_closures_claimed(uuid, uuid, uuid, uuid)
+  to service_role;
+
+comment on function public.fn_telegram_opt_out_lead_claimed(
+  uuid, uuid, uuid, uuid, uuid, uuid, uuid, uuid, uuid, uuid, timestamptz, uuid, numeric, text
+) is
+  'Applies a domain-prepared Telegram STOP loss-stage plan under the event claim and persists a minimal event/lead receipt atomically for recovery.';
+comment on function public.fn_telegram_opt_out_lead_effects_claimed(uuid, uuid, uuid, uuid) is
+  'Resumes recurrence deactivation, lead timeline, and audit atomically under the event claim, then marks the per-event lead receipt complete.';
+comment on function public.fn_telegram_opt_out_lead_closures_claimed(uuid, uuid, uuid, uuid) is
+  'Lists pending minimal Telegram STOP lead closure receipts under the current event claim for deterministic replay.';
+
+notify pgrst, 'reload schema';
+
+
+-- 9736 Telegram prospecting deferral fenced to event claim.
+-- manifest: Applies Telegram prospecting deferral (task, audit, lead activity, and prospecting follow-up cancellation) under one event claim.
+
+create table if not exists public.telegram_prospecting_deferrals (
+  organization_id uuid not null,
+  event_id uuid not null,
+  contact_id uuid not null,
+  conversation_id uuid not null,
+  task_id uuid,
+  task_skipped_reason text check (task_skipped_reason is null or task_skipped_reason in ('already_open_task', 'no_responsible')),
+  cancelled_enrollments integer not null default 0,
+  created_at timestamptz not null default now(),
+  primary key (organization_id, event_id)
+);
+
+alter table public.telegram_prospecting_deferrals enable row level security;
+revoke all on public.telegram_prospecting_deferrals from public, anon, authenticated, service_role;
+grant select on public.telegram_prospecting_deferrals to service_role;
+
+create unique index if not exists crm_lead_activities_telegram_task_created_unique
+  on public.crm_lead_activities (
+    organization_id,
+    lead_id,
+    type,
+    (metadata ->> 'telegram_event_id')
+  )
+  where type = 'task_created' and metadata ? 'telegram_event_id';
+
+create unique index if not exists api_audit_telegram_task_created_unique
+  on public.api_audit_log (
+    organization_id,
+    resource_type,
+    resource_id,
+    (metadata ->> 'telegram_event_id')
+  )
+  where action = 'crm_task.created'
+    and resource_type = 'crm_task'
+    and metadata ? 'telegram_event_id';
+
+create or replace function public.fn_telegram_prospecting_defer_claimed(
+  p_event_id uuid,
+  p_claim_token uuid,
+  p_organization_id uuid,
+  p_archive_id uuid,
+  p_channel_session_id uuid,
+  p_message_id uuid,
+  p_contact_id uuid,
+  p_conversation_id uuid,
+  p_lead_id uuid,
+  p_assignee_id uuid,
+  p_due_at timestamptz,
+  p_title text
+) returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_payload jsonb;
+  v_body jsonb;
+  v_existing public.telegram_prospecting_deferrals;
+  v_task_id uuid;
+  v_skipped text;
+  v_cancelled integer := 0;
+begin
+  perform public.fn_event_log_assert_claim(p_event_id, p_claim_token, p_organization_id);
+
+  select e.payload into v_payload
+    from public.event_log e
+   where e.id = p_event_id and e.organization_id = p_organization_id
+     and e.event_type = 'channel.update_received'
+     and e.entity_kind = 'webhook_event' and e.entity_id = p_archive_id;
+  if not found or v_payload ->> 'provider' is distinct from 'telegram'
+     or v_payload ->> 'channel_session_id' is distinct from p_channel_session_id::text
+     or v_payload ->> 'webhook_event_id' is distinct from p_archive_id::text then
+    raise exception 'telegram_event_scope_mismatch' using errcode = '23503';
+  end if;
+
+  select w.raw_body::jsonb into v_body
+    from public.webhook_events_log w
+   where w.id = p_archive_id and w.organization_id = p_organization_id
+     and w.channel_session_id = p_channel_session_id and w.provider = 'telegram'
+     and w.status = 'processed' and w.valid_signature is true and w.raw_body is not null;
+  if not found then
+    raise exception 'telegram_archive_not_processed' using errcode = '40001';
+  end if;
+
+  if not exists (
+    select 1
+      from public.messages m
+      join public.conversations c on c.id = m.conversation_id and c.organization_id = m.organization_id
+      join public.channel_sessions s on s.id = m.channel_session_id and s.organization_id = m.organization_id
+     where m.id = p_message_id and m.organization_id = p_organization_id
+       and m.conversation_id = p_conversation_id and m.channel_session_id = p_channel_session_id
+       and m.contact_id = p_contact_id and c.contact_id = p_contact_id
+       and s.provider = 'telegram' and m.direction = 'inbound' and m.type = 'text'
+       and m.body = v_body #>> '{message,text}'
+       and m.metadata ->> 'telegram_user_id' = v_body #>> '{message,from,id}'
+       and m.metadata ->> 'telegram_chat_id' = v_body #>> '{message,chat,id}'
+       and v_body #>> '{message,message_id}' = split_part(m.external_id, ':', 4)
+  ) then
+    raise exception 'telegram_defer_message_scope_mismatch' using errcode = '23503';
+  end if;
+
+  if p_title is null or length(btrim(p_title)) = 0 or length(btrim(p_title)) > 500 then
+    raise exception 'telegram_defer_title_invalid' using errcode = '22023';
+  end if;
+  select * into v_existing from public.telegram_prospecting_deferrals d
+   where d.organization_id = p_organization_id and d.event_id = p_event_id;
+  if found then
+    if v_existing.contact_id is distinct from p_contact_id
+       or v_existing.conversation_id is distinct from p_conversation_id then
+      raise exception 'telegram_defer_replay_scope_mismatch' using errcode = '23503';
+    end if;
+    return jsonb_build_object('status', 'replayed', 'task_id', v_existing.task_id,
+      'task_skipped_reason', v_existing.task_skipped_reason,
+      'cancelled_enrollments', v_existing.cancelled_enrollments);
+  end if;
+
+  if not exists (
+    select 1 from public.contacts c where c.organization_id = p_organization_id and c.id = p_contact_id
+  ) then
+    raise exception 'telegram_defer_contact_mismatch' using errcode = '23503';
+  end if;
+  if p_lead_id is not null and not exists (
+    select 1 from public.crm_leads l where l.organization_id = p_organization_id and l.id = p_lead_id
+      and l.contact_id = p_contact_id and l.source = 'prospecting' and l.status = 'open'
+  ) then
+    raise exception 'telegram_defer_lead_mismatch' using errcode = '23503';
+  end if;
+  if p_assignee_id is not null and not exists (
+    select 1 from public.user_organizations u where u.organization_id = p_organization_id
+      and u.user_id = p_assignee_id and u.revoked_at is null and u.role <> 'viewer'
+  ) then
+    raise exception 'telegram_defer_assignee_invalid' using errcode = '23503';
+  end if;
+  if not exists (
+    select 1 from public.conversations c where c.organization_id = p_organization_id
+      and c.id = p_conversation_id and c.contact_id = p_contact_id
+      and (
+        (jsonb_typeof(c.metadata->'prospecting_campaign_id') = 'string'
+          and btrim(c.metadata->>'prospecting_campaign_id') <> '')
+        or p_lead_id is not null
+      )
+  ) then
+    raise exception 'telegram_defer_not_prospecting' using errcode = '23503';
+  end if;
+
+  -- Preserve the legacy rule: an already-open task for this contact/assignee suppresses a new one.
+  if p_assignee_id is null then
+    v_skipped := 'no_responsible';
+  else
+    perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(
+      p_organization_id::text || ':' || p_contact_id::text || ':' || p_assignee_id::text, 0));
+    select t.id into v_task_id from public.crm_tasks t
+     where t.organization_id = p_organization_id and t.contact_id = p_contact_id
+       and t.assigned_to = p_assignee_id and t.status in ('pending', 'in_progress')
+     order by t.created_at, t.id limit 1 for update;
+  end if;
+
+  if v_task_id is null and v_skipped is null then
+    insert into public.crm_tasks (
+      organization_id, title, due_date, priority, status, lead_id, contact_id, assigned_to, created_by
+    ) values (
+      p_organization_id, btrim(p_title), p_due_at, 'medium', 'pending', p_lead_id, p_contact_id, p_assignee_id, null
+    ) returning id into v_task_id;
+
+    insert into public.api_audit_log (
+      organization_id, action, resource_type, resource_id, request_id, metadata
+    ) values (
+      p_organization_id, 'crm_task.created', 'crm_task', v_task_id, p_event_id::text,
+      jsonb_build_object('origem', 'prospeccao:adiamento', 'contact_id', p_contact_id,
+        'lead_id', p_lead_id, 'assigned_to', p_assignee_id, 'prioridade', 'medium',
+        'telegram_event_id', p_event_id)
+    ) on conflict (
+      organization_id, resource_type, resource_id, (metadata ->> 'telegram_event_id')
+    ) where action = 'crm_task.created' and resource_type = 'crm_task'
+      and metadata ? 'telegram_event_id' do nothing;
+
+    if p_lead_id is not null then
+      insert into public.crm_lead_activities (
+        organization_id, lead_id, contact_id, source_module, source_id, type, payload,
+        metadata, actor_kind, reason
+      ) values (
+        p_organization_id, p_lead_id, p_contact_id, 'tarefas', v_task_id, 'task_created',
+        jsonb_build_object('due_date', p_due_at, 'priority', 'medium'),
+        jsonb_build_object('telegram_event_id', p_event_id), 'system', btrim(p_title)
+      ) on conflict (
+        organization_id, lead_id, type, (metadata ->> 'telegram_event_id')
+      ) where type = 'task_created' and metadata ? 'telegram_event_id' do nothing;
+    end if;
+
+    -- Durable push intent: event_log is the existing outbox and is committed with the task.
+    perform public.emit_event(
+      'crm_task.created',
+      'crm_task',
+      v_task_id,
+      jsonb_build_object('task_id', v_task_id, 'to_user_id', p_assignee_id),
+      '{}'::jsonb,
+      p_organization_id
+    );
+  elsif v_task_id is not null then
+    v_skipped := 'already_open_task';
+  end if;
+
+  -- Match encerrarFollowupsDaProspeccao: current conversation or explicit campaign marker only.
+  with cancelaveis as (
+    select e.id, e.current_node_id, e.status
+      from public.followup_enrollments e
+      join public.conversations c on c.organization_id = e.organization_id and c.id = e.conversation_id
+     where e.organization_id = p_organization_id and e.contact_id = p_contact_id
+       and e.status in ('active','waiting_reply','paused_handoff','dormente','coletando','paused_manual')
+       and e.conversation_id is not null
+       and (
+         e.conversation_id = p_conversation_id
+         or (jsonb_typeof(c.metadata->'prospecting_campaign_id') = 'string'
+           and btrim(c.metadata->>'prospecting_campaign_id') <> '')
+       )
+     for update of e
+  ), encerradas as (
+    update public.followup_enrollments e
+       set status = 'cancelled', outcome = 'opted_out', cancel_reason = 'sem_interesse',
+           next_eval_at = null, claimed_until = null, completed_at = clock_timestamp(), updated_at = clock_timestamp()
+      from cancelaveis x
+     where e.organization_id = p_organization_id and e.id = x.id
+       and e.status in ('active','waiting_reply','paused_handoff','dormente','coletando','paused_manual')
+     returning e.id, e.current_node_id, x.status as previous_status
+  ), eventos as (
+    insert into public.followup_enrollment_events (
+      organization_id, enrollment_id, node_id, event_type, payload, idempotency_key
+    ) select p_organization_id, x.id, x.current_node_id, 'cancelled_sem_interesse',
+      jsonb_build_object('reason', 'sem_interesse', 'previous_status', x.previous_status),
+      'telegram:' || p_event_id::text
+      from encerradas x
+    on conflict (enrollment_id, idempotency_key) where idempotency_key is not null do nothing
+    returning enrollment_id
+  ) select count(*) into v_cancelled from encerradas;
+
+  insert into public.telegram_prospecting_deferrals (
+    organization_id, event_id, contact_id, conversation_id, task_id, task_skipped_reason, cancelled_enrollments
+  ) values (
+    p_organization_id, p_event_id, p_contact_id, p_conversation_id,
+    case when v_skipped is null then v_task_id else null end, v_skipped, v_cancelled
+  );
+
+  return jsonb_build_object('status', 'applied', 'task_id', case when v_skipped is null then v_task_id else null end,
+    'task_skipped_reason', v_skipped, 'cancelled_enrollments', v_cancelled);
+end;
+$$;
+
+revoke all on function public.fn_telegram_prospecting_defer_claimed(uuid,uuid,uuid,uuid,uuid,uuid,uuid,uuid,uuid,uuid,timestamptz,text)
+  from public, anon, authenticated;
+grant execute on function public.fn_telegram_prospecting_defer_claimed(uuid,uuid,uuid,uuid,uuid,uuid,uuid,uuid,uuid,uuid,timestamptz,text)
+  to service_role;
+comment on function public.fn_telegram_prospecting_defer_claimed(uuid,uuid,uuid,uuid,uuid,uuid,uuid,uuid,uuid,uuid,timestamptz,text) is
+  'Applies prospecting deferral task, audit, lead activity, and explicitly scoped follow-up cancellation atomically under the current Telegram event claim.';
+
+notify pgrst, 'reload schema';
+
+-- manifest: Captures Telegram satisfaction replies and their close effects atomically under the current event claim.
+
+create table if not exists public.telegram_satisfaction_captures (
+  organization_id uuid not null,
+  event_id uuid not null,
+  message_id uuid not null,
+  outcome text not null check (outcome in ('captured', 'not_captured')),
+  reason text check (reason is null or reason in ('no_request', 'expired', 'conversation_continued', 'another_reply')),
+  satisfaction_id uuid,
+  note smallint check (note is null or note between 1 and 5),
+  reclosed boolean not null default false,
+  demand_closed boolean not null default false,
+  created_at timestamptz not null default now(),
+  primary key (organization_id, event_id),
+  constraint telegram_satisfaction_captures_outcome_consistent check (
+    (outcome = 'captured' and reason is null and satisfaction_id is not null and note is not null)
+    or (outcome = 'not_captured' and reason is not null and satisfaction_id is null and note is null
+      and reclosed is false and demand_closed is false)
+  )
+);
+
+alter table public.telegram_satisfaction_captures enable row level security;
+revoke all on public.telegram_satisfaction_captures from public, anon, authenticated, service_role;
+grant select on public.telegram_satisfaction_captures to service_role;
+
+create unique index if not exists api_audit_telegram_satisfaction_event_unique
+  on public.api_audit_log (
+    organization_id,
+    resource_id,
+    (metadata ->> 'telegram_event_id')
+  )
+  where action = 'satisfacao.nota_recebida'
+    and resource_type = 'conversation'
+    and metadata ? 'telegram_event_id';
+
+create or replace function public.fn_telegram_satisfaction_claimed(
+  p_event_id uuid,
+  p_claim_token uuid,
+  p_organization_id uuid,
+  p_archive_id uuid,
+  p_channel_session_id uuid,
+  p_message_id uuid,
+  p_contact_id uuid,
+  p_conversation_id uuid,
+  p_note smallint
+) returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_event_payload jsonb;
+  v_archive_body jsonb;
+  v_message record;
+  v_existing public.telegram_satisfaction_captures;
+  v_request public.satisfacao_do_atendimento;
+  v_conversation public.conversations;
+  v_demand public.demandas;
+  v_other_outbound boolean;
+  v_reclosed boolean := false;
+  v_demand_closed boolean := false;
+  v_episode_count integer;
+  v_reason text;
+  v_received_at timestamptz := clock_timestamp();
+  v_rating_text text;
+  v_parsed_note smallint;
+begin
+  perform public.fn_event_log_assert_claim(p_event_id, p_claim_token, p_organization_id);
+
+  select e.payload into v_event_payload
+    from public.event_log e
+   where e.id = p_event_id and e.organization_id = p_organization_id
+     and e.event_type = 'channel.update_received'
+     and e.entity_kind = 'webhook_event' and e.entity_id = p_archive_id;
+  if not found or v_event_payload ->> 'provider' is distinct from 'telegram'
+     or v_event_payload ->> 'channel_session_id' is distinct from p_channel_session_id::text
+     or v_event_payload ->> 'webhook_event_id' is distinct from p_archive_id::text then
+    raise exception 'telegram_event_scope_mismatch' using errcode = '23503';
+  end if;
+
+  select w.raw_body::jsonb into v_archive_body
+    from public.webhook_events_log w
+   where w.id = p_archive_id and w.organization_id = p_organization_id
+     and w.channel_session_id = p_channel_session_id and w.provider = 'telegram'
+     and w.status = 'processed' and w.valid_signature is true and w.raw_body is not null;
+  if not found then
+    raise exception 'telegram_archive_not_processed' using errcode = '40001';
+  end if;
+
+  select m.id, m.body, m.sent_at, m.service_revision, m.external_id, m.metadata
+    into v_message
+    from public.messages m
+    join public.conversations c on c.id = m.conversation_id and c.organization_id = m.organization_id
+    join public.channel_sessions s on s.id = m.channel_session_id and s.organization_id = m.organization_id
+   where m.id = p_message_id and m.organization_id = p_organization_id
+     and m.conversation_id = p_conversation_id and m.channel_session_id = p_channel_session_id
+     and m.contact_id = p_contact_id and c.contact_id = p_contact_id
+     and s.provider = 'telegram' and m.direction = 'inbound' and m.type = 'text'
+     and m.body = v_archive_body #>> '{message,text}'
+     and m.metadata ->> 'telegram_user_id' = v_archive_body #>> '{message,from,id}'
+     and m.metadata ->> 'telegram_chat_id' = v_archive_body #>> '{message,chat,id}'
+     and v_archive_body #>> '{message,message_id}' = split_part(m.external_id, ':', 4);
+  if not found then
+    raise exception 'telegram_satisfaction_message_scope_mismatch' using errcode = '23503';
+  end if;
+
+  v_rating_text := regexp_replace(
+    v_message.body,
+    U&'[\+01F300-\+01FAFF\2600-\27BF\FE0F\2705\274C]',
+    ' ',
+    'g'
+  );
+  v_rating_text := regexp_replace(
+    v_rating_text,
+    '^(nota|minha nota( e| é)?)\s*[:-]?\s*',
+    '',
+    'i'
+  );
+  v_rating_text := btrim(regexp_replace(v_rating_text, U&'["\0027\201D\2019]', '', 'g'));
+  if v_rating_text ~ '^[1-5]([.,!;:)\]]|\s*(de\s*)?5)?$' then
+    v_parsed_note := substring(v_rating_text from '^([1-5])')::smallint;
+  end if;
+  if p_note is null or p_note < 1 or p_note > 5 or p_note is distinct from v_parsed_note then
+    raise exception 'telegram_satisfaction_note_mismatch' using errcode = '22023';
+  end if;
+
+  perform public.fn_service_lock(p_organization_id, p_contact_id);
+  select * into v_conversation
+    from public.conversations c
+   where c.organization_id = p_organization_id and c.id = p_conversation_id
+     and c.contact_id = p_contact_id
+   for no key update;
+  if not found then
+    raise exception 'telegram_satisfaction_conversation_mismatch' using errcode = '23503';
+  end if;
+
+  select * into v_existing
+    from public.telegram_satisfaction_captures r
+   where r.organization_id = p_organization_id and r.event_id = p_event_id;
+  if found then
+    if v_existing.message_id is distinct from p_message_id then
+      raise exception 'telegram_satisfaction_replay_scope_mismatch' using errcode = '23503';
+    end if;
+    return jsonb_build_object(
+      'status', case when v_existing.outcome = 'captured' then 'already_captured' else 'not_captured' end,
+      'reason', v_existing.reason,
+      'satisfaction_id', v_existing.satisfaction_id,
+      'note', v_existing.note,
+      'reclosed', v_existing.reclosed,
+      'demand_closed', v_existing.demand_closed
+    );
+  end if;
+
+  select * into v_request
+    from public.satisfacao_do_atendimento s
+   where s.organization_id = p_organization_id
+     and s.conversation_id = p_conversation_id
+     and s.status = 'aguardando'
+   for update;
+
+  if not found then
+    v_reason := 'no_request';
+  elsif v_request.expira_em < v_received_at then
+    update public.satisfacao_do_atendimento set status = 'sem_nota'
+     where id = v_request.id and organization_id = p_organization_id and status = 'aguardando';
+    v_reason := 'expired';
+  else
+    select exists (
+      select 1 from public.messages m
+       where m.organization_id = p_organization_id
+         and m.conversation_id = p_conversation_id
+         and m.direction = 'outbound'
+         and m.sent_at > v_request.perguntado_em
+         and coalesce(m.metadata ->> 'pesquisa_de_satisfacao', 'false') <> 'true'
+    ) into v_other_outbound;
+    if v_other_outbound then
+      update public.satisfacao_do_atendimento set status = 'sem_nota'
+       where id = v_request.id and organization_id = p_organization_id and status = 'aguardando';
+      v_reason := 'conversation_continued';
+    else
+      update public.satisfacao_do_atendimento
+         set status = 'respondida', nota = p_note, respondido_em = v_received_at,
+             mensagem_da_resposta_id = p_message_id
+       where id = v_request.id and organization_id = p_organization_id and status = 'aguardando'
+       returning * into v_request;
+      if not found then
+        v_reason := 'another_reply';
+      end if;
+    end if;
+  end if;
+
+  if v_reason is not null then
+    insert into public.telegram_satisfaction_captures (
+      organization_id, event_id, message_id, outcome, reason
+    ) values (p_organization_id, p_event_id, p_message_id, 'not_captured', v_reason);
+    return jsonb_build_object('status', 'not_captured', 'reason', v_reason);
+  end if;
+
+  -- Re-close only when the score message is the sole inbound message in the
+  -- current service revision. Both canonical transitions share this savepoint:
+  -- a stale close leaves the captured score intact and the conversation open.
+  select count(*) into v_episode_count
+    from public.messages m
+   where m.organization_id = p_organization_id and m.conversation_id = p_conversation_id
+     and m.service_revision = v_conversation.service_revision;
+  if v_conversation.status not in ('closed', 'resolved', 'archived')
+     and v_episode_count = 1
+     and v_message.service_revision = v_conversation.service_revision then
+    begin
+      perform public.fn_service_status(
+        p_organization_id, p_conversation_id, 'closed', v_conversation.service_revision
+      );
+      if v_conversation.current_demanda_id is not null then
+        select * into v_demand from public.demandas d
+         where d.organization_id = p_organization_id and d.id = v_conversation.current_demanda_id
+         for no key update;
+        if found and v_demand.fechada_em is null then
+          perform public.fn_demanda_encerrar(
+            p_organization_id, v_demand.id, v_demand.revision, 'nao_procede', null
+          );
+          insert into public.api_audit_log (
+            organization_id, action, resource_type, resource_id, request_id, metadata
+          ) values (
+            p_organization_id, 'demanda.encerrada', 'demanda', v_demand.id, p_event_id::text,
+            jsonb_build_object('desfecho', 'nao_procede', 'motivo', 'nota_da_pesquisa_de_satisfacao',
+              'contact_id', p_contact_id, 'actor_type', 'system', 'actor_id', 'pesquisa-de-satisfacao',
+              'telegram_event_id', p_event_id)
+          ) on conflict (
+            organization_id, resource_id, (metadata ->> 'telegram_event_id')
+          ) where action = 'demanda.encerrada' and resource_type = 'demanda'
+            and metadata ? 'telegram_event_id' do nothing;
+          v_demand_closed := true;
+        end if;
+      end if;
+      v_reclosed := true;
+    exception when sqlstate 'PT409' then
+      v_reclosed := false;
+      v_demand_closed := false;
+    end;
+  end if;
+
+  insert into public.api_audit_log (
+    organization_id, action, resource_type, resource_id, request_id, metadata
+  ) values (
+    p_organization_id, 'satisfacao.nota_recebida', 'conversation', p_conversation_id, p_event_id::text,
+    jsonb_build_object('pedido_id', v_request.id, 'message_id', p_message_id,
+      'nota', p_note, 'reencerrada', v_reclosed, 'demanda_encerrada', v_demand_closed,
+      'actor_type', 'system', 'actor_id', 'pesquisa-de-satisfacao', 'telegram_event_id', p_event_id)
+  ) on conflict (
+    organization_id, resource_id, (metadata ->> 'telegram_event_id')
+  ) where action = 'satisfacao.nota_recebida' and resource_type = 'conversation'
+    and metadata ? 'telegram_event_id' do nothing;
+
+  insert into public.telegram_satisfaction_captures (
+    organization_id, event_id, message_id, outcome, satisfaction_id, note, reclosed, demand_closed
+  ) values (
+    p_organization_id, p_event_id, p_message_id, 'captured', v_request.id, p_note,
+    v_reclosed, v_demand_closed
+  );
+
+  return jsonb_build_object('status', 'captured', 'satisfaction_id', v_request.id,
+    'note', p_note, 'reclosed', v_reclosed, 'demand_closed', v_demand_closed);
+end;
+$$;
+
+revoke all on function public.fn_telegram_satisfaction_claimed(uuid, uuid, uuid, uuid, uuid, uuid, uuid, uuid, smallint)
+  from public, anon, authenticated;
+grant execute on function public.fn_telegram_satisfaction_claimed(uuid, uuid, uuid, uuid, uuid, uuid, uuid, uuid, smallint)
+  to service_role;
+comment on function public.fn_telegram_satisfaction_claimed(uuid, uuid, uuid, uuid, uuid, uuid, uuid, uuid, smallint) is
+  'Captures a Telegram satisfaction reply and attempts canonical conversation/demand re-close atomically under the active event claim.';
+
+-- ---- VARREDURA anon: função nova nasce exposta em quem ATUALIZA (migration 0116) ----
+--
+-- ⚠️ DE PROPÓSITO, NENHUMA FUNÇÃO É CRIADA DEPOIS DESTE BLOCO. Todos os
+-- apêndices são aplicados antes desta varredura final; assim, funções novas não
+-- herdam EXECUTE para anon durante UPDATE.
+-- Vigiado por `tests/unit/varredura-anon-e-o-ultimo-bloco.test.ts`.
+--
+-- A 0108 revogou anon numa LISTA de 8 funções, medida num banco instalado do
+-- ZERO. Quem ATUALIZA tem outro estado: o `ALTER DEFAULT PRIVILEGES ... GRANT
+-- ALL ON FUNCTIONS TO anon` do corpo deste arquivo grava uma entrada em
+-- `pg_default_acl` que fica no catálogo PARA SEMPRE, e a partir daí toda função
+-- criada em `public` nasce com EXECUTE para anon — inclusive as deste apêndice.
+--
+-- Medido numa VPS real (2026-08-07), comparando com o que um install fresco
+-- produz: 6 definer expostas a anon e 5 a authenticated, entre elas
+-- `fn_decrypt_oauth` — alcançável pela anon key, que vai para o browser.
+--
+-- Lista conserta o estoque e reabre no próximo `create function`. Esta varredura
+-- é auto-curativa e roda DEPOIS de tudo que cria função, então cura no mesmo run
+-- em que o defeito nasceria. Desfazer o ALTER DEFAULT PRIVILEGES não serve: ele
+-- vem do `pg_dump` do Supabase e é reescrito a cada re-aplicação.
+--
+-- As duas origens de EXECUTE (a mesma lição da 0108): grant DIRETO a anon, que
+-- `revoke from public` não remove; e grant a PUBLIC, do qual anon HERDA, que
+-- `revoke from anon` não remove. O privilégio EFETIVO de authenticated e
+-- service_role é medido ANTES e devolvido depois — tira anon sem tirar leitura.
+do $$
+declare
+  f record;
+  tinha_auth boolean;
+  tinha_service boolean;
+begin
+  if to_regrole('anon') is null then
+    return;
+  end if;
+
+  for f in
+    select p.oid, p.oid::regprocedure as assinatura
+      from pg_proc p
+      join pg_namespace n on n.oid = p.pronamespace
+     where n.nspname = 'public'
+       and p.prosecdef
+  loop
+    tinha_auth := to_regrole('authenticated') is not null
+                  and has_function_privilege('authenticated', f.oid, 'EXECUTE');
+    tinha_service := to_regrole('service_role') is not null
+                     and has_function_privilege('service_role', f.oid, 'EXECUTE');
+
+    execute format('revoke execute on function %s from public, anon', f.assinatura);
+
+    if tinha_auth then
+      execute format('grant execute on function %s to authenticated', f.assinatura);
+    end if;
+    if tinha_service then
+      execute format('grant execute on function %s to service_role', f.assinatura);
+    end if;
+  end loop;
+end $$;
+
+-- regra 2 (authenticated): as 5 que o update abriu e o install não abre. Aqui não
+-- cabe varredura — `authenticated` PRECISA de EXECUTE nos helpers de RLS e em
+-- `retrieve_top_k_chunks` (num install fresco ele tem). É julgamento por função,
+-- e o alvo de cada linha é o valor que um install fresco produz, medido.
+revoke execute on function public.fn_audit_log_row() from authenticated;
+revoke execute on function public.fn_decrypt_oauth(bytea) from authenticated;
+revoke execute on function public.fn_encrypt_oauth(text) from authenticated;
+revoke execute on function public.fn_lgpd_cascade_redact_contact(uuid, uuid, uuid) from authenticated;
+revoke execute on function public.fn_update_budget_consumption() from authenticated;
+
+grant execute on function public.fn_audit_log_row() to service_role;
+grant execute on function public.fn_decrypt_oauth(bytea) to service_role;
+grant execute on function public.fn_encrypt_oauth(text) to service_role;
+grant execute on function public.fn_lgpd_cascade_redact_contact(uuid, uuid, uuid) to service_role;
+grant execute on function public.fn_update_budget_consumption() to service_role;

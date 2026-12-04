@@ -13,37 +13,37 @@
  *     `ia_responde` liberou a IA (#2729) — evento marcado done sem job;
  *   - eventos 'processing' órfãos (crash do worker) voltam a 'pending' por timeout.
  */
-import { z } from 'zod';
-import type pg from 'pg';
+import { z } from "zod";
+import type pg from "pg";
 
-import { loadConversationAgentConfig, type PublishedAgentConfig } from '../../agent/agent-config';
-import { insertInboxItem } from '../../db/repository';
-import type { Logger } from '../../obs/logger';
-import { enqueueJob } from '../../queue/queue';
-import { janelaDeRespostaAberta, soltarAdiadoPelaJanela } from '../../pacing/adiados-da-janela';
-import { decidirRajada, debounceEfetivo } from './debounce';
+import { loadConversationAgentConfig, type PublishedAgentConfig } from "../../agent/agent-config";
+import { insertInboxItem } from "../../db/repository";
+import type { Logger } from "../../obs/logger";
+import { enqueueJob } from "../../queue/queue";
+import { janelaDeRespostaAberta, soltarAdiadoPelaJanela } from "../../pacing/adiados-da-janela";
+import { decidirRajada, debounceEfetivo } from "./debounce";
 import {
   intervaloEfetivo,
   runAfterComIntervalo,
   ultimaRespostaDaIa,
-} from './intervalo-entre-respostas';
-import { avisoDeEventoMorto, IA_QUE_NAO_RESPONDEU } from '@/lib/event-log/aviso-de-evento-morto';
-import { acordarLacoDeEventLog } from '@/lib/event-log/sinal-de-trabalho';
-import { canalDesativado } from '@/lib/channels/desativado';
-import { TETO_DA_ESPERA_DA_DERIVACAO_MS } from '@/lib/messaging/media/derivable';
+} from "./intervalo-entre-respostas";
+import { avisoDeEventoMorto, IA_QUE_NAO_RESPONDEU } from "@/lib/event-log/aviso-de-evento-morto";
+import { acordarLacoDeEventLog } from "@/lib/event-log/sinal-de-trabalho";
+import { canalDesativado } from "@/lib/channels/desativado";
+import { TETO_DA_ESPERA_DA_DERIVACAO_MS } from "@/lib/messaging/media/derivable";
 import {
   haLeitorDaDescricao,
   LOTE_DE_REABERTURA,
   reabrirLeituraAdiada,
-} from '@/lib/messaging/media/leitura-adiada';
-import { midiaDerivavelPendente } from './midia-derivavel';
-import { haQuemAtendaASessao } from '@/lib/ai/agents/quem-atende-a-sessao';
-import { decidirElegibilidadeDaConversa } from '@/lib/ai/elegibilidade/consulta-pg';
-import { deveCederTurnoAoRetorno } from '@/lib/followup/ceder-turno-ao-retorno';
-import { grupoLiberaIa } from '@/lib/grupos/ia-no-grupo';
-import { ehOperante } from '@/lib/organizacao/operante';
+} from "@/lib/messaging/media/leitura-adiada";
+import { midiaDerivavelPendente } from "./midia-derivavel";
+import { haQuemAtendaASessao } from "@/lib/ai/agents/quem-atende-a-sessao";
+import { decidirElegibilidadeDaConversa } from "@/lib/ai/elegibilidade/consulta-pg";
+import { deveCederTurnoAoRetorno } from "@/lib/followup/ceder-turno-ao-retorno";
+import { grupoLiberaIa } from "@/lib/grupos/ia-no-grupo";
+import { ehOperante } from "@/lib/organizacao/operante";
 
-const DRAIN_CONSUMER = 'agent-engine';
+const DRAIN_CONSUMER = "agent-engine";
 
 const dispatchPayloadSchema = z
   .object({
@@ -60,6 +60,7 @@ interface EventRow {
   payload: unknown;
   attempts: number;
   created_at: string;
+  claim_token: string;
 }
 
 export interface DrainKnobs {
@@ -110,17 +111,28 @@ export async function drainTick(pool: pg.Pool, knobs: DrainKnobs, log: Logger): 
   // `event_log_processing_por_tipo_idx` (event_type where status='processing',
   // migration 0585); o `= any(consumed_by)` é filtro e não usa o GIN.
   await pool.query(
-    `update event_log set status = 'pending', updated_at = now()
-     where event_type = 'ai_agent.dispatch_requested'
-       and status = 'processing'
-       and $1 = any(consumed_by)
-       and updated_at < now() - make_interval(secs => $2 / 1000.0)`,
+    `with expired as (
+       select id, claim_token, updated_at
+       from event_log
+       where event_type = 'ai_agent.dispatch_requested'
+         and status = 'processing'
+         and $1 = any(consumed_by)
+         and updated_at < now() - make_interval(secs => $2 / 1000.0)
+       for update skip locked
+     )
+     update event_log e
+     set status = 'pending', claim_token = null, updated_at = now()
+     from expired
+     where e.id = expired.id
+       and e.status = 'processing'
+       and e.claim_token = expired.claim_token
+       and e.updated_at = expired.updated_at`,
     [DRAIN_CONSUMER, knobs.reapTimeoutMs],
   );
 
   const { rows: events } = await pool.query<EventRow>(
     `update event_log e
-     set status = 'processing', attempts = e.attempts + 1,
+     set status = 'processing', claim_token = gen_random_uuid(), attempts = e.attempts + 1,
          consumed_by = array_append(array_remove(coalesce(e.consumed_by, '{}'), $2), $2),
          updated_at = now()
      where e.id in (
@@ -132,39 +144,41 @@ export async function drainTick(pool: pg.Pool, knobs: DrainKnobs, log: Logger): 
        limit $1
        for update skip locked
      )
-     returning e.id, e.organization_id, e.payload, e.attempts, e.created_at`,
+     returning e.id, e.organization_id, e.payload, e.attempts, e.created_at, e.claim_token`,
     [knobs.batchSize, DRAIN_CONSUMER],
   );
 
   for (const event of events) {
     try {
       const desfecho = await processEvent(pool, event, knobs, log);
-      if (desfecho === 'adiar') {
+      if (desfecho === "adiar") {
         // Adiar NÃO é falha: volta a pending com uma espera curta e não gasta
         // o orçamento de tentativas (que existe para erro de verdade).
         await pool.query(
           `update event_log
-           set status = 'pending', attempts = greatest(attempts - 1, 0),
-               next_attempt_at = now() + make_interval(secs => $2 / 1000.0), updated_at = now()
-           where id = $1`,
-          [event.id, ESPERA_DERIVACAO_MS],
+           set status = 'pending', claim_token = null, attempts = greatest(attempts - 1, 0),
+               next_attempt_at = now() + make_interval(secs => $3 / 1000.0), updated_at = now()
+           where id = $1 and status = 'processing' and claim_token = $2`,
+          [event.id, event.claim_token, ESPERA_DERIVACAO_MS],
         );
         continue;
       }
-      await pool.query(`update event_log set status = 'done', updated_at = now() where id = $1`, [
-        event.id,
-      ]);
+      await pool.query(
+        `update event_log set status = 'done', claim_token = null, updated_at = now()
+         where id = $1 and status = 'processing' and claim_token = $2`,
+        [event.id, event.claim_token],
+      );
     } catch (err) {
       const message = (err instanceof Error ? err.message : String(err)).slice(0, 300);
       const terminal = event.attempts >= 5;
       await pool.query(
         `update event_log
-         set status = $2, last_error = $3, next_attempt_at = now() + interval '30 seconds',
+         set status = $3, claim_token = null, last_error = $4, next_attempt_at = now() + interval '30 seconds',
              updated_at = now()
-         where id = $1`,
-        [event.id, terminal ? 'dead' : 'pending', message],
+         where id = $1 and status = 'processing' and claim_token = $2`,
+        [event.id, event.claim_token, terminal ? "dead" : "pending", message],
       );
-      log.error('drain: evento falhou', { event_id: event.id, terminal, error: message });
+      log.error("drain: evento falhou", { event_id: event.id, terminal, error: message });
       if (terminal) await avisarDespachoMorto(pool, event, message, log);
     }
   }
@@ -199,7 +213,7 @@ async function avisarDespachoMorto(
   log: Logger,
 ): Promise<void> {
   const { title, body } = avisoDeEventoMorto({
-    eventType: 'ai_agent.dispatch_requested',
+    eventType: "ai_agent.dispatch_requested",
     // `attempts` já foi incrementado no claim: é a contagem com esta tentativa.
     tentativas: event.attempts,
     motivo,
@@ -209,11 +223,11 @@ async function avisarDespachoMorto(
     await insertInboxItem(
       pool,
       event.organization_id,
-      { kind: 'event_dead', severity: 'critical', title, body },
-      'kind_e_titulo',
+      { kind: "event_dead", severity: "critical", title, body },
+      "kind_e_titulo",
     );
   } catch (err) {
-    log.error('drain: aviso de despacho morto falhou', {
+    log.error("drain: aviso de despacho morto falhou", {
       event_id: event.id,
       error: (err instanceof Error ? err.message : String(err)).slice(0, 300),
     });
@@ -223,7 +237,7 @@ async function avisarDespachoMorto(
 /** Quanto esperar entre uma checagem e outra da derivação de mídia. */
 const ESPERA_DERIVACAO_MS = 4_000;
 
-type DesfechoEvento = 'processado' | 'adiar';
+type DesfechoEvento = "processado" | "adiar";
 
 /**
  * O agente desta conversa, para as afinações do dreno: a janela de rajada
@@ -249,12 +263,20 @@ async function agenteDoEvento(
   log: Logger,
 ): Promise<PublishedAgentConfig | null> {
   try {
-    return await loadConversationAgentConfig(pool, event.organization_id, p.conversation_id, p.channel_session_id);
+    return await loadConversationAgentConfig(
+      pool,
+      event.organization_id,
+      p.conversation_id,
+      p.channel_session_id,
+    );
   } catch (err) {
-    log.warn('drain: agente da conversa não resolveu — janela da instalação, sem intervalo, e foto pela régua da empresa', {
-      event_id: event.id,
-      error: (err instanceof Error ? err.message : String(err)).slice(0, 160),
-    });
+    log.warn(
+      "drain: agente da conversa não resolveu — janela da instalação, sem intervalo, e foto pela régua da empresa",
+      {
+        event_id: event.id,
+        error: (err instanceof Error ? err.message : String(err)).slice(0, 160),
+      },
+    );
     return null;
   }
 }
@@ -269,10 +291,10 @@ async function processEvent(
   if (!parsed.success) {
     // Payload fora do contrato do ingest — evento é descartável (processed), não
     // retryável: re-tentar não conserta shape.
-    log.warn('drain: payload de dispatch fora do contrato — evento descartado', {
+    log.warn("drain: payload de dispatch fora do contrato — evento descartado", {
       event_id: event.id,
     });
-    return 'processado';
+    return "processado";
   }
   const p = parsed.data;
 
@@ -284,14 +306,14 @@ async function processEvent(
     [event.organization_id],
   );
   if (!ehOperante(modeRows[0]?.status)) {
-    log.info('drain: organização não operante — evento consumido sem job', { event_id: event.id });
-    return 'processado';
+    log.info("drain: organização não operante — evento consumido sem job", { event_id: event.id });
+    return "processado";
   }
   // Spec 14: org em modo 'external' tem agente EXTERNO como dono da conversa —
   // o engine não responde por cima. Evento é consumido (done) sem job.
-  if (modeRows[0]?.mode === 'external') {
-    log.info('drain: org em modo external (spec 14) — evento pulado', { event_id: event.id });
-    return 'processado';
+  if (modeRows[0]?.mode === "external") {
+    log.info("drain: org em modo external (spec 14) — evento pulado", { event_id: event.id });
+    return "processado";
   }
 
   // Canal desativado pelo operador: defesa em profundidade do `pedirDespachoDoAgente`
@@ -299,13 +321,13 @@ async function processEvent(
   // aqui e é consumido sem job, antes de qualquer custo.
   if (p.channel_session_id) {
     const { rows: canalRows } = await pool.query<{ metadata: unknown }>(
-      'select metadata from channel_sessions where organization_id = $1 and id = $2',
+      "select metadata from channel_sessions where organization_id = $1 and id = $2",
       [event.organization_id, p.channel_session_id],
     );
     const meta = canalRows[0]?.metadata;
     if (canalDesativado(meta)) {
-      log.info('drain: canal desativado — evento consumido sem job', { event_id: event.id });
-      return 'processado';
+      log.info("drain: canal desativado — evento consumido sem job", { event_id: event.id });
+      return "processado";
     }
   }
 
@@ -332,10 +354,12 @@ async function processEvent(
   );
   if (convRows[0]?.is_group !== false) {
     if (!grupoLiberaIa(convRows[0]?.ia_responde)) {
-      log.info('drain: conversa de grupo sem a chave da IA liberada — evento pulado', { event_id: event.id });
-      return 'processado';
+      log.info("drain: conversa de grupo sem a chave da IA liberada — evento pulado", {
+        event_id: event.id,
+      });
+      return "processado";
     }
-    log.info('drain: grupo liberado pela chave por grupo (#2729) — turno segue o caminho normal', {
+    log.info("drain: grupo liberado pela chave por grupo (#2729) — turno segue o caminho normal", {
       event_id: event.id,
     });
   }
@@ -369,11 +393,11 @@ async function processEvent(
   // pedido que a regra de hoje deixou passar onde este turno rodaria.
   const haQuem = await haQuemAtendaASessao(pool, event.organization_id, p.channel_session_id);
   if (haQuem === false) {
-    log.info('drain: nenhum agente publicado para a sessão — turno pulado (sem gasto)', {
+    log.info("drain: nenhum agente publicado para a sessão — turno pulado (sem gasto)", {
       event_id: event.id,
       channel_session_id: p.channel_session_id,
     });
-    return 'processado';
+    return "processado";
   }
 
   // ANTI-BACKLOG (toda instalação, sem knob): a mensagem que disparou este
@@ -406,12 +430,12 @@ async function processEvent(
     [event.organization_id, p.conversation_id],
   );
   if (ultimaInbound[0] !== undefined && ultimaInbound[0].id !== p.inbound_message_id) {
-    log.info('drain: evento superado por inbound mais recente — turno pulado (sem gasto)', {
+    log.info("drain: evento superado por inbound mais recente — turno pulado (sem gasto)", {
       event_id: event.id,
       inbound_message_id: p.inbound_message_id,
       ultima_inbound_id: ultimaInbound[0].id,
     });
-    return 'processado';
+    return "processado";
   }
 
   // UMA VOZ: se o gatilho "cliente voltou" enrollaria neste inbound, o LLM
@@ -424,11 +448,11 @@ async function processEvent(
       messageId: p.inbound_message_id,
     })
   ) {
-    log.info('drain: turno cedido ao follow-up de retorno — inbound_turn pulado', {
+    log.info("drain: turno cedido ao follow-up de retorno — inbound_turn pulado", {
       event_id: event.id,
       contact_id: p.contact_id,
     });
-    return 'processado';
+    return "processado";
   }
 
   // GATE DE ELEGIBILIDADE (opt-in por canal — `metadata.ai_gate = 'allowlist'`).
@@ -451,11 +475,14 @@ async function processEvent(
   // profundidade realmente acontece.
   // This is a capability check, never a selection by priority. The canonical
   // router chooses once in the worker, then automatic eligibility is rechecked.
-  const {rows:assistance}=await pool.query<{available:boolean}>(`select exists(
+  const { rows: assistance } = await pool.query<{ available: boolean }>(
+    `select exists(
     select 1 from ai_agents a join ai_agent_versions v on v.organization_id=a.organization_id and v.id=a.published_version_id
     where a.organization_id=$1 and a.archived_at is null and a.operation_mode='assisted' and v.status='published'
-    and(v.channel_session_id=$2 or exists(select 1 from ai_routers r where r.organization_id=a.organization_id and r.channel_session_id=$2 and r.is_active and(r.fallback_agent_id=a.id or exists(select 1 from ai_router_members m where m.organization_id=r.organization_id and m.router_id=r.id and m.agent_id=a.id))))) as available`,[event.organization_id,p.channel_session_id]);
-  const canAssist=assistance[0]?.available===true;
+    and(v.channel_session_id=$2 or exists(select 1 from ai_routers r where r.organization_id=a.organization_id and r.channel_session_id=$2 and r.is_active and(r.fallback_agent_id=a.id or exists(select 1 from ai_router_members m where m.organization_id=r.organization_id and m.router_id=r.id and m.agent_id=a.id))))) as available`,
+    [event.organization_id, p.channel_session_id],
+  );
+  const canAssist = assistance[0]?.available === true;
   try {
     const elegib = await decidirElegibilidadeDaConversa(pool, {
       organizationId: event.organization_id,
@@ -471,20 +498,20 @@ async function processEvent(
       !canAssist &&
       elegib !== null &&
       !elegib.permite &&
-      elegib.motivo !== 'teto_do_visitante_anonimo'
+      elegib.motivo !== "teto_do_visitante_anonimo"
     ) {
-      log.info('drain: conversa não elegível para IA — turno pulado (sem gasto)', {
+      log.info("drain: conversa não elegível para IA — turno pulado (sem gasto)", {
         event_id: event.id,
         conversation_id: p.conversation_id,
         motivo: elegib.motivo,
       });
-      return 'processado';
+      return "processado";
     }
   } catch (err) {
     // Falha da consulta de elegibilidade NÃO derruba o drain e NÃO bloqueia o
     // turno: um lead real pode estar esperando. Degrada para o fluxo antigo
     // (enfileira) — o turno tem a segunda checagem.
-    log.warn('drain: checagem de elegibilidade falhou — seguindo para o turno', {
+    log.warn("drain: checagem de elegibilidade falhou — seguindo para o turno", {
       event_id: event.id,
       error: (err instanceof Error ? err.message : String(err)).slice(0, 160),
     });
@@ -520,10 +547,14 @@ async function processEvent(
         conversationId: p.conversation_id,
         limite: agenteVe ? agentConfig.historyMessageWindow : LOTE_DE_REABERTURA,
       });
-      if (n > 0) log.info('drain: leitura de mídia adiada pedida antes do turno', { event_id: event.id, reabertas: n });
+      if (n > 0)
+        log.info("drain: leitura de mídia adiada pedida antes do turno", {
+          event_id: event.id,
+          reabertas: n,
+        });
     }
   } catch (err) {
-    log.warn('drain: não consegui pedir a leitura adiada — turno segue', {
+    log.warn("drain: não consegui pedir a leitura adiada — turno segue", {
       event_id: event.id,
       error: (err instanceof Error ? err.message : String(err)).slice(0, 160),
     });
@@ -564,7 +595,7 @@ async function processEvent(
   if (midia !== null) {
     const esperandoHa = Date.now() - new Date(midia.quando).getTime();
     if (esperandoHa < TETO_DA_ESPERA_DA_DERIVACAO_MS) {
-      log.info('drain: mídia ainda sendo transcrita — turno adiado', {
+      log.info("drain: mídia ainda sendo transcrita — turno adiado", {
         event_id: event.id,
         tipo: midia.type,
         esperando_ha_ms: esperandoHa,
@@ -585,9 +616,9 @@ async function processEvent(
       // turno; com teto maior passa, e o cliente ouve "não consegui ouvir seu
       // áudio", o defeito que fez o teto subir de 45s para 120s.
       acordarLacoDeEventLog();
-      return 'adiar';
+      return "adiar";
     }
-    log.warn('drain: derivação não concluiu no teto — seguindo sem o texto', {
+    log.warn("drain: derivação não concluiu no teto — seguindo sem o texto", {
       event_id: event.id,
       tipo: midia.type,
       esperando_ha_ms: esperandoHa,
@@ -624,22 +655,22 @@ async function processEvent(
     // é o comportamento anterior a esta mudança (ver `tetoDaRajada`).
     knobs.debounceMaxMs,
   );
-  if (rajada.tipo === 'coalescido') {
+  if (rajada.tipo === "coalescido") {
     if (rajada.erroAoEstender !== undefined) {
       // Não derruba o evento: a mensagem JÁ entrou na carona, só a janela ficou
       // onde estava — o lote responde um pouco antes, e o cliente não espera.
-      log.warn('drain: não consegui empurrar a janela da rajada — lote segue no horário antigo', {
+      log.warn("drain: não consegui empurrar a janela da rajada — lote segue no horário antigo", {
         event_id: event.id,
         job_id: rajada.jobId,
         error: rajada.erroAoEstender.slice(0, 160),
       });
     }
-    log.info('drain: rajada coalescida em job pendente', {
+    log.info("drain: rajada coalescida em job pendente", {
       event_id: event.id,
       job_id: rajada.jobId,
       janela_estendida_ate: rajada.janelaEstendidaAte?.toISOString() ?? null,
     });
-    return 'processado';
+    return "processado";
   }
   // #3383 — a janela JÁ ABRIU e este job ainda dormia até o horário antigo:
   // ele não recebe a mensagem de carona (acima) e não continua adiado. O MESMO
@@ -654,13 +685,13 @@ async function processEvent(
     try {
       acordado = await soltarAdiadoPelaJanela(pool, rajada.caronaRecusadaEm);
     } catch (err) {
-      log.warn('drain: não consegui acordar o job adiado com a janela aberta', {
+      log.warn("drain: não consegui acordar o job adiado com a janela aberta", {
         event_id: event.id,
         job_id: rajada.caronaRecusadaEm,
         error: (err instanceof Error ? err.message : String(err)).slice(0, 160),
       });
     }
-    log.info('drain: job adiado pela janela não recebe carona — mensagem enfileirada à parte', {
+    log.info("drain: job adiado pela janela não recebe carona — mensagem enfileirada à parte", {
       event_id: event.id,
       job_id: rajada.caronaRecusadaEm,
       acordado,
@@ -680,14 +711,14 @@ async function processEvent(
       });
       runAfter = runAfterComIntervalo(runAfter, ultima, ajustes.intervaloEntreRespostasMs);
     } catch (err) {
-      log.warn('drain: não consegui medir o intervalo entre respostas — turno sem espera extra', {
+      log.warn("drain: não consegui medir o intervalo entre respostas — turno sem espera extra", {
         event_id: event.id,
         error: (err instanceof Error ? err.message : String(err)).slice(0, 160),
       });
     }
   }
   const { job, deduped } = await enqueueJob(pool, event.organization_id, {
-    kind: 'inbound_turn',
+    kind: "inbound_turn",
     leadId: p.contact_id,
     sourceEventId: event.id,
     payload: {
@@ -699,13 +730,13 @@ async function processEvent(
     },
     ...(runAfter !== undefined ? { runAfter } : {}),
   });
-  log.info('drain: job de turno enfileirado', { event_id: event.id, job_id: job.id, deduped });
+  log.info("drain: job de turno enfileirado", { event_id: event.id, job_id: job.id, deduped });
   // A soneca do laço da fila sai na hora (#3688): sem este aviso o job esperaria
   // até o fim do teto do recuo (quando ligado), e é a PRIMEIRA resposta de um lead que escreveu
   // depois de um período parado que paga a conta. Depois do enfileiramento, e só
   // nele: avisar antes deixaria o laço consultar o relógio e não ver o job.
   knobs.acordarFila?.();
-  return 'processado';
+  return "processado";
 }
 
 /**
@@ -785,7 +816,7 @@ export async function runDrainLoop(
     try {
       drained = await drainTick(pool, knobs, log);
     } catch (err) {
-      log.error('drain: tick falhou', {
+      log.error("drain: tick falhou", {
         error: (err instanceof Error ? err.message : String(err)).slice(0, 300),
       });
     }
@@ -804,11 +835,11 @@ export async function runDrainLoop(
       // aparece como memória crescendo no worker, sem erro nenhum.
       const finish = (): void => {
         clearTimeout(timer);
-        signal.removeEventListener('abort', finish);
+        signal.removeEventListener("abort", finish);
         resolve();
       };
       const timer = setTimeout(finish, waitMs);
-      signal.addEventListener('abort', finish, { once: true });
+      signal.addEventListener("abort", finish, { once: true });
     });
   }
 }
