@@ -136,19 +136,6 @@ export interface TelegramClaimHandlerDependencies {
       p_note: number;
     },
   ): Promise<RpcReply>;
-  rpc(
-    name: "fn_telegram_entry_campaign_claimed",
-    args: {
-      p_event_id: string;
-      p_claim_token: string;
-      p_organization_id: string;
-      p_archive_id: string;
-      p_channel_session_id: string;
-      p_message_id: string;
-      p_contact_id: string;
-      p_conversation_id: string;
-    },
-  ): Promise<RpcReply>;
 }
 
 /** Lê o arquivo durável pelo tenant, sessão, provider e estado de aceite. */
@@ -475,18 +462,9 @@ export function createTelegramClaimHandler(deps: TelegramClaimHandlerDependencie
           }
 
           const result = reply.data as Record<string, unknown>;
-          const messageId = result.message_id;
           const contactId = result.contact_id;
-          const conversationId = result.conversation_id;
-          if (
-            typeof messageId !== "string" ||
-            !UUID.test(messageId) ||
-            typeof contactId !== "string" ||
-            !UUID.test(contactId) ||
-            typeof conversationId !== "string" ||
-            !UUID.test(conversationId)
-          ) {
-            return erro("telegram_post_entry_ingest_result_invalid");
+          if (typeof contactId !== "string" || !UUID.test(contactId)) {
+            return erro("telegram_personal_contact_ingest_result_invalid");
           }
           let isPersonal: boolean;
           try {
@@ -498,32 +476,6 @@ export function createTelegramClaimHandler(deps: TelegramClaimHandlerDependencie
             return erro("telegram_personal_contact_lookup_failed");
           }
           if (isPersonal) return { consumer_key: "telegram-claimed-ingest", status: "ok" };
-
-          const campaignReply = await deps.rpc("fn_telegram_entry_campaign_claimed", {
-            p_event_id: event.id,
-            p_claim_token: claimToken,
-            p_organization_id: event.organization_id,
-            p_archive_id: archiveId,
-            p_channel_session_id: sessionId,
-            p_message_id: messageId,
-            p_contact_id: contactId,
-            p_conversation_id: conversationId,
-          });
-          if (
-            !rpcOk(campaignReply, [
-              "empty_text",
-              "gate_open",
-              "already_authorized",
-              "no_match",
-              "matched",
-              "personal_contact",
-            ])
-          ) {
-            return erro("telegram_entry_campaign_rpc_failed");
-          }
-          if ((campaignReply.data as Record<string, unknown>).status === "personal_contact") {
-            return { consumer_key: "telegram-claimed-ingest", status: "ok" };
-          }
         }
 
         // A mensagem já pode ter sido persistida pela RPC, mas os efeitos

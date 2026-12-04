@@ -57,6 +57,9 @@ describe("Telegram claim-fenced entry campaign migration", () => {
 
   it("restricts the RPC and mirrors the complete migration before the final anon scan", () => {
     expect(migration).toMatch(
+      /outcome text not null check \(outcome in \([^)]*'personal_contact'[^)]*\)\)/,
+    );
+    expect(migration).toMatch(
       /revoke all on function public\.fn_telegram_entry_campaign_claimed\([\s\S]*from public, anon, authenticated/,
     );
     expect(migration).toMatch(

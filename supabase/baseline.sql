@@ -101347,7 +101347,7 @@ create table if not exists public.telegram_entry_campaign_receipts (
   message_id uuid not null references public.messages(id) on delete cascade,
   contact_id uuid not null references public.contacts(id) on delete cascade,
   conversation_id uuid not null references public.conversations(id) on delete cascade,
-  outcome text not null check (outcome in ('gate_open', 'empty_text', 'already_authorized', 'no_match', 'matched')),
+  outcome text not null check (outcome in ('gate_open', 'empty_text', 'already_authorized', 'no_match', 'matched', 'personal_contact')),
   campaign_id text,
   candidate_agent_id uuid,
   authorization_result text not null check (authorization_result in ('not_attempted', 'granted', 'opted_out')),
