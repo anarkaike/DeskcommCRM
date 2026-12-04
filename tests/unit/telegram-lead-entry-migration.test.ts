@@ -46,7 +46,7 @@ describe("Telegram claim-fenced lead entry migration", () => {
     );
   });
 
-  it("restricts the RPC to service_role and mirrors the migration before the final anon scan", () => {
+  it("restricts the RPC to service_role and mirrors only this migration in the baseline", () => {
     expect(migration).toMatch(
       /revoke all on function public\.fn_telegram_lead_entry_claimed\([\s\S]*from public, anon, authenticated/,
     );
@@ -54,11 +54,14 @@ describe("Telegram claim-fenced lead entry migration", () => {
       /grant execute on function public\.fn_telegram_lead_entry_claimed\([\s\S]*to service_role/,
     );
     const start = baseline.indexOf(marker);
-    const end = baseline.indexOf(
+    const nextMigration = baseline.indexOf("-- manifest:", start + marker.length);
+    const anonScan = baseline.indexOf(
       "-- ---- VARREDURA anon: função nova nasce exposta em quem ATUALIZA (migration 0116) ----",
       start,
     );
     expect(start).toBeGreaterThanOrEqual(0);
+    expect(anonScan).toBeGreaterThan(start);
+    const end = nextMigration > start && nextMigration < anonScan ? nextMigration : anonScan;
     expect(end).toBeGreaterThan(start);
     const fragment = baseline.slice(start, end);
     expect(fragment).not.toMatch(/^begin;\s*$/m);
