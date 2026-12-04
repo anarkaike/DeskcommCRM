@@ -164,6 +164,13 @@ export interface DadosDoNascimento {
    * própria conversa; sem nenhum dos dois, vale o funil padrão.
    */
   channelSessionId?: string | null;
+  /** Presente apenas quando a ingestão Telegram já possui uma claim do event_log. */
+  telegramClaim?: {
+    eventId: string;
+    claimToken: string;
+    archiveId: string;
+    channelSessionId: string;
+  };
 }
 
 /**
@@ -485,6 +492,9 @@ export async function garantirLeadDaConversa(
 ): Promise<NascimentoDoLead> {
   const { organizationId, contactId, conversationId } = dados;
   const origem = dados.origem ?? ORIGEM_PADRAO;
+  if (dados.telegramClaim && (!dados.messageId || !dados.telegramClaim.channelSessionId)) {
+    return { criado: false, motivo: "erro", detalhe: "claim Telegram sem mensagem ou sessão" };
+  }
 
   // 1 · quem pediu para sair não vira oportunidade. O gate de envio já respeita
   // o opt-out; abrir um card para essa pessoa seria a mesma desatenção num
@@ -701,13 +711,15 @@ export async function garantirLeadDaConversa(
   // `null` é "siga como hoje": opção desligada, nenhum perdido, perdido fora da
   // janela, etapa de volta indisponível ou falha de leitura. O card novo é o
   // desfecho seguro; não criar nada faria a pessoa sumir.
-  const reaberto = await reabrirPerdidoRecente(db, {
-    organizationId,
-    contactId,
-    conversationId,
-    pipelineId: destino.pipelineId,
-    stageIdDeEntrada: destino.stageId,
-  });
+  const reaberto = dados.telegramClaim
+    ? null
+    : await reabrirPerdidoRecente(db, {
+        organizationId,
+        contactId,
+        conversationId,
+        pipelineId: destino.pipelineId,
+        stageIdDeEntrada: destino.stageId,
+      });
   if (reaberto) {
     logger.info("[nascimento-do-lead] negócio perdido reaberto — a conversa é a mesma demanda", {
       organization_id: organizationId,
@@ -771,6 +783,73 @@ export async function garantirLeadDaConversa(
   // falamos com a pessoa. O anúncio que a trouxe meses atrás continua no
   // contato; o lead copia o que é verdade sobre o próprio nascimento.
   const marca = origemDaCampanha ? marcaDaOrigem(origemDaCampanha) : null;
+
+  const razaoDaAtividade =
+    pelaVenda.cliente && pelaVenda.motivo
+      ? pelaVenda.motivo
+      : ehCliente
+        ? "cliente conhecido voltou a escrever"
+        : origem.motivo;
+  const payloadDaAtividade = {
+    conversation_id: conversationId,
+    cliente: ehCliente,
+    ...(pelaVenda.cliente && venda ? { venda_anterior_id: venda.leadId } : {}),
+  };
+
+  if (dados.telegramClaim) {
+    const claim = dados.telegramClaim;
+    const { data, error } = await db.rpc("fn_telegram_lead_entry_claimed" as never, {
+      p_event_id: claim.eventId,
+      p_claim_token: claim.claimToken,
+      p_organization_id: organizationId,
+      p_archive_id: claim.archiveId,
+      p_channel_session_id: claim.channelSessionId,
+      p_message_id: dados.messageId,
+      p_contact_id: contactId,
+      p_conversation_id: conversationId,
+      p_pipeline_id: destino.pipelineId,
+      p_entry_stage_id: destino.stageId,
+      p_title: titulo,
+      p_source: marca ? marca.source : rotuloDeAnuncio ? sourceDeOrigem : origem.source,
+      p_source_metadata: removerProvaMetaLeadSubmitted(
+        marca ? marca.source_metadata : rotuloDeAnuncio ? metadataDeOrigem : {},
+      ),
+      p_tags: rotuloDeAnuncio ? [rotuloDeAnuncio] : [],
+      p_activity_payload: payloadDaAtividade,
+      p_activity_reason: razaoDaAtividade,
+    } as never);
+    if (error) {
+      return { criado: false, motivo: "erro", detalhe: error.message.slice(0, 120) };
+    }
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      return { criado: false, motivo: "erro", detalhe: "resposta inválida da RPC Telegram de lead" };
+    }
+    const reply = data as Record<string, unknown>;
+    if (typeof reply.lead_id !== "string") {
+      return { criado: false, motivo: "erro", detalhe: "RPC Telegram de lead sem lead_id" };
+    }
+    if (reply.status === "reopened") {
+      const days = typeof reply.reopen_days === "number" ? reply.reopen_days : null;
+      return {
+        criado: false,
+        motivo: "reaberto",
+        detalhe: days === null ? undefined : `janela de ${days} dias`,
+        leadId: reply.lead_id,
+      };
+    }
+    if (reply.status === "already_open") {
+      return { criado: false, motivo: "ja_existe", leadId: reply.lead_id };
+    }
+    if (reply.status === "created") {
+      return {
+        criado: true,
+        leadId: reply.lead_id,
+        pipelineId: destino.pipelineId,
+        stageId: destino.stageId,
+      };
+    }
+    return { criado: false, motivo: "erro", detalhe: "status inválido da RPC Telegram de lead" };
+  }
 
   // ⚠️ PELA RPC, E NÃO POR INSERT DIRETO — a checagem do passo 2 não basta.
   //
@@ -847,19 +926,8 @@ export async function garantirLeadDaConversa(
     // alguém arrastou. Com a venda (#3644) o texto diz mais: há quanto tempo foi
     // a compra, em que funil e por quanto — o vendedor sabe que é recompra mesmo
     // quando o card caiu no funil padrão por falta de um funil de clientes.
-    reason:
-      pelaVenda.cliente && pelaVenda.motivo
-        ? pelaVenda.motivo
-        : ehCliente
-          ? "cliente conhecido voltou a escrever"
-          : origem.motivo,
-    payload: {
-      conversation_id: conversationId,
-      cliente: ehCliente,
-      // Só com a venda como fundamento: sem ela, o campo seria uma referência
-      // falsa para uma "venda anterior" que não é a razão desta classificação.
-      ...(pelaVenda.cliente && venda ? { venda_anterior_id: venda.leadId } : {}),
-    },
+    reason: razaoDaAtividade,
+    payload: payloadDaAtividade,
   });
   if (!registro.ok) {
     // O lead existe e é o que importa; a linha da timeline falhou. Devolver erro

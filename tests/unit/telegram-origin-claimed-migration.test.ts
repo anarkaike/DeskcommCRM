@@ -48,7 +48,9 @@ describe("Telegram claim-fenced page-origin migration", () => {
     expect(migration).toMatch(/revoke all on function public\.fn_telegram_origin_claimed\([\s\S]*from public, anon, authenticated/);
     expect(migration).toMatch(/grant execute on function public\.fn_telegram_origin_claimed\([\s\S]*to service_role/);
     const start = baseline.indexOf(marker);
-    const end = baseline.indexOf("-- ---- VARREDURA anon: função nova nasce exposta em quem ATUALIZA (migration 0116) ----", start);
+    const anonEnd = baseline.indexOf("-- ---- VARREDURA anon: função nova nasce exposta em quem ATUALIZA (migration 0116) ----", start);
+    const nextManifest = baseline.indexOf("-- manifest:", start + marker.length);
+    const end = nextManifest >= 0 && nextManifest < anonEnd ? nextManifest : anonEnd;
     expect(start).toBeGreaterThanOrEqual(0);
     expect(end).toBeGreaterThan(start);
     const fragment = baseline.slice(start, end);
