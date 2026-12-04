@@ -4,6 +4,10 @@ import { describe, expect, it } from "vitest";
 const migrationPath =
   "supabase/migrations/20261203173000_9737_telegram_claim_fenced_satisfaction.sql";
 const migration = readFileSync(migrationPath, "utf8");
+const expiryMigration = readFileSync(
+  "supabase/migrations/20261204183902_9744_telegram_satisfaction_expiry_after_lock.sql",
+  "utf8",
+);
 const baseline = readFileSync("supabase/baseline.sql", "utf8");
 
 describe("Telegram claim fenced satisfaction migration", () => {
@@ -93,5 +97,36 @@ describe("Telegram claim fenced satisfaction migration", () => {
     expect(fragment.slice(fragment.indexOf(marker) + marker.length).trim()).toBe(
       migration.replace(/^-- manifest:.*\n\n/, "").trim(),
     );
+  });
+
+  it("measures expiry after the request lock and mirrors the active override", () => {
+    const marker =
+      "-- manifest: Evaluate Telegram satisfaction expiry after claim and satisfaction row locks so a lock wait cannot admit a late score.";
+    const rpcStart = expiryMigration.indexOf(
+      "create or replace function public.fn_telegram_satisfaction_claimed",
+    );
+    const rpcEnd = expiryMigration.indexOf(
+      "revoke all on function public.fn_telegram_satisfaction_claimed",
+      rpcStart,
+    );
+    const activeRpc = expiryMigration.slice(rpcStart, rpcEnd);
+    const requestLock = activeRpc.indexOf(
+      "for update;",
+      activeRpc.indexOf("select * into v_request"),
+    );
+    const capturedAt = activeRpc.indexOf("v_received_at := clock_timestamp();");
+
+    expect(requestLock).toBeGreaterThan(-1);
+    expect(capturedAt).toBeGreaterThan(requestLock);
+    expect(capturedAt).toBeLessThan(activeRpc.indexOf("v_request.expira_em < v_received_at"));
+    expect(activeRpc).not.toMatch(/v_received_at timestamptz\s*:=/);
+
+    const baselineStart = baseline.indexOf(marker);
+    const anonScan = baseline.indexOf(
+      "-- ---- VARREDURA anon: função nova nasce exposta em quem ATUALIZA (migration 0116) ----",
+      baselineStart,
+    );
+    expect(anonScan).toBeGreaterThan(baselineStart);
+    expect(baseline.slice(baselineStart, anonScan).trim()).toBe(expiryMigration.trim());
   });
 });

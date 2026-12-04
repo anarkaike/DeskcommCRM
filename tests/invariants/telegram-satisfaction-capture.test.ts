@@ -1,7 +1,15 @@
 import { randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
 import { describe, expect, it } from "vitest";
 
 import { sql } from "./gov-helpers";
+
+const CONTAINER = process.env.TEST_DB_CONTAINER;
+if (!CONTAINER) {
+  throw new Error(
+    "TEST_DB_CONTAINER not set — run this suite via `pnpm test:db` (scripts/test-db.sh)",
+  );
+}
 
 interface TelegramFixture {
   organizationId: string;
@@ -177,6 +185,91 @@ function capture(
   ) as Record<string, unknown>;
 }
 
+function iniciarPsql(
+  script: string,
+  sinal?: string,
+): {
+  pronto: Promise<void>;
+  resultado: Promise<string>;
+} {
+  let saida = "";
+  let erro = "";
+  let sinalEncontrado = sinal === undefined;
+  let resolverPronto!: () => void;
+  let rejeitarPronto!: (erro: Error) => void;
+  const pronto = new Promise<void>((resolve, reject) => {
+    resolverPronto = resolve;
+    rejeitarPronto = reject;
+    if (sinalEncontrado) resolve();
+  });
+  const processo = spawn(
+    "docker",
+    [
+      "exec",
+      "-i",
+      CONTAINER as string,
+      "psql",
+      "-U",
+      "postgres",
+      "-d",
+      "postgres",
+      "-qAt",
+      "-v",
+      "ON_ERROR_STOP=1",
+      "-f",
+      "-",
+    ],
+    { stdio: ["pipe", "pipe", "pipe"] },
+  );
+  processo.stdout.on("data", (chunk: Buffer) => {
+    saida += chunk.toString();
+    if (!sinalEncontrado && sinal && saida.includes(sinal)) {
+      sinalEncontrado = true;
+      resolverPronto();
+    }
+  });
+  processo.stderr.on("data", (chunk: Buffer) => (erro += chunk.toString()));
+  const resultado = new Promise<string>((resolve, reject) => {
+    processo.on("close", (codigo) => {
+      if (!sinalEncontrado)
+        rejeitarPronto(new Error(`psql terminou antes do sinal ${sinal}: ${erro}`));
+      if (codigo === 0) resolve(saida.trim());
+      else reject(new Error(`psql falhou (${codigo}): ${erro}`));
+    });
+    processo.stdin.end(script);
+  });
+  return { pronto, resultado };
+}
+
+const dormir = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function esperarSessaoBloqueada(applicationName: string): Promise<boolean> {
+  for (let tentativa = 0; tentativa < 100; tentativa += 1) {
+    if (
+      sql(`select exists (
+        select 1 from pg_stat_activity
+         where application_name = '${applicationName}' and wait_event_type = 'Lock'
+      )`).trim() === "t"
+    ) {
+      return true;
+    }
+    await dormir(25);
+  }
+  return false;
+}
+
+function capturarAsync(
+  f: TelegramFixture,
+  message: Record<string, string>,
+  note: number,
+  applicationName?: string,
+): Promise<string> {
+  return iniciarPsql(`${applicationName ? `set application_name = '${applicationName}';\n` : ""}select public.fn_telegram_satisfaction_claimed(
+    '${f.eventId}', '${f.tokenA}', '${f.organizationId}', '${f.archiveId}', '${f.sessionId}',
+    '${message.message_id}', '${message.contact_id}', '${message.conversation_id}', ${note}::smallint
+  )::text;`).resultado;
+}
+
 function snapshot(f: TelegramFixture, message: Record<string, string>): Record<string, unknown> {
   return JSON.parse(
     sql(`select json_build_object(
@@ -346,5 +439,86 @@ describe("Telegram P05.1: captura fenced de satisfação", () => {
     expect(() => capture(f, message, 5, f.tokenA)).toThrow(/event_log_claim_lost/);
     expect(snapshot(f, message)).toEqual(before);
     expect(capture(f, message, 5, f.tokenB)).toMatchObject({ status: "captured", note: 5 });
+  });
+
+  it("mede o vencimento depois de esperar o lock do pedido", async () => {
+    const f = fixture("5");
+    const message = ingest(f);
+    expect(message).toMatchObject({ status: "ingested" });
+    const requestId = pedirNota(f, message);
+    sql(`update public.satisfacao_do_atendimento
+      set expira_em = clock_timestamp() + interval '2 seconds'
+      where id = '${requestId}' and organization_id = '${f.organizationId}'`);
+
+    const sinal = `telegram_satisfaction_request_locked_${randomUUID().replaceAll("-", "")}`;
+    const trava = iniciarPsql(
+      `begin;
+      select id from public.satisfacao_do_atendimento where id = '${requestId}' for update;
+      select '${sinal}';
+      select pg_sleep(3);
+      commit;`,
+      sinal,
+    );
+    await trava.pronto;
+    expect(
+      sql(
+        `select expira_em > clock_timestamp() from public.satisfacao_do_atendimento where id = '${requestId}'`,
+      ),
+      "a chamada precisa começar antes do vencimento para medir a espera pelo lock",
+    ).toBe("t");
+
+    const applicationName = `telegram_sat_${randomUUID().replaceAll("-", "").slice(0, 24)}`;
+    const captura = capturarAsync(f, message, 5, applicationName);
+    expect(await esperarSessaoBloqueada(applicationName)).toBe(true);
+    expect(
+      sql(
+        `select expira_em > clock_timestamp() from public.satisfacao_do_atendimento where id = '${requestId}'`,
+      ),
+      "a RPC precisa estar esperando pelo lock enquanto o pedido ainda não venceu",
+    ).toBe("t");
+    await trava.resultado;
+
+    expect(JSON.parse(lastLine(await captura))).toMatchObject({
+      status: "not_captured",
+      reason: "expired",
+    });
+    expect(snapshot(f, message).request).toMatchObject({ status: "sem_nota", nota: null });
+  });
+
+  it("serializa duas respostas concorrentes ao mesmo pedido sem duplicar nota ou auditoria", async () => {
+    const f = fixture("5");
+    const firstMessage = ingest(f);
+    expect(firstMessage).toMatchObject({ status: "ingested" });
+    pedirNota(f, firstMessage);
+
+    const secondEvent = eventFixture(f, {
+      messageId: "16",
+      text: "4",
+      sentAt: Math.floor(Date.now() / 1000),
+    });
+    const secondFixture: TelegramFixture = { ...f, ...secondEvent };
+    const secondMessage = ingest(secondFixture);
+    expect(secondMessage).toMatchObject({ status: "ingested" });
+
+    const [firstReply, secondReply] = await Promise.all([
+      capturarAsync(f, firstMessage, 5),
+      capturarAsync(secondFixture, secondMessage, 4),
+    ]).then((replies) => replies.map((reply) => JSON.parse(lastLine(reply))));
+    expect([firstReply.status, secondReply.status].sort()).toEqual(["captured", "not_captured"]);
+
+    const totals = JSON.parse(
+      sql(`select json_build_object(
+      'answered', (select count(*) from public.satisfacao_do_atendimento
+        where organization_id='${f.organizationId}' and conversation_id='${firstMessage.conversation_id}'
+          and status='respondida'),
+      'captures', (select count(*) from public.telegram_satisfaction_captures
+        where organization_id='${f.organizationId}' and event_id in ('${f.eventId}', '${secondFixture.eventId}')),
+      'audits', (select count(*) from public.api_audit_log
+        where organization_id='${f.organizationId}' and action='satisfacao.nota_recebida'
+          and resource_id='${firstMessage.conversation_id}'
+          and metadata->>'telegram_event_id' in ('${f.eventId}', '${secondFixture.eventId}'))
+    )::text`),
+    );
+    expect(totals).toEqual({ answered: 1, captures: 2, audits: 1 });
   });
 });

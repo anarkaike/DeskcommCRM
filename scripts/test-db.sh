@@ -94,6 +94,7 @@ if [ -n "$REUSE_CONTAINER" ]; then
       [ "$1" != "tests/invariants/telegram-claim-fenced-ingest.test.ts" ] &&
       [ "$1" != "tests/invariants/telegram-claim-fenced-lead-entry.test.ts" ] &&
       [ "$1" != "tests/invariants/telegram-claim-fenced-entry-campaign.test.ts" ] &&
+      [ "$1" != "tests/invariants/telegram-satisfaction-capture.test.ts" ] &&
       [ "$1" != "tests/invariants/financeiro-apagar-exige-o-papel-da-escrita.test.ts" ] &&
       [ "$1" != "tests/invariants/baseline-9618-crm-task-followup-schema.test.ts" ] &&
       [ "$1" != "tests/invariants/platform-admin-full-so-escreve.test.ts" ] &&
