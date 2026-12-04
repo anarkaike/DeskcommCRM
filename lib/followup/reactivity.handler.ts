@@ -11,6 +11,8 @@ import { applyReactivityEvent, createSupabaseReactivityClient } from "@/lib/foll
 import { createAdminClient } from "@/lib/supabase/admin";
 
 export const FOLLOWUP_REACTIVITY_HANDLER_KEY = "followup-reactivity.v1";
+const UUID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export const followupReactivityHandler: EventHandler = {
   key: FOLLOWUP_REACTIVITY_HANDLER_KEY,
@@ -24,7 +26,8 @@ export const followupReactivityHandler: EventHandler = {
     // channels keep the canonical shared path below.
     if (
       row.event_type === "message.received" &&
-      typeof row.payload.telegram_claimed_ingress_event_id === "string"
+      typeof row.payload.telegram_claimed_ingress_event_id === "string" &&
+      UUID.test(row.payload.telegram_claimed_ingress_event_id)
     ) {
       return {
         consumer_key: FOLLOWUP_REACTIVITY_HANDLER_KEY,

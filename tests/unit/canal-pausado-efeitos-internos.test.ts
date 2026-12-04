@@ -249,11 +249,19 @@ describe("consumidor 2 — fluxo de follow-up", () => {
   it("inbound Telegram claim-aware não entra no consumer genérico", async () => {
     canal.desativado = false;
     const row = evento();
-    row.payload.telegram_claimed_ingress_event_id = "telegram-event-1";
+    row.payload.telegram_claimed_ingress_event_id = "11111111-1111-4111-8111-111111111111";
     const r = await followupReactivityHandler.handle(row);
     expect(r).toMatchObject({ status: "skipped", detail: "telegram_claimed_ingress_owns_followup" });
     expect(applyReactivityEvent).not.toHaveBeenCalled();
     expect(aplicarTextoNosFollowups).not.toHaveBeenCalled();
+  });
+
+  it("marcador de origem inválido não suprime a reatividade legada", async () => {
+    canal.desativado = false;
+    const row = evento();
+    row.payload.telegram_claimed_ingress_event_id = "not-a-uuid";
+    await followupReactivityHandler.handle(row);
+    expect(applyReactivityEvent).toHaveBeenCalledTimes(1);
   });
 });
 
