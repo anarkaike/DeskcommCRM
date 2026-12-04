@@ -70,8 +70,10 @@ describe("Telegram claim-fenced entry campaign migration", () => {
       "-- ---- VARREDURA anon: função nova nasce exposta em quem ATUALIZA (migration 0116) ----",
       start,
     );
+    const nextManifest = baseline.indexOf("-- manifest:", start + marker.length);
     expect(start).toBeGreaterThanOrEqual(0);
     expect(anonEnd).toBeGreaterThan(start);
-    expect(baseline.slice(start, anonEnd).trim()).toBe(migration.trim());
+    const end = nextManifest >= 0 && nextManifest < anonEnd ? nextManifest : anonEnd;
+    expect(baseline.slice(start, end).trim()).toBe(migration.trim());
   });
 });
