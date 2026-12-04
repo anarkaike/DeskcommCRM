@@ -1,0 +1,1 @@
+Eventos de mensagem Telegram ligados a um ingresso aguardam a conclusão desse evento de origem antes de executar consumidores independentes. Se a origem morrer ou desaparecer, o evento filho é encerrado com aviso visível; canais e mensagens antigas sem marcador mantêm o fluxo atual.

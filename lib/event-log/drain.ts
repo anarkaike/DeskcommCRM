@@ -19,6 +19,11 @@ import { ehOperante } from "@/lib/organizacao/operante";
 import { randomId } from "@/lib/random-id";
 
 const MAX_ATTEMPTS = 5;
+const TELEGRAM_CLAIMED_INGRESS_KEY = "telegram_claimed_ingress_event_id";
+const TELEGRAM_CLAIMED_INGRESS_OWNER = "telegram-claimed-ingest";
+const TELEGRAM_PARENT_RECHECK_MS = 5_000;
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 /** Depois disto, um evento em `processing` é considerado órfão e volta à fila. */
 const PROCESSING_STALE_MS = 10 * 60 * 1000;
@@ -44,6 +49,85 @@ async function settleClaim(
   return Boolean(data?.length);
 }
 
+/**
+ * A mensagem `message.received` marcada pela trigger 9745 é criada durante a
+ * ingestão reclamada do arquivo apontado pelo evento pai `channel.update_received`.
+ * Ela não pode disparar consumers independentes antes de a origem terminar:
+ * alguns desses consumidores podem iniciar IA, automações ou efeitos
+ * externos enquanto o handler da origem ainda está gravando o estado CRM.
+ *
+ * `done` isoladamente não prova que o pipeline Telegram executou: o dreno pode
+ * terminar um tipo sem handler. Exigimos também o recibo do owner claim-aware em
+ * `consumed_by`; sem ele, o filho falha fechado. A claim CAS do próprio filho
+ * protege cada transição contra outro dreno.
+ */
+async function aguardarConclusaoDoClaimTelegram(
+  admin: SupabaseClient,
+  row: EventRow,
+): Promise<"ready" | "owner_completed" | "waiting" | "dead"> {
+  if (
+    row.event_type !== "message.received" ||
+    !Object.hasOwn(row.payload, TELEGRAM_CLAIMED_INGRESS_KEY)
+  ) {
+    return "ready";
+  }
+
+  const sourceId = row.payload[TELEGRAM_CLAIMED_INGRESS_KEY];
+  let reason: string;
+  if (typeof sourceId !== "string" || !UUID_PATTERN.test(sourceId)) {
+    reason = "telegram_claim_parent_id_invalid";
+  } else {
+    const { data: parent, error } = await admin
+      .from("event_log")
+      .select("status, consumed_by")
+      .eq("id", sourceId)
+      .eq("organization_id", row.organization_id)
+      .eq("event_type", "channel.update_received")
+      .eq("entity_kind", "webhook_event")
+      .maybeSingle();
+
+    if (error) {
+      logger.warn("[event-log.drain] origem Telegram indisponível; mensagem filha adiada", {
+        event_id: row.id,
+        error: error.message,
+      });
+      reason = "telegram_claim_parent_lookup_failed";
+    } else if (!parent) {
+      reason = "telegram_claim_parent_missing";
+    } else if (parent.status === "done") {
+      const consumedBy = Array.isArray(parent.consumed_by) ? parent.consumed_by : [];
+      if (consumedBy.includes(TELEGRAM_CLAIMED_INGRESS_OWNER)) return "owner_completed";
+      reason = "telegram_claim_parent_owner_missing";
+    } else if (parent.status === "dead") {
+      reason = "telegram_claim_parent_dead";
+    } else {
+      reason = "telegram_claim_parent_not_done";
+    }
+  }
+
+  const terminal = [
+    "telegram_claim_parent_id_invalid",
+    "telegram_claim_parent_missing",
+    "telegram_claim_parent_dead",
+    "telegram_claim_parent_owner_missing",
+  ].includes(reason);
+  const settled = await settleClaim(admin, row, {
+    status: terminal ? "dead" : "pending",
+    ...(terminal
+      ? {}
+      : { next_attempt_at: new Date(Date.now() + TELEGRAM_PARENT_RECHECK_MS).toISOString() }),
+    last_error: reason,
+    updated_at: new Date().toISOString(),
+  });
+  if (!settled) return "waiting";
+
+  if (terminal) {
+    await avisarEventoMorto(admin, row, reason);
+    return "dead";
+  }
+  return "waiting";
+}
+
 export interface DrainSummary {
   /**
    * Os `skipped` COM motivo, para o resumo poder ser lido de fora do banco.
@@ -58,6 +142,9 @@ export interface DrainSummary {
    * `retried` — ninguém falhou.
    */
   deixados_ao_worker?: number;
+  /** Mensagens Telegram cuja origem ainda não terminou o processamento. */
+  aguardando_claim_pai?: number;
+  telegram_filho_absorvido_pelo_owner?: number;
   scanned: number;
   done: number;
   retried: number;
@@ -443,6 +530,33 @@ export async function drainEventLog(
     row.payload = (reclamada.payload ?? row.payload) as Record<string, unknown>;
     row.metadata = (reclamada.metadata ?? row.metadata) as Record<string, unknown>;
     if (reclamada.created_at) row.created_at = reclamada.created_at;
+
+    const estadoDoClaimPai = await aguardarConclusaoDoClaimTelegram(admin, row);
+    if (estadoDoClaimPai === "dead") {
+      summary.dead += 1;
+      continue;
+    }
+    if (estadoDoClaimPai === "waiting") {
+      summary.aguardando_claim_pai = (summary.aguardando_claim_pai ?? 0) + 1;
+      continue;
+    }
+    if (estadoDoClaimPai === "owner_completed") {
+      const consumersAbsorvidos = getRegisteredHandlers()
+        .filter((handler) => handler.events.includes(row.event_type))
+        .map((handler) => handler.key);
+      const settled = await settleClaim(admin, row, {
+        status: "done",
+        consumed_by: [...new Set([...row.consumed_by, ...consumersAbsorvidos])],
+        last_error: "telegram_claimed_ingress_owner_completed",
+        updated_at: new Date().toISOString(),
+      });
+      if (settled) {
+        summary.done += 1;
+        summary.telegram_filho_absorvido_pelo_owner =
+          (summary.telegram_filho_absorvido_pelo_owner ?? 0) + 1;
+      }
+      continue;
+    }
 
     const results = await dispatchEvent(row, {
       orgParada: parados.has(row.organization_id),

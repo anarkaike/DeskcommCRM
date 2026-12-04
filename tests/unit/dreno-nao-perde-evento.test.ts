@@ -119,7 +119,13 @@ function dublarAdmin(
           // `status = 'processing'` só falha para quem já foi reclamado por
           // outra instância); o claim devolve a linha.
           const id = registro.filtros.find(([tipo, col]) => tipo === "eq" && col === "id")?.[2];
-          resolve({ data: ehClaim || ehUpdateDeReclamacao ? [{ id: id ?? "e1" }] : [{ id: "e1" }] });
+          resolve({
+            data: ehClaim
+              ? [{ id: id ?? "e1", claim_token: "claim-test" }]
+              : ehUpdateDeReclamacao
+                ? [{ id: id ?? "e1" }]
+                : [{ id: "e1" }],
+          });
           return;
         }
         // A Central responde pelo que ELA tem — devolver `linhas` aqui faria o
@@ -154,6 +160,7 @@ const LINHA = {
   metadata: {},
   consumed_by: [],
   attempts: 0,
+  claim_token: "claim-e1",
   created_at: new Date().toISOString(),
 };
 
@@ -164,7 +171,13 @@ beforeEach(() => {
 });
 
 describe("drainEventLog — evento preso volta para a fila, e a volta conta", () => {
-  const PRESO = { id: "p1", organization_id: "org-1", event_type: "knowledge_source.updated", attempts: 0 };
+  const PRESO = {
+    id: "p1",
+    organization_id: "org-1",
+    event_type: "knowledge_source.updated",
+    attempts: 0,
+    claim_token: "claim-p1",
+  };
 
   function reclamacoes(chamadas: Chamada[]) {
     return chamadas.filter(
