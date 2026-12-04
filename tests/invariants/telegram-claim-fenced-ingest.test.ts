@@ -282,6 +282,19 @@ function settle(f: ReturnType<typeof fixture>, token: string): string {
 }
 
 describe("Telegram P05.1: cada write core exige o claim vigente", () => {
+  it("marca o message.received no mesmo commit do inbound Telegram reclamado", () => {
+    const f = fixture();
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    const sourceEvent = sql(`select payload ->> 'telegram_claimed_ingress_event_id'
+      from public.event_log
+      where organization_id='${f.organizationId}'
+        and event_type='message.received' and entity_kind='message'
+        and entity_id='${ingested.message_id}'`);
+
+    expect(sourceEvent).toBe(f.eventId);
+    expect(settle(f, f.tokenA)).toBe("1");
+  });
+
   it("rejeita A após reclaim, preserva o snapshot e aceita B", () => {
     const f = fixture();
     sql(`update public.event_log set claim_token='${f.tokenB}', updated_at=now()

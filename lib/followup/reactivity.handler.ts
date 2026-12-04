@@ -17,6 +17,22 @@ export const followupReactivityHandler: EventHandler = {
   naOrgParada: "roda",
   events: ["message.received", "ai.handoff_triggered", "ai.handoff_resolved"],
   async handle(row): Promise<HandlerResult> {
+    // Telegram messages accepted by the claim-aware ingress are tagged by the
+    // database trigger in the same transaction as INSERT. Their follow-up
+    // reaction must run through the Telegram event claim, never this generic
+    // consumer. Older Telegram rows without this provenance and all other
+    // channels keep the canonical shared path below.
+    if (
+      row.event_type === "message.received" &&
+      typeof row.payload.telegram_claimed_ingress_event_id === "string"
+    ) {
+      return {
+        consumer_key: FOLLOWUP_REACTIVITY_HANDLER_KEY,
+        status: "skipped",
+        detail: "telegram_claimed_ingress_owns_followup",
+      };
+    }
+
     try {
       const admin = createAdminClient();
       // Canal DESATIVADO (#2329): o fluxo não anda com mensagem de um canal
