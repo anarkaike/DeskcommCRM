@@ -60,7 +60,64 @@ PUBLICACAO="127.0.0.1::5432"
 #   docker ps --filter label=deskcomm.worktree=$PWD
 DONO_WORKTREE="$ROOT"
 DONO_BRANCH="$(git -C "$ROOT" branch --show-current 2>/dev/null || echo desconhecida)"
-CONTAINER="deskcomm-test-db-$$"
+REUSE_CONTAINER="${TEST_DB_REUSE_CONTAINER:-}"
+REUSE_MODE=0
+TARGET_DATABASE="postgres"
+REQUESTED_TARGET_DATABASE=""
+TEST_DATABASE_CREATED=0
+TEMPLATE_CREATED=0
+TEMPLATE_ONE_CREATED=0
+if [ -n "$REUSE_CONTAINER" ]; then
+  REUSE_MODE=1
+  # pnpm forwards its explicit argument separator; remove only that marker.
+  [ "${1:-}" != "--" ] || shift
+  REQUESTED_TARGET_DATABASE="${TEST_DB_DATABASE:-}"
+  if [ "$REUSE_CONTAINER" != "supabase_db_deskcomm-crm" ]; then
+    echo "FATAL: reuso permitido apenas no container local supabase_db_deskcomm-crm." >&2
+    exit 1
+  fi
+  if ! [[ "$REQUESTED_TARGET_DATABASE" =~ ^codex_tg_test_[a-z0-9_]{1,35}$ ]]; then
+    echo "FATAL: TEST_DB_DATABASE deve ser um prefixo exclusivo codex_tg_test_ com até 35 caracteres de sufixo." >&2
+    exit 1
+  fi
+  # Append this process PID so two callers accidentally choosing the same
+  # requested name cannot both pass preflight and race to drop each other's DB.
+  TARGET_DATABASE="${REQUESTED_TARGET_DATABASE}_$$"
+  if [ "${#TARGET_DATABASE}" -gt 63 ]; then
+    echo "FATAL: o nome isolado do banco excede o limite de 63 caracteres do PostgreSQL." >&2
+    exit 1
+  fi
+  if [ "$#" -ne 1 ] || {
+    [ "$1" != "tests/invariants/telegram-webhook-event-log-integration.test.ts" ] &&
+      [ "$1" != "tests/invariants/telegram-operator-pairing-cutover.test.ts" ] &&
+      [ "$1" != "tests/invariants/telegram-event-log-process-recovery.test.ts" ] &&
+      [ "$1" != "tests/invariants/financeiro-apagar-exige-o-papel-da-escrita.test.ts" ] &&
+      [ "$1" != "tests/invariants/baseline-9618-crm-task-followup-schema.test.ts" ] &&
+      [ "$1" != "tests/invariants/platform-admin-full-so-escreve.test.ts" ] &&
+      [ "$1" != "tests/invariants/chamada-de-voz-opt-in-rbac.test.ts" ] &&
+      [ "$1" != "tests/invariants/gov-1-rbac.test.ts" ] &&
+      [ "$1" != "tests/invariants/visibilidade-na-agenda-e-nas-tarefas.test.ts" ] &&
+      [ "$1" != "tests/invariants/pedido-de-dados-nasce-so-pelo-servidor.test.ts" ] &&
+      [ "$1" != "tests/invariants/webhooks-rls.test.ts" ] &&
+      [ "$1" != "tests/invariants/baseline-official-rls-split.test.ts" ] &&
+      [ "$1" != "tests/invariants/camadas-de-seguranca-rbac.test.ts" ] &&
+      [ "$1" != "tests/invariants/baseline-financial-read-rls-cost.test.ts" ] &&
+      [ "$1" != "tests/invariants/anexo-de-lead-caminho-e-escopo.test.ts" ] &&
+      [ "$1" != "tests/invariants/baseline-9622-rls.test.ts" ] &&
+      [ "$1" != "tests/invariants/telegram-session-rekey.test.ts" ] &&
+      [ "$1" != "tests/invariants/telegram-rollback-rehydrate.test.ts" ];
+  }; then
+    echo "FATAL: modo reuso aceita somente um invariant isolado e explicitamente autorizado por execução." >&2
+    exit 1
+  fi
+  CONTAINER="$REUSE_CONTAINER"
+  TEMPLATE="codex_tg_template_$$"
+  TEMPLATE_UMA_APLICACAO="codex_tg_template_once_$$"
+else
+  CONTAINER="deskcomm-test-db-$$"
+  TEMPLATE="inv_baseline"
+  TEMPLATE_UMA_APLICACAO="inv_baseline_uma_aplicacao"
+fi
 # A MAJOR da imagem: quem PEDE escolhe, quem não pede fica no PISO — mesma
 # forma da PORTA acima, e pelo mesmo motivo (mecanismo, não disciplina de quem
 # chama). A matriz do job `invariants` (ci.yml) passa `TEST_DB_IMAGE` para
@@ -86,8 +143,6 @@ IMAGE="${TEST_DB_IMAGE:-pgvector/pgvector:pg15}"
 # `--sequence.shuffle.files` ficavam vermelhas — por colisão de fixture entre
 # arquivos, não por defeito do produto. Gate que sorteia não prova o isolamento
 # multi-tenant que ele carrega.
-TEMPLATE="inv_baseline"
-
 [ -f "$BASELINE" ] || { echo "FATAL: $BASELINE não encontrado" >&2; exit 1; }
 
 # O DETECTOR DE ÁRVORE VIVA — o script desconfiando de si mesmo.
@@ -109,14 +164,33 @@ TEMPLATE="inv_baseline"
 # Esta forma é idêntica nos dois: caminho completo, seis X, sem depender de como
 # cada `mktemp` interpreta `-t`.
 CARIMBO="$(mktemp "${TMPDIR:-/tmp}/deskcomm-test-db-carimbo.XXXXXX")"
-MEDIDOS=("$BASELINE" "$ROOT/tests/invariants" "$ROOT/scripts/test-db.sh" "$ROOT/vitest.db.config.ts")
+MEDIDOS=("$BASELINE" "$ROOT/tests/invariants" "$ROOT/tests/db" "$ROOT/scripts/test-db.sh" "$ROOT/vitest.db.config.ts")
 
 arvore_mexeu() {
   find "${MEDIDOS[@]}" -type f -newer "$CARIMBO" 2>/dev/null | head -20
 }
 
 cleanup() {
-  echo "==> teardown: removendo container $CONTAINER"
+  if [ "$REUSE_MODE" -eq 1 ]; then
+    echo "==> teardown: removendo somente os bancos temporários desta execução"
+    if [ "$TEMPLATE_CREATED" -eq 1 ]; then
+      docker exec "$CONTAINER" psql -U postgres -d template1 -q -v ON_ERROR_STOP=1 \
+        -c "alter database $TEMPLATE with allow_connections true" >/dev/null 2>&1 || true
+    fi
+    if [ "$TEST_DATABASE_CREATED" -eq 1 ]; then
+      docker exec "$CONTAINER" psql -U postgres -d template1 -q -v ON_ERROR_STOP=1 \
+        -c "drop database if exists $TARGET_DATABASE with (force)" >/dev/null 2>&1 || true
+    fi
+    if [ "$TEMPLATE_ONE_CREATED" -eq 1 ]; then
+      docker exec "$CONTAINER" psql -U postgres -d template1 -q -v ON_ERROR_STOP=1 \
+        -c "drop database if exists $TEMPLATE_UMA_APLICACAO with (force)" >/dev/null 2>&1 || true
+    fi
+    if [ "$TEMPLATE_CREATED" -eq 1 ]; then
+      docker exec "$CONTAINER" psql -U postgres -d template1 -q -v ON_ERROR_STOP=1 \
+        -c "drop database if exists $TEMPLATE with (force)" >/dev/null 2>&1 || true
+    fi
+  else
+    echo "==> teardown: removendo container $CONTAINER"
   # `-v` REMOVE OS VOLUMES ANÔNIMOS, e sem ele cada rodada vazava ~68 MB.
   #
   # A imagem `pgvector/pgvector` — em qualquer das tags que este harness usa,
@@ -135,20 +209,47 @@ cleanup() {
   #
   # O sintoma não aponta para cá: o disco enche horas depois, e quem paga é a
   # próxima sessão a rodar qualquer coisa.
-  docker rm -fv "$CONTAINER" >/dev/null 2>&1 || true
+    docker rm -fv "$CONTAINER" >/dev/null 2>&1 || true
+  fi
   rm -f "$CARIMBO"
 }
 trap cleanup EXIT
 
-echo "==> subindo $IMAGE como $CONTAINER (worktree $DONO_WORKTREE, branch $DONO_BRANCH)"
-docker run -d --rm --name "$CONTAINER" \
-  -p "$PUBLICACAO" \
-  --label "deskcomm.harness=test-db" \
-  --label "deskcomm.worktree=$DONO_WORKTREE" \
-  --label "deskcomm.branch=$DONO_BRANCH" \
-  -e POSTGRES_PASSWORD=postgres \
-  -e POSTGRES_DB=postgres \
-  "$IMAGE" >/dev/null
+if [ "$REUSE_MODE" -eq 1 ]; then
+  echo "==> reutilizando o PostgreSQL ativo $CONTAINER; alvo isolado: $TARGET_DATABASE"
+  container_info="$(docker inspect --format '{{.State.Running}} {{.Config.Image}}' "$CONTAINER")"
+  case "$container_info" in
+    "true public.ecr.aws/supabase/postgres:15"*) ;;
+    *) echo "FATAL: container não é o Supabase PostgreSQL 15 ativo esperado." >&2; exit 1 ;;
+  esac
+  for db in "$TARGET_DATABASE" "$TEMPLATE" "$TEMPLATE_UMA_APLICACAO"; do
+    exists="$(docker exec "$CONTAINER" psql -U postgres -d template1 -qAt -c \
+      "select exists(select 1 from pg_database where datname = '$db')")"
+    if [ "$exists" = "t" ]; then
+      echo "FATAL: banco temporário '$db' já existe; recusando tocar em estado preexistente." >&2
+      exit 1
+    fi
+  done
+  role_count="$(docker exec "$CONTAINER" psql -U postgres -d template1 -qAt -c \
+    "select count(*) from pg_roles where rolname in ('anon','authenticated','service_role')")"
+  [ "$role_count" = "3" ] || { echo "FATAL: faltam roles Supabase preexistentes; não alterei o cluster." >&2; exit 1; }
+  if [ -z "${TEST_DB_PASSWORD:-}" ]; then
+    TEST_DB_PASSWORD="$(docker exec "$CONTAINER" sh -c 'printf %s "$POSTGRES_PASSWORD"')"
+  fi
+  [ -n "${TEST_DB_PASSWORD:-}" ] || { echo "FATAL: não consegui obter a senha local para conexão TCP do teste." >&2; exit 1; }
+  export TEST_DB_PASSWORD
+else
+  echo "==> subindo $IMAGE como $CONTAINER (worktree $DONO_WORKTREE, branch $DONO_BRANCH)"
+  docker run -d --rm --name "$CONTAINER" \
+    -p "$PUBLICACAO" \
+    --label "deskcomm.harness=test-db" \
+    --label "deskcomm.worktree=$DONO_WORKTREE" \
+    --label "deskcomm.branch=$DONO_BRANCH" \
+    -e POSTGRES_PASSWORD=postgres \
+    -e POSTGRES_DB=postgres \
+    "$IMAGE" >/dev/null
+  export TEST_DB_PASSWORD=postgres
+fi
 
 # A porta EFETIVA só se sabe depois de o daemon alocar.
 #
@@ -166,14 +267,24 @@ echo "    ✓ publicado em 127.0.0.1:$PORT"
 # testar via TCP 127.0.0.1 evita o falso-ready da fase de init).
 ready=0
 for _ in $(seq 1 60); do
-  if docker exec "$CONTAINER" psql -h 127.0.0.1 -U postgres -d postgres -c "select 1" >/dev/null 2>&1; then
+  if docker exec "$CONTAINER" psql -U postgres -d template1 -c "select 1" >/dev/null 2>&1; then
     ready=1; break
   fi
   sleep 1
 done
 [ "$ready" = 1 ] || { echo "FATAL: postgres não ficou pronto em 60s" >&2; exit 1; }
 
-docker exec "$CONTAINER" psql -U postgres -d postgres -q -c "create database $TEMPLATE" >/dev/null
+if [ "$REUSE_MODE" -eq 1 ]; then
+  # The reuse-mode preflight proved this exact PID-scoped name absent. Arm
+  # cleanup before CREATE so a lost connection after PostgreSQL commits cannot
+  # leave an untracked database behind.
+  TEMPLATE_CREATED=1
+  docker exec "$CONTAINER" psql -U postgres -d template1 -q -v ON_ERROR_STOP=1 \
+    -c "create database $TEMPLATE" >/dev/null
+else
+  docker exec "$CONTAINER" psql -U postgres -d template1 -q -c "create database $TEMPLATE" >/dev/null
+  TEMPLATE_CREATED=1
+fi
 
 psql_install() {
   docker exec -i "$CONTAINER" psql -U postgres -d "$TEMPLATE" -v ON_ERROR_STOP=1 -q -f - "$@"
@@ -568,9 +679,22 @@ echo "    ✓ install ok"
 # passada deixou de fazer por ordem dentro do arquivo, a segunda faz. Invariante
 # que precisa medir a instalação nova lê `$TEST_DB_TEMPLATE_UMA_APLICACAO` e confere
 # em `test_db.aplicacoes_do_baseline` que ela é de fato de UMA aplicação.
-TEMPLATE_UMA_APLICACAO="inv_baseline_uma_aplicacao"
-docker exec "$CONTAINER" psql -U postgres -d template1 -q -v ON_ERROR_STOP=1 \
-  -c "create database $TEMPLATE_UMA_APLICACAO template $TEMPLATE" >/dev/null
+if [ "$REUSE_MODE" -eq 1 ]; then
+  # The preflight proved this generated name absent; cleanup must own it even
+  # if the following SQL batch fails after CREATE commits.
+  TEMPLATE_ONE_CREATED=1
+  docker exec -i "$CONTAINER" psql -U postgres -d template1 -q -v ON_ERROR_STOP=1 -f - <<SQL
+alter database $TEMPLATE with allow_connections false;
+select pg_terminate_backend(pid) from pg_stat_activity
+ where datname = '$TEMPLATE' and pid <> pg_backend_pid();
+create database $TEMPLATE_UMA_APLICACAO template $TEMPLATE;
+alter database $TEMPLATE with allow_connections true;
+SQL
+else
+  docker exec "$CONTAINER" psql -U postgres -d template1 -q -v ON_ERROR_STOP=1 \
+    -c "create database $TEMPLATE_UMA_APLICACAO template $TEMPLATE" >/dev/null
+  TEMPLATE_ONE_CREATED=1
+fi
 echo "    ✓ molde de aplicação única: $TEMPLATE_UMA_APLICACAO"
 
 # COM `ON_ERROR_STOP=1`, e é isto que torna o passo uma prova (issue #184).
@@ -593,8 +717,12 @@ echo "    ✓ update ok (zero erro na re-aplicação)"
 # Por que essas três: cabeçalho de scripts/conferir-isolamento-do-kit.sh. Sem
 # este passo o #1578 passou pelos cinco checks e travou toda atualização da
 # v1.61.0 à v1.63.0 (issue #1909).
-echo "==> conferência de isolamento do update.sh (checkout, última release, v1.63.0)"
-bash "$ROOT/scripts/conferir-isolamento-do-kit.sh" "$CONTAINER" "$TEMPLATE"
+if [ "$REUSE_MODE" -eq 1 ]; then
+  echo "==> conferência ampla de releases omitida: invariant focal do modo reuso"
+else
+  echo "==> conferência de isolamento do update.sh (checkout, última release, v1.63.0)"
+  bash "$ROOT/scripts/conferir-isolamento-do-kit.sh" "$CONTAINER" "$TEMPLATE"
+fi
 
 echo "==> banco \`postgres\` a partir do molde (o setupFile o recria a cada arquivo)"
 # Criar aqui, ALÉM do reset por arquivo, tem dois motivos medidos:
@@ -605,16 +733,30 @@ echo "==> banco \`postgres\` a partir do molde (o setupFile o recria a cada arqu
 #    "database postgres does not exist" em 99 arquivos. Aí o invariante
 #    tests/invariants/harness-isola-por-arquivo.test.ts aponta a regressão certa,
 #    com duas asserções, em vez de o run virar um muro de ruído.
-docker exec -i "$CONTAINER" psql -U postgres -d template1 -q -v ON_ERROR_STOP=1 -f - <<SQL
-drop database if exists postgres with (force);
+if [ "$REUSE_MODE" -eq 1 ]; then
+  # As above, the exact target name was checked absent before any mutation.
+  TEST_DATABASE_CREATED=1
+  docker exec -i "$CONTAINER" psql -U postgres -d template1 -q -v ON_ERROR_STOP=1 -f - <<SQL
+alter database $TEMPLATE with allow_connections false;
+select pg_terminate_backend(pid) from pg_stat_activity
+ where datname = '$TEMPLATE' and pid <> pg_backend_pid();
+create database $TARGET_DATABASE template $TEMPLATE;
+alter database $TEMPLATE with allow_connections true;
+SQL
+else
+  docker exec -i "$CONTAINER" psql -U postgres -d template1 -q -v ON_ERROR_STOP=1 -f - <<SQL
+drop database postgres with (force);
 create database postgres template $TEMPLATE;
 SQL
+  TEST_DATABASE_CREATED=1
+fi
 
 echo "==> invariantes: vitest (tests/invariants) — banco novo por ARQUIVO, ordem sorteada"
 # `--sequence.shuffle.files`: com o isolamento por arquivo a ordem deixa de ser
 # variável escondida, e sortear é o que impede a próxima colisão de fixture de
 # ficar dormente até alguém renomear um arquivo.
 TEST_DB_CONTAINER="$CONTAINER" TEST_DB_TEMPLATE="$TEMPLATE" TEST_DB_PORT="$PORT" \
+  TEST_DB_DATABASE="$TARGET_DATABASE" \
   TEST_DB_TEMPLATE_UMA_APLICACAO="$TEMPLATE_UMA_APLICACAO" \
   vitest run --config vitest.db.config.ts --sequence.shuffle.files=true "$@"
 

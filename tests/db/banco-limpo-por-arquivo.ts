@@ -47,22 +47,112 @@ import { execFileSync } from "node:child_process";
 
 const container = process.env.TEST_DB_CONTAINER;
 const template = process.env.TEST_DB_TEMPLATE;
+const database = process.env.TEST_DB_DATABASE ?? "postgres";
+const templateUmaAplicacao = process.env.TEST_DB_TEMPLATE_UMA_APLICACAO;
+const reuseRequested = process.env.TEST_DB_REUSE_CONTAINER;
+const reuseMode = Boolean(reuseRequested);
 
-if (!container || !template) {
+if (!reuseMode && container === "supabase_db_deskcomm-crm") {
+  throw new Error(
+    "TEST_DB_CONTAINER é o banco reutilizado, mas TEST_DB_REUSE_CONTAINER está ausente; " +
+      "nenhum SQL foi executado.",
+  );
+}
+
+if (!container || !template || !/^[a-z][a-z0-9_]{0,62}$/.test(database)) {
   throw new Error(
     "TEST_DB_CONTAINER/TEST_DB_TEMPLATE ausentes — a suíte de invariantes roda por " +
       "`pnpm test:db` (scripts/test-db.sh), que sobe o Postgres efêmero e aplica o baseline no molde.",
   );
 }
 
-execFileSync(
-  "docker",
-  ["exec", "-i", container, "psql", "-U", "postgres", "-d", "template1", "-qtA", "-v", "ON_ERROR_STOP=1", "-f", "-"],
-  {
-    input: `drop database if exists postgres with (force);\ncreate database postgres template ${template};\n`,
-    encoding: "utf8",
-  },
-);
+if (reuseMode) {
+  const databaseMatch = /^codex_tg_test_[a-z0-9_]{1,35}_([0-9]{1,7})$/.exec(database);
+  const pid = databaseMatch?.[1];
+  if (reuseRequested !== "supabase_db_deskcomm-crm") {
+    throw new Error(
+      "TEST_DB_REUSE_CONTAINER ativo: o único valor permitido é " +
+        "supabase_db_deskcomm-crm; nenhum SQL foi executado.",
+    );
+  }
+  if (container !== "supabase_db_deskcomm-crm") {
+    throw new Error(
+      "TEST_DB_REUSE_CONTAINER ativo: TEST_DB_CONTAINER deve ser exatamente " +
+        "supabase_db_deskcomm-crm; nenhum SQL foi executado.",
+    );
+  }
+  if (!pid) {
+    throw new Error(
+      "TEST_DB_REUSE_CONTAINER ativo: TEST_DB_DATABASE deve seguir " +
+        "codex_tg_test_<sufixo de 1 a 35 caracteres>_<PID de até 7 dígitos>; nenhum SQL foi executado.",
+    );
+  }
+  if (template !== `codex_tg_template_${pid}`) {
+    throw new Error(
+      `TEST_DB_REUSE_CONTAINER ativo: TEST_DB_TEMPLATE deve ser codex_tg_template_${pid}; nenhum SQL foi executado.`,
+    );
+  }
+  if (templateUmaAplicacao !== `codex_tg_template_once_${pid}`) {
+    throw new Error(
+      `TEST_DB_REUSE_CONTAINER ativo: TEST_DB_TEMPLATE_UMA_APLICACAO deve ser codex_tg_template_once_${pid}; nenhum SQL foi executado.`,
+    );
+  }
+}
+
+const script =
+  reuseMode
+    ? `alter database ${template} with allow_connections false;\n` +
+      `select pg_terminate_backend(pid) from pg_stat_activity where datname = '${template}' and pid <> pg_backend_pid();\n` +
+      `drop database if exists ${database} with (force);\n` +
+      `create database ${database} template ${template};\n` +
+      `alter database ${template} with allow_connections true;\n`
+    : `drop database if exists ${database} with (force);\ncreate database ${database} template ${template};\n`;
+
+try {
+  execFileSync(
+    "docker",
+    [
+      "exec",
+      "-i",
+      container,
+      "psql",
+      "-U",
+      "postgres",
+      "-d",
+      "template1",
+      "-qtA",
+      "-v",
+      "ON_ERROR_STOP=1",
+      "-f",
+      "-",
+    ],
+    { input: script, encoding: "utf8" },
+  );
+} catch (error) {
+  if (reuseMode) {
+    try {
+      execFileSync(
+        "docker",
+        [
+          "exec",
+          container,
+          "psql",
+          "-U",
+          "postgres",
+          "-d",
+          "template1",
+          "-q",
+          "-c",
+          `alter database ${template} with allow_connections true`,
+        ],
+        { encoding: "utf8" },
+      );
+    } catch {
+      // The outer test harness owns cleanup of this exact temporary template.
+    }
+  }
+  throw error;
+}
 
 // Marcador lido por tests/invariants/harness-isola-por-arquivo.test.ts. Sem ele
 // aquele invariante não teria como distinguir "recebi um banco limpo porque o

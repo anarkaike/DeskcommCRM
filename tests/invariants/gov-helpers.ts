@@ -12,10 +12,14 @@ import { execFileSync } from "node:child_process";
  */
 
 const container = process.env.TEST_DB_CONTAINER;
+const database = process.env.TEST_DB_DATABASE ?? "postgres";
 if (!container) {
   throw new Error(
     "TEST_DB_CONTAINER not set — run this suite via `pnpm test:invariants` (scripts/test-db.sh)",
   );
+}
+if (!/^[a-z][a-z0-9_]{0,62}$/.test(database)) {
+  throw new Error(`TEST_DB_DATABASE inválido: ${database}`);
 }
 const containerName: string = container;
 
@@ -31,7 +35,7 @@ export function sql(script: string): string {
       "-U",
       "postgres",
       "-d",
-      "postgres",
+      database,
       "-v",
       "ON_ERROR_STOP=1",
       "-tA",
