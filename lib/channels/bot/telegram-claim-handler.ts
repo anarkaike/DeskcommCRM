@@ -384,46 +384,6 @@ export function createTelegramClaimHandler(deps: TelegramClaimHandlerDependencie
           });
           return { consumer_key: "telegram-claimed-ingest", status: "ok" };
         } else {
-          const note = lerNotaDaResposta(message.text);
-          if (note !== null) {
-            const result = reply.data as Record<string, unknown>;
-            const messageId = result.message_id;
-            const contactId = result.contact_id;
-            const conversationId = result.conversation_id;
-            if (
-              typeof messageId !== "string" ||
-              !UUID.test(messageId) ||
-              typeof contactId !== "string" ||
-              !UUID.test(contactId) ||
-              typeof conversationId !== "string" ||
-              !UUID.test(conversationId)
-            ) {
-              return erro("telegram_satisfaction_ingest_result_invalid");
-            }
-
-            const satisfactionReply = await deps.rpc("fn_telegram_satisfaction_claimed", {
-              p_event_id: event.id,
-              p_claim_token: claimToken,
-              p_organization_id: event.organization_id,
-              p_archive_id: archiveId,
-              p_channel_session_id: sessionId,
-              p_message_id: messageId,
-              p_contact_id: contactId,
-              p_conversation_id: conversationId,
-              p_note: note,
-            });
-            if (!rpcOk(satisfactionReply, ["captured", "already_captured", "not_captured"])) {
-              return erro("telegram_satisfaction_rpc_failed");
-            }
-            if (
-              ["captured", "already_captured"].includes(
-                (satisfactionReply.data as Record<string, unknown>).status as string,
-              )
-            ) {
-              return { consumer_key: "telegram-claimed-ingest", status: "ok" };
-            }
-          }
-
           if (classificarSemInteresse(message.text) === "recusa") {
             const result = reply.data as Record<string, unknown>;
             const messageId = result.message_id;
@@ -459,6 +419,45 @@ export function createTelegramClaimHandler(deps: TelegramClaimHandlerDependencie
             }
             if (refusal !== "fora_do_escopo") {
               return erro("telegram_prospecting_refusal_result_invalid");
+            }
+          }
+
+          const note = lerNotaDaResposta(message.text);
+          if (note !== null) {
+            const result = reply.data as Record<string, unknown>;
+            const messageId = result.message_id;
+            const contactId = result.contact_id;
+            const conversationId = result.conversation_id;
+            if (
+              typeof messageId !== "string" ||
+              !UUID.test(messageId) ||
+              typeof contactId !== "string" ||
+              !UUID.test(contactId) ||
+              typeof conversationId !== "string" ||
+              !UUID.test(conversationId)
+            ) {
+              return erro("telegram_satisfaction_ingest_result_invalid");
+            }
+            const satisfactionReply = await deps.rpc("fn_telegram_satisfaction_claimed", {
+              p_event_id: event.id,
+              p_claim_token: claimToken,
+              p_organization_id: event.organization_id,
+              p_archive_id: archiveId,
+              p_channel_session_id: sessionId,
+              p_message_id: messageId,
+              p_contact_id: contactId,
+              p_conversation_id: conversationId,
+              p_note: note,
+            });
+            if (!rpcOk(satisfactionReply, ["captured", "already_captured", "not_captured"])) {
+              return erro("telegram_satisfaction_rpc_failed");
+            }
+            if (
+              ["captured", "already_captured"].includes(
+                (satisfactionReply.data as Record<string, unknown>).status as string,
+              )
+            ) {
+              return { consumer_key: "telegram-claimed-ingest", status: "ok" };
             }
           }
 
