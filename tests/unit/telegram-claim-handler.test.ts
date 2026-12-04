@@ -163,8 +163,8 @@ describe("handler claim-aware Telegram (inativo até fechar P05.1)", () => {
       contact_id: CONTACT_ID,
       conversation_id: CONVERSATION_ID,
     });
-    expect(deps.applyFollowupClaimed.mock.invocationCallOrder[0]).toBeLessThan(
-      deps.applyCampaignReplyClaimed.mock.invocationCallOrder[0],
+    expect(deps.applyCampaignReplyClaimed.mock.invocationCallOrder[0]).toBeLessThan(
+      deps.applyFollowupClaimed.mock.invocationCallOrder[0],
     );
     expect(deps.applyFollowupClaimed).toHaveBeenCalledWith({
       event_id: EVENT_ID,

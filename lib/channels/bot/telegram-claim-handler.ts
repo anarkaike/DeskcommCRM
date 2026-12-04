@@ -685,6 +685,10 @@ export function createTelegramClaimHandler(deps: TelegramClaimHandlerDependencie
             return { consumer_key: "telegram-claimed-ingest", status: "ok" };
           }
 
+          if (!(await campanhaRespostaClaimed(messageId, contactId, conversationId))) {
+            return erro("telegram_campaign_reply_rpc_failed");
+          }
+
           try {
             await deps.applyFollowupClaimed({
               event_id: event.id,
@@ -700,10 +704,6 @@ export function createTelegramClaimHandler(deps: TelegramClaimHandlerDependencie
             });
           } catch {
             return erro("telegram_followup_reactivity_claimed_failed");
-          }
-
-          if (!(await campanhaRespostaClaimed(messageId, contactId, conversationId))) {
-            return erro("telegram_campaign_reply_rpc_failed");
           }
         }
 
