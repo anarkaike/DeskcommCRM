@@ -16,6 +16,7 @@ import {
 import { dispatchEvent, getRegisteredHandlers, type EventRow } from "@/lib/event-log/dispatcher";
 import { logger } from "@/lib/logger";
 import { ehOperante } from "@/lib/organizacao/operante";
+import { randomId } from "@/lib/random-id";
 
 const MAX_ATTEMPTS = 5;
 
@@ -422,7 +423,7 @@ export async function drainEventLog(
     // reclamada, ou seja, de UMA linha, a que vai ser processada agora. Zero
     // consulta a mais, e as 49 linhas do lote que não chegam ao handler nunca
     // pagam o JSONB delas.
-    const claimToken = crypto.randomUUID();
+    const claimToken = randomId();
     const { data: claimed } = await admin
       .from("event_log")
       .update({ status: "processing", claim_token: claimToken, updated_at: new Date().toISOString() })

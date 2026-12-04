@@ -30,6 +30,7 @@ import { lerEsperaPelaIA, lerQualificacaoDaIA, prazoDaEspera } from "@/lib/routi
 import { esperaPelaRetomada, lerMarcaDeRetomada } from "@/lib/routing/retomada-da-ia";
 import { loadEligibleAttendants, InvalidRoutingChannel, InvalidRoutingSector } from "@/lib/routing/eligibles";
 import { routingConfigSchema } from "@/lib/schemas/routing";
+import { randomId } from "@/lib/random-id";
 
 export const ROUTING_WORKER_KEY = "worker.routing.v1";
 export const ROUTING_EVENT_TYPE = "conversation.routing_requested";
@@ -597,7 +598,7 @@ async function avisarEsperaVencida(
 async function claimEvent(naFila: EventoDaFila): Promise<EventRow | null> {
   const admin = createAdminClient();
   const claimedAt = new Date().toISOString();
-  const claimToken = crypto.randomUUID();
+  const claimToken = randomId();
   // O corpo do evento vem DAQUI (#3878, item 3): a varredura acima só trouxe
   // `id/organization_id/consumed_by/attempts`, e este `update ... select` — que
   // já existia para carimbar o claim e ler o `updated_at` — devolve a
