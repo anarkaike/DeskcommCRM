@@ -287,7 +287,12 @@ describe("Telegram ingestion fenced by the event claim", () => {
   it("espelha 9739 sem wrappers, exige marcador string e publica o schema", () => {
     const marker = "-- ---- Recusa de prospecção Telegram (migration 9739) ----";
     const start = baseline.indexOf(marker);
-    const end = baseline.indexOf("-- ---- VARREDURA anon:", start);
+    const nextTelegramSection = baseline.indexOf("-- ---- ", start + marker.length);
+    const anonScan = baseline.indexOf("-- ---- VARREDURA anon:", start);
+    const end =
+      nextTelegramSection >= 0 && (anonScan < 0 || nextTelegramSection < anonScan)
+        ? nextTelegramSection
+        : anonScan;
     expect(start).toBeGreaterThanOrEqual(0);
     expect(end).toBeGreaterThan(start);
     expect(prospectingRefusalMigration).not.toMatch(/^begin;\s*$/m);
