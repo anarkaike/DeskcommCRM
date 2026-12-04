@@ -1,4 +1,5 @@
-impacto: alteracao_de_schema
+---
+impacto: nada_mudou
 secao: corrigido
 titulo: Telegram reaproveita o arquivo durável de webhooks do core
 ---
