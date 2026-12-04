@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
-const migrationPath = "supabase/migrations/20261204150000_9740_telegram_claim_fenced_origin.sql";
+const migrationPath = "supabase/migrations/20261204152611_9740_telegram_claim_fenced_origin.sql";
 const migration = readFileSync(migrationPath, "utf8");
 const baseline = readFileSync("supabase/baseline.sql", "utf8");
 const marker = "-- manifest: Fences Telegram page-origin attribution, click transfer, and inferred-origin rollback under the active event claim.";
