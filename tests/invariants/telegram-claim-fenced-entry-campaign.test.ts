@@ -129,6 +129,26 @@ function moveConversationToAnotherSession(
 }
 
 describe("Telegram entry-campaign authorization under an event claim", () => {
+  it("does not grant campaign authorization to a contact marked personal under the row lock", () => {
+    const f = fixture();
+    const message = ingest(f);
+    configureCampaigns(f, [
+      { id: "personal-match", match: { tipo: "contains", valor: "marketing" } },
+    ]);
+    sql(`update public.contacts set is_personal=true
+      where id='${message.contact_id}' and organization_id='${f.organizationId}';`);
+
+    expect(JSON.parse(applyCampaign(f, message))).toMatchObject({
+      status: "personal_contact",
+      authorization_result: "not_attempted",
+    });
+    expect(
+      sql(`select count(*) from public.contacts
+        where id='${message.contact_id}' and organization_id='${f.organizationId}'
+          and is_personal is true and ai_authorized_at is null;`).trim(),
+    ).toBe("1");
+  });
+
   it("matches with the canonical accent/case rules, selects the first scoped campaign, and replays one receipt", () => {
     const f = fixture("Quero\u00a0detalhes de MÁRKETING para imóveis");
     const message = ingest(f);

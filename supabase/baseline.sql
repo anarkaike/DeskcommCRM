@@ -101383,6 +101383,7 @@ declare
   v_bot_id text;
   v_session_metadata jsonb;
   v_org_settings jsonb;
+  v_contact_is_personal boolean;
   v_contact_authorized_at timestamptz;
   v_contact_ai_opt_out boolean;
   v_existing public.telegram_entry_campaign_receipts;
@@ -101519,7 +101520,8 @@ begin
     raise exception 'telegram_entry_campaign_conversation_mismatch' using errcode = '23503';
   end if;
 
-  select c.ai_authorized_at, c.ai_opt_out into v_contact_authorized_at, v_contact_ai_opt_out
+  select c.is_personal, c.ai_authorized_at, c.ai_opt_out
+    into v_contact_is_personal, v_contact_authorized_at, v_contact_ai_opt_out
     from public.contacts c
    where c.id = p_contact_id
      and c.organization_id = p_organization_id
@@ -101528,7 +101530,9 @@ begin
     raise exception 'telegram_entry_campaign_contact_mismatch' using errcode = '23503';
   end if;
 
-  if nullif(btrim(v_text), '') is null then
+  if v_contact_is_personal is true then
+    v_outcome := 'personal_contact';
+  elsif nullif(btrim(v_text), '') is null then
     v_outcome := 'empty_text';
   elsif v_session_metadata #>> '{ai_gate}' is distinct from 'allowlist' then
     v_outcome := 'gate_open';

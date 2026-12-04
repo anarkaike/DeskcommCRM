@@ -83,6 +83,16 @@ function dependencies() {
 describe("handler claim-aware Telegram (inativo até fechar P05.1)", () => {
   it("não conclui mensagem comum enquanto o pós-entrada claim-aware está incompleto", async () => {
     const deps = dependencies();
+    deps.rpc.mockResolvedValueOnce({
+      data: {
+        status: "ingested",
+        message_id: MESSAGE_ROW_ID,
+        contact_id: CONTACT_ID,
+        conversation_id: CONVERSATION_ID,
+      },
+      error: null,
+    });
+    deps.rpc.mockResolvedValueOnce({ data: { status: "no_match" }, error: null });
     const handler = createTelegramClaimHandler(deps);
 
     const result = await handler.handle(event());
@@ -105,6 +115,51 @@ describe("handler claim-aware Telegram (inativo até fechar P05.1)", () => {
       p_sent_at: new Date(1_767_000_000 * 1000).toISOString(),
       p_display_name: "Ana",
     });
+    expect(deps.rpc).toHaveBeenNthCalledWith(2, "fn_telegram_entry_campaign_claimed", {
+      p_event_id: EVENT_ID,
+      p_claim_token: CLAIM,
+      p_organization_id: ORG_ID,
+      p_archive_id: ARCHIVE_ID,
+      p_channel_session_id: SESSION_ID,
+      p_message_id: MESSAGE_ROW_ID,
+      p_contact_id: CONTACT_ID,
+      p_conversation_id: CONVERSATION_ID,
+    });
+  });
+
+  it("não confirma a entrada quando o RPC de campanha perde o claim", async () => {
+    const deps = dependencies();
+    deps.rpc.mockResolvedValueOnce({
+      data: {
+        status: "ingested",
+        message_id: MESSAGE_ROW_ID,
+        contact_id: CONTACT_ID,
+        conversation_id: CONVERSATION_ID,
+      },
+      error: null,
+    });
+    deps.rpc.mockResolvedValueOnce({ data: null, error: { code: "40001" } });
+
+    expect(await createTelegramClaimHandler(deps).handle(event())).toMatchObject({
+      status: "error",
+      detail: "telegram_entry_campaign_rpc_failed",
+    });
+  });
+
+  it("encerra corretamente se o lock SQL observar que o contato virou pessoal", async () => {
+    const deps = dependencies();
+    deps.rpc.mockResolvedValueOnce({
+      data: {
+        status: "ingested",
+        message_id: MESSAGE_ROW_ID,
+        contact_id: CONTACT_ID,
+        conversation_id: CONVERSATION_ID,
+      },
+      error: null,
+    });
+    deps.rpc.mockResolvedValueOnce({ data: { status: "personal_contact" }, error: null });
+
+    expect(await createTelegramClaimHandler(deps).handle(event())).toMatchObject({ status: "ok" });
   });
 
   it("encerra no early-exit quando o contato está marcado como pessoal", async () => {

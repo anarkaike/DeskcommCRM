@@ -42,6 +42,12 @@ describe("Telegram claim-fenced entry campaign migration", () => {
     expect(rpc).toMatch(/c\.channel_session_id = p_channel_session_id/);
     expect(migration).toMatch(/notify pgrst, 'reload schema'/);
     expect(rpc).toMatch(/ai_authorized_at is null[\s\S]*ai_opt_out is false/);
+    expect(rpc).toMatch(
+      /select c\.is_personal, c\.ai_authorized_at, c\.ai_opt_out[\s\S]*for update/,
+    );
+    expect(rpc).toMatch(
+      /if v_contact_is_personal is true then[\s\S]*v_outcome := 'personal_contact'/,
+    );
     expect(rpc).toMatch(/campaign_entry_agent_id is null/);
     expect(rpc).toMatch(/insert into public\.telegram_entry_campaign_receipts/);
     expect(rpc.indexOf("fn_event_log_assert_claim")).toBeLessThan(
