@@ -139,6 +139,7 @@ describe("Telegram ingestion fenced by the event claim", () => {
       migration.indexOf("notify pgrst, 'reload schema';"),
     );
     const baselineFunctions = baseline.slice(
+      // sonda-do-baseline: primeira-de-proposito — compara o bloco desta migration antes dos overrides posteriores da 9743.
       baseline.indexOf("create or replace function public.fn_event_log_assert_claim"),
       baseline.indexOf(
         "-- manifest: Fences the first Telegram post-ingest write: STOP contact state and its audit commit under the active event claim, idempotently per event.",

@@ -55,6 +55,7 @@ describe("Telegram baseline cutover for managed sessions", () => {
     expect(checkIndex).toBeGreaterThan(-1);
     const checkEnd = baseline.indexOf("\n  );", checkIndex);
     const check = baseline.slice(checkIndex, checkEnd);
+    // sonda-do-baseline: primeira-de-proposito — prova que a restrição já existe antes do backfill.
     const aliasColumn = baseline.indexOf("add column if not exists telegram_bot_connection_id");
     const backfill = baseline.indexOf("set telegram_bot_id = c.telegram_bot_id");
 

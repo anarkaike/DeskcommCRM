@@ -163,9 +163,41 @@ const LEITURAS_LEGITIMAS: ReadonlyArray<{
   },
 ];
 
+/**
+ * Lookups that intentionally include archived rows for safe restoration. They
+ * still require tenant scope and a fail-closed ambiguity check; they are not
+ * the cross-organization reads declared above.
+ */
+const RESTAURACOES_COM_HISTORICO: ReadonlyArray<{
+  arquivo: string;
+  funcao: string;
+  filtros: readonly string[];
+  motivo: string;
+}> = [
+  {
+    arquivo: "lib/channels/telegram/connection-admin.ts",
+    funcao: "createTelegramBotConnection",
+    filtros: ["organization_id", "provider", "telegram_bot_id"],
+    motivo:
+      "A restauração precisa localizar a conexão arquivada do bot na mesma organização. " +
+      "A consulta distingue uma sessão ativa de uma arquivada e recusa múltiplas sessões " +
+      "arquivadas como ambíguas; filtrar archived_at aqui impediria recuperar histórico.",
+  },
+];
+
 /** A consulta é EXATAMENTE a declarada (arquivo + função + conjunto de filtros)? */
 function ehLeituraLegitima(c: Consulta): boolean {
   return LEITURAS_LEGITIMAS.some(
+    (l) =>
+      l.arquivo === c.arquivo &&
+      l.funcao === c.funcao &&
+      l.filtros.length === c.filtros.length &&
+      l.filtros.every((f) => c.filtros.includes(f)),
+  );
+}
+
+function ehRestauracaoComHistorico(c: Consulta): boolean {
+  return RESTAURACOES_COM_HISTORICO.some(
     (l) =>
       l.arquivo === c.arquivo &&
       l.funcao === c.funcao &&
@@ -222,6 +254,39 @@ describe("lib/channels: consulta a channel_sessions por identificador do provide
     expect(semEfeito, "declaração que não está cobrindo nada (a consulta já filtra organização, ou os filtros mudaram)").toEqual([]);
   });
 
+  it("a restauração com histórico é escopada e recusa estado ambíguo", () => {
+    const declaracoesOrfas = RESTAURACOES_COM_HISTORICO.filter(
+      (l) =>
+        TODAS.filter(
+          (c) =>
+            c.arquivo === l.arquivo &&
+            c.funcao === l.funcao &&
+            c.filtros.length === l.filtros.length &&
+            l.filtros.every((f) => c.filtros.includes(f)),
+        ).length !== 1,
+    );
+    expect(declaracoesOrfas).toEqual([]);
+
+    const consulta = TODAS.find(
+      (c) =>
+        c.arquivo === "lib/channels/telegram/connection-admin.ts" &&
+        c.funcao === "createTelegramBotConnection" &&
+        c.filtros.length === 3 &&
+        ["organization_id", "provider", "telegram_bot_id"].every((f) =>
+          c.filtros.includes(f),
+        ),
+    );
+    expect(consulta?.filtros).toContain("organization_id");
+    expect(ehRestauracaoComHistorico(consulta!)).toBe(true);
+
+    const fonte = fs.readFileSync(
+      path.join(DIR, "telegram/connection-admin.ts"),
+      "utf8",
+    );
+    expect(fonte).toMatch(/sessions\.some\(\(session\) => !session\.archived_at\)/);
+    expect(fonte).toMatch(/archived\.length > 1[\s\S]*archived_session_ambiguous/);
+  });
+
   it("quem filtra por identificador do provider recorta os ATIVOS", () => {
     // O índice único da migration 0165 é PARCIAL (`where archived_at is null`),
     // pelo precedente da 0107. Consulta que não usa o mesmo recorte lê um
@@ -230,7 +295,8 @@ describe("lib/channels: consulta a channel_sessions por identificador do provide
     const semRecorte = TODAS.filter(
       (c) =>
         c.filtros.some((f) => COLUNAS_DE_REF.includes(f)) &&
-        !c.filtrosComTerminal.includes("archived_at"),
+        !c.filtrosComTerminal.includes("archived_at") &&
+        !ehRestauracaoComHistorico(c),
     ).map((c) => `${c.arquivo}:${c.linha}`);
 
     expect(

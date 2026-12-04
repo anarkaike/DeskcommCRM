@@ -16,7 +16,7 @@ function fragmentoDoManifest(sql: string, marker: string): string {
 
 describe("Telegram prospecting deferral migration", () => {
   const rpc = migration.slice(
-    migration.indexOf("create or replace function public.fn_telegram_prospecting_defer_claimed"),
+    migration.lastIndexOf("create or replace function public.fn_telegram_prospecting_defer_claimed"),
     migration.indexOf("revoke all on function public.fn_telegram_prospecting_defer_claimed"),
   );
 

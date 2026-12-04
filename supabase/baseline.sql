@@ -77115,19 +77115,8 @@ create table if not exists public.contact_identities (
   criado_em timestamptz not null default now()
 );
 
-alter table public.contact_identities drop constraint if exists contact_identities_canal_check;
-alter table public.contact_identities add constraint contact_identities_canal_check
-  check (canal in ('instagram', 'facebook'));
-
--- O identificador gravado É a forma canônica do canal. A constraint é a segunda
--- cerca (a primeira é o gatilho da seção 3): banco que já tem a linha recusa a
--- variante mesmo vindo de escrita direta.
-alter table public.contact_identities drop constraint if exists contact_identities_identificador_canonico;
-alter table public.contact_identities add constraint contact_identities_identificador_canonico
-  check (
-    identificador = public.fn_identificador_canonico(canal, identificador)
-    and char_length(identificador) between 1 and 320
-  );
+-- As duas constraints de identidade são criadas uma única vez depois da
+-- extensão Telegram de `fn_identificador_canonico`, ao final do bloco 9720.
 
 -- Um par `(canal, identificador)` aponta para UMA ficha da organização. É o
 -- índice que a ingestão consulta para achar a ficha de quem escreveu.
@@ -89062,32 +89051,9 @@ comment on column public.telegram_case_interactions.target_telegram_user_id is
   'Observed Telegram participant targeted by a short-lived approve/deny membership callback.';
 
 
--- Espelho da migration: supabase/migrations/20261125180001_9719_telegram_bot_managed_and_native.sql
--- manifest: O provider `telegram` aceita os dois adaptadores do repositório:
--- o canal nativo do Bot API (`telegram_bot_id`, migration 9342) e a integração
--- gerenciada do fork (`telegram_bot_connection_id`, migrations 9700–9716).
--- A migration 9342 passou a exigir `telegram_bot_id` depois de a 9703 já ter
--- definido o identificador próprio da conexão gerenciada. A constraint precisa
--- aceitar uma ou outra chave e continuar exigindo ausência de telefone.
-
-do $$
-begin
-  alter table public.channel_sessions
-    drop constraint if exists channel_sessions_provider_ref_check;
-
-  alter table public.channel_sessions
-    add constraint channel_sessions_provider_ref_check check (
-      (provider = 'waha' and waha_session_name is not null) or
-      (provider = 'meta_cloud' and meta_phone_number_id is not null) or
-      (provider in ('zernio', 'zernio_social') and zernio_account_id is not null) or
-      (provider = 'wacalls' and wacalls_session_id is not null) or
-      (provider = 'datafy' and datafy_phone_number_id is not null) or
-      (provider = 'telegram' and phone_number is null and
-        (telegram_bot_id is not null or telegram_bot_connection_id is not null)) or
-      (provider = 'webchat' and webchat_public_key is not null)
-    );
-end
-$$;
+-- A migration 9719 amplia a checagem para os dois identificadores Telegram.
+-- O bloco canônico acima já instala a versão final, depois que ambas as colunas
+-- existem; não derrube nem recrie a mesma constraint durante a reaplicação.
 
 -- manifest: **Canaliza o Telegram pela identidade de sessão do core e registra aliases do usuário em `contact_identities`.** Preenche `telegram_bot_id` sem tolerar colisões entre sessões e preserva contatos multibot legados ao mapear IDs por mensagens existentes.
 
@@ -89248,15 +89214,19 @@ $$;
 revoke execute on function public.fn_identificador_canonico(text, text) from public, anon;
 grant execute on function public.fn_identificador_canonico(text, text) to authenticated, service_role;
 
-alter table public.contact_identities drop constraint if exists contact_identities_canal_check;
-alter table public.contact_identities add constraint contact_identities_canal_check
-  check (canal in ('instagram', 'facebook', 'telegram'));
-alter table public.contact_identities drop constraint if exists contact_identities_identificador_canonico;
-alter table public.contact_identities add constraint contact_identities_identificador_canonico
-  check (
-    identificador = public.fn_identificador_canonico(canal, identificador)
-    and char_length(identificador) between 1 and 320
-  );
+do $$
+begin
+  alter table public.contact_identities drop constraint if exists contact_identities_canal_check;
+  alter table public.contact_identities add constraint contact_identities_canal_check
+    check (canal in ('instagram', 'facebook', 'telegram'));
+  alter table public.contact_identities drop constraint if exists contact_identities_identificador_canonico;
+  alter table public.contact_identities add constraint contact_identities_identificador_canonico
+    check (
+      identificador = public.fn_identificador_canonico(canal, identificador)
+      and char_length(identificador) between 1 and 320
+    );
+end
+$$;
 
 -- Both native and managed adapters call this single resolver. The legacy
 -- `telegram:<user>` contact is checked once for existing installs, then linked
