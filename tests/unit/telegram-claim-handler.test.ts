@@ -3,6 +3,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 
 import { CONSUMIDORES_DOS_CANAIS } from "@/lib/channels/consumidores";
 import {
+  createTelegramCampaignReplyClaimedAdapter,
   createTelegramClaimHandler,
   loadAcceptedTelegramArchive,
 } from "@/lib/channels/bot/telegram-claim-handler";
@@ -66,6 +67,7 @@ function dependencies() {
     loadAcceptedArchive: vi.fn().mockResolvedValue(acceptedArchive()),
     isPersonalContact: vi.fn().mockResolvedValue(false),
     applyFollowupClaimed: vi.fn().mockResolvedValue(undefined),
+    applyCampaignReplyClaimed: vi.fn().mockResolvedValue(undefined),
     ensureLeadClaimed: vi.fn().mockResolvedValue({ criado: false, motivo: "ja_existe" as const }),
     rpc: vi.fn().mockResolvedValue({
       data: {
@@ -83,6 +85,38 @@ function dependencies() {
 }
 
 describe("handler claim-aware Telegram (inativo até fechar P05.1)", () => {
+  it("adapta a RPC claim-fenced de resposta de campanha e falha fechado em erro ou status inesperado", async () => {
+    const rpc = vi.fn().mockResolvedValue({ data: { status: "applied" }, error: null });
+    const adapter = createTelegramCampaignReplyClaimedAdapter({ rpc } as never);
+    const input = {
+      event_id: EVENT_ID,
+      claim_token: CLAIM,
+      organization_id: ORG_ID,
+      archive_id: ARCHIVE_ID,
+      channel_session_id: SESSION_ID,
+      message_id: MESSAGE_ROW_ID,
+      contact_id: CONTACT_ID,
+      conversation_id: CONVERSATION_ID,
+    };
+
+    await expect(adapter(input)).resolves.toBeUndefined();
+    expect(rpc).toHaveBeenCalledWith("fn_telegram_campaign_reply_claimed", {
+      p_event_id: EVENT_ID,
+      p_claim_token: CLAIM,
+      p_organization_id: ORG_ID,
+      p_archive_id: ARCHIVE_ID,
+      p_channel_session_id: SESSION_ID,
+      p_message_id: MESSAGE_ROW_ID,
+      p_contact_id: CONTACT_ID,
+      p_conversation_id: CONVERSATION_ID,
+    });
+
+    rpc.mockResolvedValueOnce({ data: { status: "unexpected" }, error: null });
+    await expect(adapter(input)).rejects.toThrow("telegram_campaign_reply_rpc_failed");
+    rpc.mockResolvedValueOnce({ data: null, error: { code: "40001" } });
+    await expect(adapter(input)).rejects.toThrow("telegram_campaign_reply_rpc_failed");
+  });
+
   it("não conclui mensagem comum enquanto o pós-entrada claim-aware está incompleto", async () => {
     const deps = dependencies();
     deps.rpc.mockResolvedValueOnce({
@@ -119,6 +153,19 @@ describe("handler claim-aware Telegram (inativo até fechar P05.1)", () => {
       p_display_name: "Ana",
     });
     expect(deps.rpc).toHaveBeenCalledTimes(3);
+    expect(deps.applyCampaignReplyClaimed).toHaveBeenCalledWith({
+      event_id: EVENT_ID,
+      claim_token: CLAIM,
+      organization_id: ORG_ID,
+      archive_id: ARCHIVE_ID,
+      channel_session_id: SESSION_ID,
+      message_id: MESSAGE_ROW_ID,
+      contact_id: CONTACT_ID,
+      conversation_id: CONVERSATION_ID,
+    });
+    expect(deps.applyFollowupClaimed.mock.invocationCallOrder[0]).toBeLessThan(
+      deps.applyCampaignReplyClaimed.mock.invocationCallOrder[0],
+    );
     expect(deps.applyFollowupClaimed).toHaveBeenCalledWith({
       event_id: EVENT_ID,
       claim_token: CLAIM,
@@ -170,6 +217,27 @@ describe("handler claim-aware Telegram (inativo até fechar P05.1)", () => {
       p_message_id: MESSAGE_ROW_ID,
       p_contact_id: CONTACT_ID,
       p_conversation_id: CONVERSATION_ID,
+    });
+  });
+
+  it("não confirma nem absorve o efeito quando a atribuição claim-aware falha", async () => {
+    const deps = dependencies();
+    deps.rpc.mockResolvedValueOnce({
+      data: {
+        status: "ingested",
+        message_id: MESSAGE_ROW_ID,
+        contact_id: CONTACT_ID,
+        conversation_id: CONVERSATION_ID,
+      },
+      error: null,
+    });
+    deps.rpc.mockResolvedValueOnce({ data: { status: "not_applicable" }, error: null });
+    deps.rpc.mockResolvedValueOnce({ data: { status: "no_match" }, error: null });
+    deps.applyCampaignReplyClaimed.mockRejectedValueOnce(new Error("database unavailable"));
+
+    expect(await createTelegramClaimHandler(deps).handle(event())).toMatchObject({
+      status: "error",
+      detail: "telegram_campaign_reply_rpc_failed",
     });
   });
 

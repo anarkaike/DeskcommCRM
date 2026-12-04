@@ -45,6 +45,8 @@ export interface TelegramClaimHandlerDependencies {
   isPersonalContact(input: { organizationId: string; contactId: string }): Promise<boolean>;
   /** Reage ao inbound pela lógica compartilhada, preservando a claim Telegram. */
   applyFollowupClaimed(input: TelegramClaimedFollowupInput): Promise<void>;
+  /** Registra a atribuição de campanha sob a mesma claim, sem chamar o consumer genérico. */
+  applyCampaignReplyClaimed(input: TelegramCampaignReplyClaim): Promise<void>;
   /** Planeja pelo fluxo canônico e grava o lead pela RPC Telegram cercada. */
   ensureLeadClaimed(input: {
     organizationId: string;
@@ -180,6 +182,17 @@ export interface TelegramClaimHandlerDependencies {
   ): Promise<RpcReply>;
 }
 
+export interface TelegramCampaignReplyClaim {
+  event_id: string;
+  claim_token: string;
+  organization_id: string;
+  archive_id: string;
+  channel_session_id: string;
+  message_id: string;
+  contact_id: string;
+  conversation_id: string;
+}
+
 /** Lê o arquivo durável pelo tenant, sessão, provider e estado de aceite. */
 export async function loadAcceptedTelegramArchive(
   admin: SupabaseClient,
@@ -246,6 +259,28 @@ function rpcOk(reply: RpcReply, statuses: readonly string[]): boolean {
   }
   const status = (reply.data as Record<string, unknown>).status;
   return typeof status === "string" && statuses.includes(status);
+}
+
+/** Adapter RPC para o owner compor sem abrir uma segunda claim/consumer. */
+export function createTelegramCampaignReplyClaimedAdapter(admin: SupabaseClient) {
+  return async (input: TelegramCampaignReplyClaim): Promise<void> => {
+    const { data, error } = await admin.rpc(
+      "fn_telegram_campaign_reply_claimed" as never,
+      {
+        p_event_id: input.event_id,
+        p_claim_token: input.claim_token,
+        p_organization_id: input.organization_id,
+        p_archive_id: input.archive_id,
+        p_channel_session_id: input.channel_session_id,
+        p_message_id: input.message_id,
+        p_contact_id: input.contact_id,
+        p_conversation_id: input.conversation_id,
+      } as never,
+    );
+    if (error || !rpcOk({ data, error }, ["applied", "replayed"])) {
+      throw new Error("telegram_campaign_reply_rpc_failed");
+    }
+  };
 }
 
 /** Cria o handler sem registrá-lo; a ativação depende de P05.1 completo. */
@@ -345,6 +380,28 @@ export function createTelegramClaimHandler(deps: TelegramClaimHandlerDependencie
         });
         if (!rpcOk(reply, ["ingested", "duplicate"])) return erro("telegram_ingest_rpc_failed");
 
+        const campanhaRespostaClaimed = async (
+          messageId: string,
+          contactId: string,
+          conversationId: string,
+        ): Promise<boolean> => {
+          try {
+            await deps.applyCampaignReplyClaimed({
+              event_id: event.id,
+              claim_token: claimToken,
+              organization_id: event.organization_id,
+              archive_id: archiveId,
+              channel_session_id: sessionId,
+              message_id: messageId,
+              contact_id: contactId,
+              conversation_id: conversationId,
+            });
+            return true;
+          } catch {
+            return false;
+          }
+        };
+
         if (ehPedidoDeOptOut(message.text)) {
           const result = reply.data as Record<string, unknown>;
           const messageId = result.message_id;
@@ -397,6 +454,9 @@ export function createTelegramClaimHandler(deps: TelegramClaimHandlerDependencie
             contactId,
             conversationId,
           });
+          if (!(await campanhaRespostaClaimed(messageId, contactId, conversationId))) {
+            return erro("telegram_campaign_reply_rpc_failed");
+          }
           return { consumer_key: "telegram-claimed-ingest", status: "ok" };
         } else if (classificarSemInteresse(message.text) === "adiamento") {
           const result = reply.data as Record<string, unknown>;
@@ -424,6 +484,9 @@ export function createTelegramClaimHandler(deps: TelegramClaimHandlerDependencie
             conversationId,
             text: message.text,
           });
+          if (!(await campanhaRespostaClaimed(messageId, contactId, conversationId))) {
+            return erro("telegram_campaign_reply_rpc_failed");
+          }
           return { consumer_key: "telegram-claimed-ingest", status: "ok" };
         } else {
           if (classificarSemInteresse(message.text) === "recusa") {
@@ -457,6 +520,9 @@ export function createTelegramClaimHandler(deps: TelegramClaimHandlerDependencie
               return erro("telegram_prospecting_refusal_rpc_failed");
             }
             if (refusal === "aplicada") {
+              if (!(await campanhaRespostaClaimed(messageId, contactId, conversationId))) {
+                return erro("telegram_campaign_reply_rpc_failed");
+              }
               return { consumer_key: "telegram-claimed-ingest", status: "ok" };
             }
             if (refusal !== "fora_do_escopo") {
@@ -499,6 +565,9 @@ export function createTelegramClaimHandler(deps: TelegramClaimHandlerDependencie
                 (satisfactionReply.data as Record<string, unknown>).status as string,
               )
             ) {
+              if (!(await campanhaRespostaClaimed(messageId, contactId, conversationId))) {
+                return erro("telegram_campaign_reply_rpc_failed");
+              }
               return { consumer_key: "telegram-claimed-ingest", status: "ok" };
             }
           }
@@ -526,7 +595,12 @@ export function createTelegramClaimHandler(deps: TelegramClaimHandlerDependencie
           } catch {
             return erro("telegram_personal_contact_lookup_failed");
           }
-          if (isPersonal) return { consumer_key: "telegram-claimed-ingest", status: "ok" };
+          if (isPersonal) {
+            if (!(await campanhaRespostaClaimed(messageId, contactId, conversationId))) {
+              return erro("telegram_campaign_reply_rpc_failed");
+            }
+            return { consumer_key: "telegram-claimed-ingest", status: "ok" };
+          }
 
           const originReply = await deps.rpc("fn_telegram_origin_claimed", {
             p_event_id: event.id,
@@ -551,6 +625,9 @@ export function createTelegramClaimHandler(deps: TelegramClaimHandlerDependencie
             return erro("telegram_origin_claimed_rpc_failed");
           }
           if ((originReply.data as Record<string, unknown>).status === "personal_contact") {
+            if (!(await campanhaRespostaClaimed(messageId, contactId, conversationId))) {
+              return erro("telegram_campaign_reply_rpc_failed");
+            }
             return { consumer_key: "telegram-claimed-ingest", status: "ok" };
           }
 
@@ -573,6 +650,9 @@ export function createTelegramClaimHandler(deps: TelegramClaimHandlerDependencie
           if (!lead.criado && lead.motivo === "erro")
             return erro("telegram_lead_entry_claimed_failed");
           if (!lead.criado && lead.motivo === "contato_pessoal") {
+            if (!(await campanhaRespostaClaimed(messageId, contactId, conversationId))) {
+              return erro("telegram_campaign_reply_rpc_failed");
+            }
             return { consumer_key: "telegram-claimed-ingest", status: "ok" };
           }
 
@@ -599,6 +679,9 @@ export function createTelegramClaimHandler(deps: TelegramClaimHandlerDependencie
             return erro("telegram_entry_campaign_rpc_failed");
           }
           if ((campaignReply.data as Record<string, unknown>).status === "personal_contact") {
+            if (!(await campanhaRespostaClaimed(messageId, contactId, conversationId))) {
+              return erro("telegram_campaign_reply_rpc_failed");
+            }
             return { consumer_key: "telegram-claimed-ingest", status: "ok" };
           }
 
@@ -617,6 +700,10 @@ export function createTelegramClaimHandler(deps: TelegramClaimHandlerDependencie
             });
           } catch {
             return erro("telegram_followup_reactivity_claimed_failed");
+          }
+
+          if (!(await campanhaRespostaClaimed(messageId, contactId, conversationId))) {
+            return erro("telegram_campaign_reply_rpc_failed");
           }
         }
 
