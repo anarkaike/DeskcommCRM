@@ -10,6 +10,7 @@ import type { EventHandler, EventRow, HandlerResult } from "@/lib/event-log/disp
 import { ehPedidoDeOptOut } from "@/lib/opt-out/deteccao";
 import { lerNotaDaResposta } from "@/lib/atendimento/satisfacao";
 import { lerPessoalDoContato } from "@/lib/contacts/contato-pessoal";
+import type { NascimentoDoLead } from "@/lib/leads/nascimento-do-lead";
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 import { classificarSemInteresse } from "@/lib/opt-out/sem-interesse";
@@ -41,6 +42,18 @@ export interface TelegramClaimHandlerDependencies {
   }): Promise<TelegramArchive | null>;
   /** Leitura tenant-scoped da marca que faz a mensagem encerrar no early-exit pessoal. */
   isPersonalContact(input: { organizationId: string; contactId: string }): Promise<boolean>;
+  /** Planeja pelo fluxo canônico e grava o lead pela RPC Telegram cercada. */
+  ensureLeadClaimed(input: {
+    organizationId: string;
+    contactId: string;
+    conversationId: string;
+    messageId: string;
+    displayName: string | null;
+    eventId: string;
+    claimToken: string;
+    archiveId: string;
+    channelSessionId: string;
+  }): Promise<NascimentoDoLead>;
   rpc(
     name: "fn_telegram_ingest_claimed",
     args: {
@@ -134,6 +147,32 @@ export interface TelegramClaimHandlerDependencies {
       p_contact_id: string;
       p_conversation_id: string;
       p_note: number;
+    },
+  ): Promise<RpcReply>;
+  rpc(
+    name: "fn_telegram_origin_claimed",
+    args: {
+      p_event_id: string;
+      p_claim_token: string;
+      p_organization_id: string;
+      p_archive_id: string;
+      p_channel_session_id: string;
+      p_contact_id: string;
+      p_conversation_id: string;
+      p_message_id: string;
+    },
+  ): Promise<RpcReply>;
+  rpc(
+    name: "fn_telegram_entry_campaign_claimed",
+    args: {
+      p_event_id: string;
+      p_claim_token: string;
+      p_organization_id: string;
+      p_archive_id: string;
+      p_channel_session_id: string;
+      p_message_id: string;
+      p_contact_id: string;
+      p_conversation_id: string;
     },
   ): Promise<RpcReply>;
 }
@@ -462,9 +501,18 @@ export function createTelegramClaimHandler(deps: TelegramClaimHandlerDependencie
           }
 
           const result = reply.data as Record<string, unknown>;
+          const messageId = result.message_id;
           const contactId = result.contact_id;
-          if (typeof contactId !== "string" || !UUID.test(contactId)) {
-            return erro("telegram_personal_contact_ingest_result_invalid");
+          const conversationId = result.conversation_id;
+          if (
+            typeof messageId !== "string" ||
+            !UUID.test(messageId) ||
+            typeof contactId !== "string" ||
+            !UUID.test(contactId) ||
+            typeof conversationId !== "string" ||
+            !UUID.test(conversationId)
+          ) {
+            return erro("telegram_post_entry_ingest_result_invalid");
           }
           let isPersonal: boolean;
           try {
@@ -476,6 +524,80 @@ export function createTelegramClaimHandler(deps: TelegramClaimHandlerDependencie
             return erro("telegram_personal_contact_lookup_failed");
           }
           if (isPersonal) return { consumer_key: "telegram-claimed-ingest", status: "ok" };
+
+          const originReply = await deps.rpc("fn_telegram_origin_claimed", {
+            p_event_id: event.id,
+            p_claim_token: claimToken,
+            p_organization_id: event.organization_id,
+            p_archive_id: archiveId,
+            p_channel_session_id: sessionId,
+            p_contact_id: contactId,
+            p_conversation_id: conversationId,
+            p_message_id: messageId,
+          });
+          if (
+            !rpcOk(originReply, [
+              "applied",
+              "not_applicable",
+              "already_attributed",
+              "not_first_inbound",
+              "ref_unmatched",
+              "personal_contact",
+            ])
+          ) {
+            return erro("telegram_origin_claimed_rpc_failed");
+          }
+          if ((originReply.data as Record<string, unknown>).status === "personal_contact") {
+            return { consumer_key: "telegram-claimed-ingest", status: "ok" };
+          }
+
+          let lead: NascimentoDoLead;
+          try {
+            lead = await deps.ensureLeadClaimed({
+              organizationId: event.organization_id,
+              contactId,
+              conversationId,
+              messageId,
+              displayName: message.displayName,
+              eventId: event.id,
+              claimToken,
+              archiveId,
+              channelSessionId: sessionId,
+            });
+          } catch {
+            return erro("telegram_lead_entry_claimed_failed");
+          }
+          if (!lead.criado && lead.motivo === "erro")
+            return erro("telegram_lead_entry_claimed_failed");
+          if (!lead.criado && lead.motivo === "contato_pessoal") {
+            return { consumer_key: "telegram-claimed-ingest", status: "ok" };
+          }
+
+          const campaignReply = await deps.rpc("fn_telegram_entry_campaign_claimed", {
+            p_event_id: event.id,
+            p_claim_token: claimToken,
+            p_organization_id: event.organization_id,
+            p_archive_id: archiveId,
+            p_channel_session_id: sessionId,
+            p_message_id: messageId,
+            p_contact_id: contactId,
+            p_conversation_id: conversationId,
+          });
+          if (
+            !rpcOk(campaignReply, [
+              "empty_text",
+              "gate_open",
+              "already_authorized",
+              "no_match",
+              "matched",
+              "personal_contact",
+            ])
+          ) {
+            return erro("telegram_entry_campaign_rpc_failed");
+          }
+          if ((campaignReply.data as Record<string, unknown>).status === "personal_contact") {
+            return { consumer_key: "telegram-claimed-ingest", status: "ok" };
+          }
         }
 
         // A mensagem já pode ter sido persistida pela RPC, mas os efeitos

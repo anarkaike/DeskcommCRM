@@ -100432,7 +100432,7 @@ create table if not exists public.telegram_origin_receipts (
   channel_session_id uuid not null references public.channel_sessions(id) on delete cascade,
   message_id uuid not null references public.messages(id) on delete cascade,
   contact_id uuid not null references public.contacts(id) on delete cascade,
-  outcome text not null check (outcome in ('applied', 'not_applicable', 'already_attributed', 'not_first_inbound', 'ref_unmatched')),
+  outcome text not null check (outcome in ('applied', 'not_applicable', 'already_attributed', 'not_first_inbound', 'ref_unmatched', 'personal_contact')),
   source_kind text check (source_kind in ('marker', 'ref', 'click_time')),
   click_ref_id uuid,
   reverted_contact_id uuid,
@@ -100470,6 +100470,7 @@ declare
   v_session_phone text;
   v_first_inbound_message uuid;
   v_contact_created_at timestamptz;
+  v_contact_is_personal boolean;
   v_contact_source text;
   v_contact_metadata jsonb;
   v_click_id uuid;
@@ -100598,6 +100599,41 @@ begin
     );
   end if;
 
+  -- Lock the contact before deciding whether this is the first inbound. This
+  -- makes the personal-contact check terminal for every inbound message and
+  -- serializes it with the lead-entry RPC, closing the race after the handler's
+  -- earlier read even when the conversation already has history.
+  select c.is_personal, c.created_at, c.source, c.source_metadata
+    into v_contact_is_personal, v_contact_created_at, v_contact_source, v_contact_metadata
+    from public.contacts c
+   where c.id = p_contact_id
+     and c.organization_id = p_organization_id
+   for update;
+  if not found then
+    raise exception 'telegram_origin_contact_mismatch' using errcode = '23503';
+  end if;
+
+  -- Personal contacts must not receive attribution metadata. Persist a terminal
+  -- receipt for every inbound so claim replay cannot retry the rejected effect.
+  if v_contact_is_personal is true then
+    insert into public.telegram_origin_receipts (
+      organization_id, event_id, archive_id, channel_session_id, message_id, contact_id,
+      outcome, source_kind, click_ref_id, reverted_contact_id, utm
+    ) values (
+      p_organization_id, p_event_id, p_archive_id, p_channel_session_id, p_message_id, p_contact_id,
+      'personal_contact', null, null, null, '{}'::jsonb
+    );
+
+    return jsonb_build_object(
+      'status', 'personal_contact',
+      'source_kind', null,
+      'click_ref_id', null,
+      'reverted_contact_id', null,
+      'utm', '{}'::jsonb,
+      'replayed', false
+    );
+  end if;
+
   -- Pick exactly one first inbound row. The id tie-break prevents equal
   -- sent_at/created_at values from letting two messages both claim first touch.
   select m.id into v_first_inbound_message
@@ -100610,16 +100646,6 @@ begin
   if v_first_inbound_message is distinct from p_message_id then
     v_outcome := 'not_first_inbound';
   else
-    select c.created_at, c.source, c.source_metadata
-      into v_contact_created_at, v_contact_source, v_contact_metadata
-      from public.contacts c
-     where c.id = p_contact_id
-       and c.organization_id = p_organization_id
-     for update;
-    if not found then
-      raise exception 'telegram_origin_contact_mismatch' using errcode = '23503';
-    end if;
-
     v_page_match := regexp_match(v_text, E'\\[dk1:([A-Za-z0-9_-]+)\\]');
     if v_page_match is not null and length(v_page_match[1]) > 3400 then
       v_page_match := null;

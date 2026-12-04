@@ -809,6 +809,75 @@ describe("Telegram P05.1: cada write core exige o claim vigente", () => {
     expect(settle(f, f.tokenB)).toBe("1");
   });
 
+  it("não grava atribuição quando o contato é marcado pessoal antes do lock de origem", () => {
+    const marker = Buffer.from(JSON.stringify({ utm_source: "site", utm_campaign: "pessoal" })).toString(
+      "base64url",
+    );
+    const f = fixture({ text: `Olá [dk1:${marker}]` });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    sql(`update public.contacts set is_personal=true
+      where id='${ingested.contact_id}' and organization_id='${f.organizationId}'`);
+    const before = sql(`select json_build_object(
+      'source', source, 'source_metadata', source_metadata, 'tags', tags
+    )::text from public.contacts
+      where id='${ingested.contact_id}' and organization_id='${f.organizationId}'`);
+
+    expect(
+      JSON.parse(
+        applyPageOrigin(f, f.tokenA, ingested.message_id, ingested.contact_id, ingested.conversation_id),
+      ),
+    ).toMatchObject({ status: "personal_contact", replayed: false });
+    expect(
+      sql(`select json_build_object(
+        'source', source, 'source_metadata', source_metadata, 'tags', tags
+      )::text from public.contacts
+        where id='${ingested.contact_id}' and organization_id='${f.organizationId}'`),
+    ).toBe(before);
+    expect(
+      sql(`select count(*) from public.telegram_origin_receipts
+        where organization_id='${f.organizationId}' and event_id='${f.eventId}'
+          and outcome='personal_contact'`),
+    ).toBe("1");
+  });
+
+  it("encerra contato pessoal sob lock mesmo quando já há inbound anterior", () => {
+    const marker = Buffer.from(JSON.stringify({ utm_source: "site", utm_campaign: "pessoal" })).toString(
+      "base64url",
+    );
+    const f = fixture({ text: `Olá [dk1:${marker}]` });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    sql(`insert into public.messages (
+      id, organization_id, conversation_id, contact_id, channel_session_id, external_id,
+      direction, sent_via, status, type, body, metadata, sent_at
+    ) select '00000000-0000-0000-0000-000000000002', organization_id, conversation_id, contact_id,
+      channel_session_id, external_id || ':earlier', direction, sent_via, status, type,
+      'mensagem anterior', metadata, sent_at - interval '1 second'
+      from public.messages where id='${ingested.message_id}' and organization_id='${f.organizationId}'`);
+    sql(`update public.contacts set is_personal=true
+      where id='${ingested.contact_id}' and organization_id='${f.organizationId}'`);
+    const before = sql(`select json_build_object(
+      'source', source, 'source_metadata', source_metadata, 'tags', tags
+    )::text from public.contacts
+      where id='${ingested.contact_id}' and organization_id='${f.organizationId}'`);
+
+    expect(
+      JSON.parse(
+        applyPageOrigin(f, f.tokenA, ingested.message_id, ingested.contact_id, ingested.conversation_id),
+      ),
+    ).toMatchObject({ status: "personal_contact", replayed: false });
+    expect(
+      sql(`select json_build_object(
+        'source', source, 'source_metadata', source_metadata, 'tags', tags
+      )::text from public.contacts
+        where id='${ingested.contact_id}' and organization_id='${f.organizationId}'`),
+    ).toBe(before);
+    expect(
+      sql(`select count(*) from public.telegram_origin_receipts
+        where organization_id='${f.organizationId}' and event_id='${f.eventId}'
+          and outcome='personal_contact'`),
+    ).toBe("1");
+  });
+
   it("transfere ref e reverte a inferência do contato e dos leads na mesma claim", () => {
     const ref = "K7M2P9";
     const f = fixture({ text: `Olá [ref:${ref}]` });

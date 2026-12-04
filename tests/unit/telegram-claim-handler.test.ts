@@ -65,6 +65,7 @@ function dependencies() {
   return {
     loadAcceptedArchive: vi.fn().mockResolvedValue(acceptedArchive()),
     isPersonalContact: vi.fn().mockResolvedValue(false),
+    ensureLeadClaimed: vi.fn().mockResolvedValue({ criado: false, motivo: "ja_existe" as const }),
     rpc: vi.fn().mockResolvedValue({
       data: {
         status: "ingested",
@@ -92,6 +93,8 @@ describe("handler claim-aware Telegram (inativo até fechar P05.1)", () => {
       },
       error: null,
     });
+    deps.rpc.mockResolvedValueOnce({ data: { status: "not_applicable" }, error: null });
+    deps.rpc.mockResolvedValueOnce({ data: { status: "no_match" }, error: null });
     const handler = createTelegramClaimHandler(deps);
 
     const result = await handler.handle(event());
@@ -114,7 +117,123 @@ describe("handler claim-aware Telegram (inativo até fechar P05.1)", () => {
       p_sent_at: new Date(1_767_000_000 * 1000).toISOString(),
       p_display_name: "Ana",
     });
-    expect(deps.rpc).toHaveBeenCalledTimes(1);
+    expect(deps.rpc).toHaveBeenCalledTimes(3);
+    expect(deps.rpc).toHaveBeenNthCalledWith(2, "fn_telegram_origin_claimed", {
+      p_event_id: EVENT_ID,
+      p_claim_token: CLAIM,
+      p_organization_id: ORG_ID,
+      p_archive_id: ARCHIVE_ID,
+      p_channel_session_id: SESSION_ID,
+      p_contact_id: CONTACT_ID,
+      p_conversation_id: CONVERSATION_ID,
+      p_message_id: MESSAGE_ROW_ID,
+    });
+    expect(deps.ensureLeadClaimed).toHaveBeenCalledWith({
+      organizationId: ORG_ID,
+      contactId: CONTACT_ID,
+      conversationId: CONVERSATION_ID,
+      messageId: MESSAGE_ROW_ID,
+      displayName: "Ana",
+      eventId: EVENT_ID,
+      claimToken: CLAIM,
+      archiveId: ARCHIVE_ID,
+      channelSessionId: SESSION_ID,
+    });
+    expect(deps.rpc.mock.invocationCallOrder[1]).toBeLessThan(
+      deps.ensureLeadClaimed.mock.invocationCallOrder[0],
+    );
+    expect(deps.ensureLeadClaimed.mock.invocationCallOrder[0]).toBeLessThan(
+      deps.rpc.mock.invocationCallOrder[2],
+    );
+    expect(deps.rpc).toHaveBeenNthCalledWith(3, "fn_telegram_entry_campaign_claimed", {
+      p_event_id: EVENT_ID,
+      p_claim_token: CLAIM,
+      p_organization_id: ORG_ID,
+      p_archive_id: ARCHIVE_ID,
+      p_channel_session_id: SESSION_ID,
+      p_message_id: MESSAGE_ROW_ID,
+      p_contact_id: CONTACT_ID,
+      p_conversation_id: CONVERSATION_ID,
+    });
+  });
+
+  it("não chama o lead se a origem perder o claim", async () => {
+    const deps = dependencies();
+    deps.rpc.mockResolvedValueOnce({
+      data: {
+        status: "ingested",
+        message_id: MESSAGE_ROW_ID,
+        contact_id: CONTACT_ID,
+        conversation_id: CONVERSATION_ID,
+      },
+      error: null,
+    });
+    deps.rpc.mockResolvedValueOnce({ data: null, error: { code: "40001" } });
+
+    expect(await createTelegramClaimHandler(deps).handle(event())).toMatchObject({
+      status: "error",
+      detail: "telegram_origin_claimed_rpc_failed",
+    });
+    expect(deps.ensureLeadClaimed).not.toHaveBeenCalled();
+  });
+
+  it("não chama campanha se o RPC de lead reclamar perda de claim", async () => {
+    const deps = dependencies();
+    deps.rpc.mockResolvedValueOnce({
+      data: {
+        status: "ingested",
+        message_id: MESSAGE_ROW_ID,
+        contact_id: CONTACT_ID,
+        conversation_id: CONVERSATION_ID,
+      },
+      error: null,
+    });
+    deps.rpc.mockResolvedValueOnce({ data: { status: "not_applicable" }, error: null });
+    deps.ensureLeadClaimed.mockResolvedValueOnce({ criado: false, motivo: "erro" });
+
+    expect(await createTelegramClaimHandler(deps).handle(event())).toMatchObject({
+      status: "error",
+      detail: "telegram_lead_entry_claimed_failed",
+    });
+    expect(deps.rpc).toHaveBeenCalledTimes(2);
+  });
+
+  it("não confirma a entrada se a campanha perder o claim após a origem e o lead", async () => {
+    const deps = dependencies();
+    deps.rpc.mockResolvedValueOnce({
+      data: {
+        status: "ingested",
+        message_id: MESSAGE_ROW_ID,
+        contact_id: CONTACT_ID,
+        conversation_id: CONVERSATION_ID,
+      },
+      error: null,
+    });
+    deps.rpc.mockResolvedValueOnce({ data: { status: "not_applicable" }, error: null });
+    deps.rpc.mockResolvedValueOnce({ data: null, error: { code: "40001" } });
+
+    expect(await createTelegramClaimHandler(deps).handle(event())).toMatchObject({
+      status: "error",
+      detail: "telegram_entry_campaign_rpc_failed",
+    });
+    expect(deps.ensureLeadClaimed).toHaveBeenCalledTimes(1);
+  });
+
+  it("encerra no lock de origem se o contato foi marcado pessoal após a leitura inicial", async () => {
+    const deps = dependencies();
+    deps.rpc.mockResolvedValueOnce({
+      data: {
+        status: "ingested",
+        message_id: MESSAGE_ROW_ID,
+        contact_id: CONTACT_ID,
+        conversation_id: CONVERSATION_ID,
+      },
+      error: null,
+    });
+    deps.rpc.mockResolvedValueOnce({ data: { status: "personal_contact" }, error: null });
+
+    expect(await createTelegramClaimHandler(deps).handle(event())).toMatchObject({ status: "ok" });
+    expect(deps.ensureLeadClaimed).not.toHaveBeenCalled();
   });
 
   it("encerra no early-exit quando o contato está marcado como pessoal", async () => {
