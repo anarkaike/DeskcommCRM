@@ -75,7 +75,7 @@ describe("Telegram claim fenced satisfaction migration", () => {
     expect(baseline).toContain(marker);
     const start = baseline.indexOf(marker);
     const end = baseline.indexOf(
-      "-- ---- Recusa de prospecção Telegram (migration 9738) ----",
+      "-- ---- Recusa de prospecção Telegram (migration 9739) ----",
       start,
     );
     expect(

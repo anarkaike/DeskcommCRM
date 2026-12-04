@@ -99803,7 +99803,7 @@ comment on function public.fn_telegram_satisfaction_claimed(uuid, uuid, uuid, uu
 
 notify pgrst, 'reload schema';
 
--- ---- Recusa de prospecção Telegram (migration 9738) ----
+-- ---- Recusa de prospecção Telegram (migration 9739) ----
 create table if not exists public.telegram_prospecting_refusals (
   organization_id uuid not null,
   event_id uuid not null,

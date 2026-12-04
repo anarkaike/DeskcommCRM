@@ -19,7 +19,7 @@ const optOutLeadMigration = existsSync(optOutLeadMigrationPath)
   ? readFileSync(optOutLeadMigrationPath, "utf8")
   : "";
 const prospectingRefusalMigrationPath =
-  "supabase/migrations/20261204140000_9738_telegram_claim_fenced_prospecting_refusal.sql";
+  "supabase/migrations/20261204143900_9739_telegram_claim_fenced_prospecting_refusal.sql";
 const prospectingRefusalMigration = existsSync(prospectingRefusalMigrationPath)
   ? readFileSync(prospectingRefusalMigrationPath, "utf8")
   : "";
@@ -284,8 +284,8 @@ describe("Telegram ingestion fenced by the event claim", () => {
     expect(baseline.slice(start, end).trim()).toBe(expectedSql);
   });
 
-  it("espelha 9738 sem wrappers, exige marcador string e publica o schema", () => {
-    const marker = "-- ---- Recusa de prospecção Telegram (migration 9738) ----";
+  it("espelha 9739 sem wrappers, exige marcador string e publica o schema", () => {
+    const marker = "-- ---- Recusa de prospecção Telegram (migration 9739) ----";
     const start = baseline.indexOf(marker);
     const end = baseline.indexOf("-- ---- VARREDURA anon:", start);
     expect(start).toBeGreaterThanOrEqual(0);
