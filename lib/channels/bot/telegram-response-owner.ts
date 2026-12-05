@@ -13,6 +13,10 @@ import { lerPassoPreparadoDoMenu, type PreparacaoDoMenu } from "@/lib/atendiment
 import type { PassoDoMenu } from "@/lib/atendimento/menu/decisao";
 import type { MatchReplyTelegramEvaluatedBatch } from "@/lib/followup/telegram-match-reply-loader";
 import {
+  DEFAULT_TELEGRAM_FOLLOWUP_RESPONSE_POLICY,
+  type VersionedTelegramFollowupResponsePolicy,
+} from "@/lib/followup/telegram-response-policy";
+import {
   prepararMaterializacaoDoFollowup,
   type MaterializacaoDoFollowup,
 } from "@/lib/followup/materializacao";
@@ -47,12 +51,15 @@ export type TelegramResponseOwner =
   | { kind: "none"; reason: string }
   | { kind: "human"; reason: string }
   | { kind: "followup_batch"; enrollment_ids: string[] }
+  | { kind: "followup_clarification"; candidate_enrollment_ids: string[] }
   | { kind: "menu"; step: Exclude<PassoDoMenu["kind"], "fora_do_menu" | "reentrega"> }
   | { kind: "agent_engine" };
 
 export interface TelegramResponseOwnerPlan {
   scope: TelegramInboundIdentityEnvelope;
   owner: TelegramResponseOwner;
+  /** Preferência versionada capturada junto com a decisão candidata. */
+  followup_reply: VersionedTelegramFollowupResponsePolicy;
   /** Snapshot separado e congelado para o aplicador fenced em lote. */
   followups: MatchReplyTelegramEvaluatedBatch;
 }
@@ -81,6 +88,8 @@ export interface TelegramResponseOwnerInput {
     decision: DecisaoDaConversa;
   };
   followups: MatchReplyTelegramEvaluatedBatch;
+  /** Preferência lida para a mesma organização, antes da composição read-only. */
+  followup_reply?: VersionedTelegramFollowupResponsePolicy;
 }
 
 function validarEscopo(input: TelegramResponseOwnerInput): void {
@@ -233,6 +242,39 @@ function idsDeFollowupQuePodeFalar(
     .sort();
 }
 
+function selecionarFollowupsPorPolitica(input: {
+  policy: VersionedTelegramFollowupResponsePolicy;
+  eligibleIds: string[];
+  followups: MatchReplyTelegramEvaluatedBatch;
+}): TelegramResponseOwner {
+  const ids = [...input.eligibleIds].sort();
+  if (ids.length === 0) return { kind: "none", reason: "no_matching_followup" };
+  if (input.policy.policy === "all_recognized") {
+    return { kind: "followup_batch", enrollment_ids: ids };
+  }
+  if (input.policy.policy === "clarify_ambiguous") {
+    return ids.length === 1
+      ? { kind: "followup_batch", enrollment_ids: ids }
+      : { kind: "followup_clarification", candidate_enrollment_ids: ids };
+  }
+
+  // A política ordena apenas inscrições que esta mensagem efetivamente fez
+  // avançar. Outras inscrições em espera, mas não correspondidas, continuam
+  // intactas para mensagens futuras; não podem capturar uma resposta alheia.
+  const enrollmentById = new Map(input.followups.enrollments.map((row) => [row.id, row]));
+  const ordered = ids
+    .map((id) => ({ id, startedAt: enrollmentById.get(id)?.started_at }))
+    .sort((a, b) => {
+      const aTime = Date.parse(a.startedAt ?? "");
+      const bTime = Date.parse(b.startedAt ?? "");
+      if (!Number.isFinite(aTime) || !Number.isFinite(bTime)) {
+        throw new Error("telegram_response_owner_followup_order_invalid");
+      }
+      return aTime - bTime || a.id.localeCompare(b.id);
+    });
+  return { kind: "followup_batch", enrollment_ids: [ordered[0]!.id] };
+}
+
 function passoDoMenuEProprietario(
   passo: PassoDoMenu,
 ): passo is Extract<
@@ -256,6 +298,7 @@ export function comporOwnerDaEntradaTelegram(
 
   const menuStep = passoDaPreparacaoDoMenu(input);
   const aiDecision = input.ai_eligibility.decision;
+  const followupReply = input.followup_reply ?? DEFAULT_TELEGRAM_FOLLOWUP_RESPONSE_POLICY;
   let owner: TelegramResponseOwner;
   // Mantém os terminais comuns antes dos efeitos da conversa e segue a ordem
   // de pos-entrada: follow-up antes de menu/IA; o gate humano só veta menu/IA.
@@ -266,11 +309,16 @@ export function comporOwnerDaEntradaTelegram(
     owner = { kind: "none", reason: aiDecision.motivo };
   } else {
     const followupEnrollmentIds = idsDeFollowupQuePodeFalar(input.followups.evaluations);
-    if (followupEnrollmentIds.length > 0) {
-      // A unidade de ownership é o subsistema de follow-up. Preservamos TODOS
-      // os enrollments elegíveis, inclusive os de contatos gêmeos; o consumidor
-      // em lote decide seus efeitos sob fencing, sem selecionar o primeiro aqui.
-      owner = { kind: "followup_batch", enrollment_ids: followupEnrollmentIds };
+    const followupOwner = selecionarFollowupsPorPolitica({
+      policy: followupReply,
+      eligibleIds: followupEnrollmentIds,
+      followups: input.followups,
+    });
+    if (
+      followupOwner.kind === "followup_batch" ||
+      followupOwner.kind === "followup_clarification"
+    ) {
+      owner = followupOwner;
     } else if (aiDecision.motivo === "conversa_de_humano") {
       owner = { kind: "human", reason: "conversation_has_human_owner" };
     } else if (menuStep && passoDoMenuEProprietario(menuStep)) {
@@ -289,6 +337,7 @@ export function comporOwnerDaEntradaTelegram(
   const snapshot = {
     scope: input.scope,
     owner,
+    followup_reply: followupReply,
     followups: input.followups,
   } as TelegramResponseOwnerPlan;
   const plan = clonarEcongelarProfundamente(snapshot);
@@ -319,7 +368,7 @@ export function prepararPassosFollowupDaEntradaTelegram(
   if (ids.length === 0 || new Set(ids).size !== ids.length) {
     throw new Error("telegram_response_owner_followup_batch_invalid");
   }
-  const expectedIds = trustedPlan.followups.evaluations
+  const eligibleIds = trustedPlan.followups.evaluations
     .filter(
       (item) =>
         item.evaluation.eligible &&
@@ -328,7 +377,16 @@ export function prepararPassosFollowupDaEntradaTelegram(
     )
     .map((item) => item.enrollment_id)
     .sort();
-  if (ids.length !== expectedIds.length || ids.some((id, index) => id !== expectedIds[index])) {
+  const exactExpectedIds = selecionarFollowupsPorPolitica({
+    policy: trustedPlan.followup_reply,
+    eligibleIds,
+    followups: trustedPlan.followups,
+  });
+  if (
+    exactExpectedIds.kind !== "followup_batch" ||
+    ids.length !== exactExpectedIds.enrollment_ids.length ||
+    ids.some((id, index) => id !== exactExpectedIds.enrollment_ids[index])
+  ) {
     throw new Error("telegram_response_owner_followup_batch_incomplete");
   }
   const candidateById = new Map(

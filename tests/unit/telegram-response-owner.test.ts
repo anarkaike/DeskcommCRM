@@ -4,6 +4,7 @@ import type { DecisaoDaConversa } from "@/lib/ai/elegibilidade/gate";
 import { prepararAtendimentoDoMenu, type PreparacaoDoMenu } from "@/lib/atendimento/menu/atender";
 import { CHAVE_NO_SETTINGS } from "@/lib/atendimento/menu/modelo";
 import type { MatchReplyTelegramEvaluatedBatch } from "@/lib/followup/telegram-match-reply-loader";
+import { DEFAULT_TELEGRAM_FOLLOWUP_RESPONSE_POLICY } from "@/lib/followup/telegram-response-policy";
 import {
   comporOwnerDaEntradaTelegram,
   prepararPassosFollowupDaEntradaTelegram,
@@ -51,11 +52,12 @@ function decisao(overrides: Partial<DecisaoDaConversa> = {}): DecisaoDaConversa 
 function batch(
   rows: Array<{ id: string; contactId: string; evaluation: Record<string, unknown> }>,
 ): MatchReplyTelegramEvaluatedBatch {
-  const enrollments = rows.map(({ id, contactId }) => ({
+  const enrollments = rows.map(({ id, contactId }, index) => ({
     id,
     organization_id: IDS.organization,
     contact_id: contactId,
     status: "waiting_reply",
+    started_at: new Date(Date.parse("2026-12-05T12:00:00.000Z") + index * 1000).toISOString(),
     current_node_id: "node-1",
   }));
   return {
@@ -100,6 +102,7 @@ function entrada(overrides: Record<string, unknown> = {}) {
       decision: aiPermitida,
     },
     followups: batch([]),
+    followup_reply: DEFAULT_TELEGRAM_FOLLOWUP_RESPONSE_POLICY,
     ...overrides,
   } as never;
 }
@@ -164,7 +167,7 @@ function avaliacaoTurn(id: string) {
 }
 
 describe("comporOwnerDaEntradaTelegram", () => {
-  it("mantém todos os match_reply que podem avançar sob um único owner follow-up", () => {
+  it("mantém todos os match_reply elegíveis quando a política pede todos", () => {
     const followups = batch([
       { id: "enrollment-a", contactId: IDS.contact, evaluation: avaliacaoTurn("a") },
       { id: "enrollment-b", contactId: IDS.twin, evaluation: avaliacaoTurn("b") },
@@ -174,7 +177,9 @@ describe("comporOwnerDaEntradaTelegram", () => {
         evaluation: { eligible: false, match_reply: "no_turn", reason: "message_before_wait" },
       },
     ]);
-    const result = comporOwnerDaEntradaTelegram(entrada({ followups }));
+    const result = comporOwnerDaEntradaTelegram(
+      entrada({ followups, followup_reply: { policy: "all_recognized", version: 3 } }),
+    );
     expect(result).toMatchObject({
       owner: { kind: "followup_batch", enrollment_ids: ["enrollment-a", "enrollment-b"] },
       followups,
@@ -212,14 +217,19 @@ describe("comporOwnerDaEntradaTelegram", () => {
       ];
     }
 
-    const plan = comporOwnerDaEntradaTelegram(entrada({ followups }));
+    const plan = comporOwnerDaEntradaTelegram(
+      entrada({ followups, followup_reply: { policy: "all_recognized", version: 3 } }),
+    );
     expect(Object.isFrozen(plan.followups.evaluations)).toBe(true);
     expect(() => plan.followups.evaluations.pop()).toThrow();
     if (plan.owner.kind !== "followup_batch") throw new Error("expected_followup_batch");
-    expect(() => plan.owner.enrollment_ids.pop()).toThrow();
-    plan.followups.evaluations[0]!.evaluation.result.next_eval_at.setTime(
-      Date.parse("2030-01-01T00:00:00.000Z"),
-    );
+    const selectedEnrollmentIds = plan.owner.enrollment_ids;
+    expect(() => selectedEnrollmentIds.pop()).toThrow();
+    const evaluation = plan.followups.evaluations[0]!.evaluation;
+    if (!evaluation.eligible || evaluation.result.kind !== "advance") {
+      throw new Error("expected_eligible_advance");
+    }
+    evaluation.result.next_eval_at.setTime(Date.parse("2030-01-01T00:00:00.000Z"));
     const steps = prepararPassosFollowupDaEntradaTelegram(plan, "2026-12-05T13:00:00.000Z");
 
     expect(steps.map((step) => step.enrollment_id)).toEqual(["enrollment-a", "enrollment-b"]);
@@ -237,6 +247,46 @@ describe("comporOwnerDaEntradaTelegram", () => {
       },
     });
     expect(steps[1]?.revision).toBe(4);
+  });
+
+  it("pede esclarecimento sem avançar quando a política padrão encontra várias candidatas", () => {
+    const followups = batch([
+      { id: "enrollment-a", contactId: IDS.contact, evaluation: avaliacaoTurn("a") },
+      { id: "enrollment-b", contactId: IDS.twin, evaluation: avaliacaoTurn("b") },
+    ]);
+    const plan = comporOwnerDaEntradaTelegram(entrada({ followups }));
+    expect(plan.owner).toEqual({
+      kind: "followup_clarification",
+      candidate_enrollment_ids: ["enrollment-a", "enrollment-b"],
+    });
+    expect(prepararPassosFollowupDaEntradaTelegram(plan, "2026-12-05T13:00:00.000Z")).toEqual([]);
+  });
+
+  it("na política de um por vez escolhe a inscrição mais antiga com desempate estável", () => {
+    const followups = batch([
+      { id: "enrollment-b", contactId: IDS.twin, evaluation: avaliacaoTurn("b") },
+      { id: "enrollment-a", contactId: IDS.contact, evaluation: avaliacaoTurn("a") },
+    ]);
+    for (const [index, candidate] of followups.candidates.entries()) {
+      Object.assign(candidate.enrollment, { revision: index + 1, steps_taken: 0 });
+      Object.assign(candidate.node, { config: {} });
+      Object.assign(candidate, { events: [] });
+    }
+    const plan = comporOwnerDaEntradaTelegram(
+      entrada({ followups, followup_reply: { policy: "one_at_a_time", version: 2 } }),
+    );
+    expect(plan.owner).toEqual({ kind: "followup_batch", enrollment_ids: ["enrollment-b"] });
+    expect(prepararPassosFollowupDaEntradaTelegram(plan, "2026-12-05T13:00:00.000Z")).toHaveLength(
+      1,
+    );
+  });
+
+  it("não exige esclarecimento quando só uma enrollment corresponde", () => {
+    const followups = batch([
+      { id: "enrollment-a", contactId: IDS.contact, evaluation: avaliacaoTurn("a") },
+    ]);
+    const plan = comporOwnerDaEntradaTelegram(entrada({ followups }));
+    expect(plan.owner).toEqual({ kind: "followup_batch", enrollment_ids: ["enrollment-a"] });
   });
 
   it("falha fechado se faltar revision para o CAS futuro", () => {
