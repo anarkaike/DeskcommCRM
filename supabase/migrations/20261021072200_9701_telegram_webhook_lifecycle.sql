@@ -25,4 +25,3 @@ comment on column public.telegram_bot_connections.webhook_path_token is
   'Segredo aleatório de URL para resolver webhook do bot; nunca retornado na API autenticada.';
 comment on column public.telegram_bot_connections.webhook_secret_encrypted is
   'secret_token do header X-Telegram-Bot-Api-Secret-Token cifrado com fn_encrypt_oauth.';
-

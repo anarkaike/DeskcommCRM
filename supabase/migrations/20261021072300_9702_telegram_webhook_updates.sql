@@ -32,4 +32,3 @@ revoke all on public.telegram_webhook_updates from public, anon, authenticated;
 grant select, insert, update, delete on public.telegram_webhook_updates to service_role;
 comment on table public.telegram_webhook_updates is
   'Fila durável e idempotente dos updates aceitos pelo webhook Telegram. Payload tem dados pessoais e só é acessível via service_role; consumidores devem apagar/reter conforme política LGPD.';
-
