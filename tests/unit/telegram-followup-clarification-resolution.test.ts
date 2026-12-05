@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 
-import { resolverClarificacaoTelegram } from "@/lib/followup/telegram-clarification-resolution";
+import {
+  criarPlanoResolucaoClarificacaoTelegram,
+  resolverClarificacaoTelegram,
+} from "@/lib/followup/telegram-clarification-resolution";
 
 const candidates = [
   "a3a136c8-70e7-4649-b1e5-4497a9b4ab3a",
@@ -20,6 +23,20 @@ function pending(overrides: Record<string, unknown> = {}) {
 }
 
 const now = new Date("2026-12-05T12:00:00.000Z");
+const sourceMessageId = "10a136c8-70e7-4649-b1e5-4497a9b4ab3a";
+const resolutionMessageId = "20a136c8-70e7-4649-b1e5-4497a9b4ab3a";
+
+function resolutionPending(overrides: Record<string, unknown> = {}) {
+  return pending({
+    id: "30a136c8-70e7-4649-b1e5-4497a9b4ab3a",
+    organization_id: "40a136c8-70e7-4649-b1e5-4497a9b4ab3a",
+    conversation_id: "50a136c8-70e7-4649-b1e5-4497a9b4ab3a",
+    channel_session_id: "60a136c8-70e7-4649-b1e5-4497a9b4ab3a",
+    contact_id: "70a136c8-70e7-4649-b1e5-4497a9b4ab3a",
+    source_message_id: sourceMessageId,
+    ...overrides,
+  });
+}
 
 describe("resolverClarificacaoTelegram", () => {
   it("aceita seleção explícita de um, alguns ou todos apenas dentro do snapshot", () => {
@@ -99,5 +116,88 @@ describe("resolverClarificacaoTelegram", () => {
         now,
       }),
     ).toEqual({ kind: "stale", reason: "expired" });
+  });
+
+  it("mantém M1 como origem dos efeitos e M2 apenas como recibo da seleção", () => {
+    expect(
+      criarPlanoResolucaoClarificacaoTelegram({
+        pending: resolutionPending(),
+        current: {
+          organization_id: "40a136c8-70e7-4649-b1e5-4497a9b4ab3a",
+          conversation_id: "50a136c8-70e7-4649-b1e5-4497a9b4ab3a",
+          channel_session_id: "60a136c8-70e7-4649-b1e5-4497a9b4ab3a",
+          contact_id: "70a136c8-70e7-4649-b1e5-4497a9b4ab3a",
+          resolution_message_id: resolutionMessageId,
+        },
+        interpretation: { kind: "explicit_selection", enrollment_ids: [candidates[1]] },
+        now,
+      }),
+    ).toEqual({
+      kind: "ready",
+      clarification_id: "30a136c8-70e7-4649-b1e5-4497a9b4ab3a",
+      organization_id: "40a136c8-70e7-4649-b1e5-4497a9b4ab3a",
+      conversation_id: "50a136c8-70e7-4649-b1e5-4497a9b4ab3a",
+      channel_session_id: "60a136c8-70e7-4649-b1e5-4497a9b4ab3a",
+      contact_id: "70a136c8-70e7-4649-b1e5-4497a9b4ab3a",
+      source_message_id: sourceMessageId,
+      resolution_message_id: resolutionMessageId,
+      enrollment_ids: [candidates[1]],
+      response_resolution: "clarification_answer",
+      policy_version: 7,
+    });
+  });
+
+  it("recusa escopo cruzado e reuso de M1 como resposta da pergunta", () => {
+    const base = {
+      pending: resolutionPending(),
+      current: {
+        organization_id: "40a136c8-70e7-4649-b1e5-4497a9b4ab3a",
+        conversation_id: "50a136c8-70e7-4649-b1e5-4497a9b4ab3a",
+        channel_session_id: "60a136c8-70e7-4649-b1e5-4497a9b4ab3a",
+        contact_id: "70a136c8-70e7-4649-b1e5-4497a9b4ab3a",
+        resolution_message_id: resolutionMessageId,
+      },
+      interpretation: { kind: "explicit_selection", enrollment_ids: [candidates[0]] },
+      now,
+    };
+    expect(
+      criarPlanoResolucaoClarificacaoTelegram({
+        ...base,
+        current: { ...base.current, organization_id: "80a136c8-70e7-4649-b1e5-4497a9b4ab3a" },
+      }),
+    ).toEqual({ kind: "not_ready", reason: "scope_mismatch" });
+    expect(
+      criarPlanoResolucaoClarificacaoTelegram({
+        ...base,
+        current: { ...base.current, resolution_message_id: sourceMessageId },
+      }),
+    ).toEqual({ kind: "not_ready", reason: "same_message" });
+  });
+
+  it("representa cancelamento como decisão explícita M2 sem avançar follow-ups", () => {
+    const result = criarPlanoResolucaoClarificacaoTelegram({
+      pending: resolutionPending(),
+      current: {
+        organization_id: "40a136c8-70e7-4649-b1e5-4497a9b4ab3a",
+        conversation_id: "50a136c8-70e7-4649-b1e5-4497a9b4ab3a",
+        channel_session_id: "60a136c8-70e7-4649-b1e5-4497a9b4ab3a",
+        contact_id: "70a136c8-70e7-4649-b1e5-4497a9b4ab3a",
+        resolution_message_id: resolutionMessageId,
+      },
+      interpretation: { kind: "cancel" },
+      now,
+    });
+
+    expect(result).toEqual({
+      kind: "cancelled",
+      clarification_id: "30a136c8-70e7-4649-b1e5-4497a9b4ab3a",
+      organization_id: "40a136c8-70e7-4649-b1e5-4497a9b4ab3a",
+      conversation_id: "50a136c8-70e7-4649-b1e5-4497a9b4ab3a",
+      channel_session_id: "60a136c8-70e7-4649-b1e5-4497a9b4ab3a",
+      contact_id: "70a136c8-70e7-4649-b1e5-4497a9b4ab3a",
+      source_message_id: sourceMessageId,
+      resolution_message_id: resolutionMessageId,
+      policy_version: 7,
+    });
   });
 });

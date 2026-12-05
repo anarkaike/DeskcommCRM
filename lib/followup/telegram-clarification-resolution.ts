@@ -27,12 +27,58 @@ export type TelegramFollowupClarificationResolution =
   | { kind: "stale"; reason: "not_pending" | "expired" };
 
 export interface PendingTelegramFollowupClarification {
+  id?: string;
+  organization_id?: string;
+  conversation_id?: string;
+  channel_session_id?: string;
+  contact_id?: string;
+  source_message_id?: string;
   status: string;
   response_policy: TelegramFollowupResponsePolicy;
   policy_version: number;
   candidate_enrollment_ids: readonly string[];
   expires_at: string;
 }
+
+export interface TelegramClarificationResolutionScope {
+  organization_id: string;
+  conversation_id: string;
+  channel_session_id: string;
+  contact_id: string;
+  resolution_message_id: string;
+}
+
+export type TelegramClarificationResolutionPlan =
+  | {
+      kind: "ready";
+      clarification_id: string;
+      organization_id: string;
+      conversation_id: string;
+      channel_session_id: string;
+      contact_id: string;
+      /** M1: texto/horário original que o avaliador match_reply e save_to devem usar. */
+      source_message_id: string;
+      /** M2: inbound atual, usado somente como recibo da seleção/cancelamento. */
+      resolution_message_id: string;
+      enrollment_ids: string[];
+      response_resolution: "clarification_answer";
+      policy_version: number;
+    }
+  | {
+      kind: "cancelled";
+      clarification_id: string;
+      organization_id: string;
+      conversation_id: string;
+      channel_session_id: string;
+      contact_id: string;
+      source_message_id: string;
+      resolution_message_id: string;
+      policy_version: number;
+    }
+  | {
+      kind: "not_ready";
+      reason: "stale" | "scope_mismatch" | "same_message" | "not_resolved";
+    };
 
 function parseInterpretation(value: unknown): ClarificationInterpretation | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -118,5 +164,79 @@ export function resolverClarificacaoTelegram(input: {
     enrollment_ids: [...selected].sort(),
     response_resolution: "clarification_answer",
     policy_version: input.pending.policy_version,
+  };
+}
+
+/**
+ * Liga uma seleção M2 à pergunta persistida de M1 sem confundir a mensagem
+ * que escolhe os candidatos com o texto que deve alimentar match_reply/save_to.
+ * A verificação no banco continua obrigatória para fechar tenant e claim.
+ */
+export function criarPlanoResolucaoClarificacaoTelegram(input: {
+  pending: PendingTelegramFollowupClarification & {
+    id: string;
+    organization_id: string;
+    conversation_id: string;
+    channel_session_id: string;
+    contact_id: string;
+    source_message_id: string;
+  };
+  current: TelegramClarificationResolutionScope;
+  interpretation: unknown;
+  now: Date;
+}): TelegramClarificationResolutionPlan {
+  const { pending, current } = input;
+  if (
+    !UUID.test(pending.id) ||
+    !UUID.test(pending.source_message_id) ||
+    !UUID.test(current.resolution_message_id) ||
+    pending.organization_id !== current.organization_id ||
+    pending.conversation_id !== current.conversation_id ||
+    pending.channel_session_id !== current.channel_session_id ||
+    pending.contact_id !== current.contact_id
+  ) {
+    return { kind: "not_ready", reason: "scope_mismatch" };
+  }
+  if (pending.source_message_id === current.resolution_message_id) {
+    return { kind: "not_ready", reason: "same_message" };
+  }
+
+  const resolution = resolverClarificacaoTelegram({
+    pending,
+    interpretation: input.interpretation,
+    now: input.now,
+  });
+  if (resolution.kind !== "resolved") {
+    if (resolution.kind === "cancelled") {
+      return {
+        kind: "cancelled",
+        clarification_id: pending.id,
+        organization_id: pending.organization_id,
+        conversation_id: pending.conversation_id,
+        channel_session_id: pending.channel_session_id,
+        contact_id: pending.contact_id,
+        source_message_id: pending.source_message_id,
+        resolution_message_id: current.resolution_message_id,
+        policy_version: resolution.policy_version,
+      };
+    }
+    return {
+      kind: "not_ready",
+      reason: resolution.kind === "stale" ? "stale" : "not_resolved",
+    };
+  }
+
+  return {
+    kind: "ready",
+    clarification_id: pending.id,
+    organization_id: pending.organization_id,
+    conversation_id: pending.conversation_id,
+    channel_session_id: pending.channel_session_id,
+    contact_id: pending.contact_id,
+    source_message_id: pending.source_message_id,
+    resolution_message_id: current.resolution_message_id,
+    enrollment_ids: resolution.enrollment_ids,
+    response_resolution: resolution.response_resolution,
+    policy_version: resolution.policy_version,
   };
 }
