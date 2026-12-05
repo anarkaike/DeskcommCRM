@@ -425,6 +425,31 @@ function applyClaimedMatchReplyBatch(
   )::text`);
 }
 
+function openFollowupClarification(
+  f: ReturnType<typeof fixture>,
+  token: string,
+  messageId: string,
+  contactId: string,
+  conversationId: string,
+  candidateEnrollmentIds: string[],
+  question: string,
+  decisionContext = {
+    version: "1",
+    match_reply: "turn",
+    menu_gate: "not_handled",
+    human_gate: "not_pending",
+    response_eligible: "yes",
+  },
+): string {
+  const ids = [...candidateEnrollmentIds].sort();
+  const sqlIds = ids.map((id) => `'${id}'::uuid`).join(", ");
+  return sql(`select public.fn_telegram_open_followup_clarification_claimed(
+    '${f.eventId}', '${token}', '${f.organizationId}', '${f.archiveId}', '${f.sessionId}',
+    '${messageId}', '${contactId}', '${conversationId}', array[${sqlIds}],
+    '${question.replaceAll("'", "''")}', 1, '${JSON.stringify(decisionContext)}'::jsonb
+  )::text`);
+}
+
 function applyClaimedFollowupStep(
   f: ReturnType<typeof fixture>,
   token: string,
@@ -595,6 +620,80 @@ describe("Telegram P05.1: cada write core exige o claim vigente", () => {
           where organization_id='${f.organizationId}' and event_type='telegram.inbound_response_intent'
             and payload->>'message_id'='${ingested.message_id}')`),
     ).toBe("2:1:1");
+  });
+
+  it("abre uma clarificação cercada uma vez e rejeita claim substituído", () => {
+    const f = fixture({ text: "sim, os dois" });
+    expect(
+      JSON.parse(
+        sql(`select public.fn_definir_politica_followup_telegram(
+          '${f.organizationId}', 'clarify_ambiguous'
+        )::text`),
+      ),
+    ).toEqual({ policy: "clarify_ambiguous", version: 1 });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    applyPageOrigin(
+      f,
+      f.tokenA,
+      ingested.message_id,
+      ingested.contact_id,
+      ingested.conversation_id,
+    );
+    const sentAt = new Date(1_767_000_000 * 1000).toISOString();
+    const twin = createTelegramContactTwin(f, ingested.contact_id);
+    const enrollmentIds = [
+      createFollowupEnrollment(f, ingested.contact_id, ingested.conversation_id, {
+        status: "waiting_reply",
+        nodeId: "match_reply",
+        nodeType: "match_reply",
+        updatedAt: sentAt,
+      }),
+      createFollowupEnrollment(f, twin.contactId, twin.conversationId, {
+        status: "waiting_reply",
+        nodeId: "match_reply",
+        nodeType: "match_reply",
+        updatedAt: sentAt,
+      }),
+    ].sort();
+    const question = "Você está falando do interesse A ou do interesse B?";
+    const open = (token: string) =>
+      openFollowupClarification(
+        f,
+        token,
+        ingested.message_id,
+        ingested.contact_id,
+        ingested.conversation_id,
+        enrollmentIds,
+        question,
+      );
+
+    sql(`update public.event_log set claim_token='${f.tokenB}'
+      where id='${f.eventId}' and organization_id='${f.organizationId}'
+        and status='processing' and claim_token='${f.tokenA}'`);
+    expect(() => open(f.tokenA)).toThrow(/event_log_claim_lost/);
+    expect(
+      sql(`select count(*) from public.telegram_followup_clarifications
+        where organization_id='${f.organizationId}'`),
+    ).toBe("0");
+
+    expect(JSON.parse(open(f.tokenB))).toMatchObject({ status: "opened" });
+    expect(JSON.parse(open(f.tokenB))).toMatchObject({ status: "replayed" });
+    expect(
+      sql(`select
+        (select count(*)::text from public.telegram_followup_clarifications
+          where organization_id='${f.organizationId}' and source_message_id='${ingested.message_id}') || ':' ||
+        (select count(*)::text from public.telegram_inbound_response_decisions
+          where organization_id='${f.organizationId}' and message_id='${ingested.message_id}') || ':' ||
+        (select count(*)::text from public.event_log
+          where organization_id='${f.organizationId}' and event_type='telegram.inbound_response_intent'
+            and payload->>'message_id'='${ingested.message_id}')`),
+    ).toBe("1:1:1");
+    expect(
+      sql(`select d.intent_payload->>'response_resolution' || ':' ||
+        (d.intent_payload->'followup_enrollment_ids' = to_jsonb(array['${enrollmentIds.join("','")}']::uuid[]))::text
+        from public.telegram_inbound_response_decisions d
+        where d.organization_id='${f.organizationId}' and d.message_id='${ingested.message_id}'`),
+    ).toBe("clarification_pending:true");
   });
 
   it("persiste respostas salvas por enrollment na mesma transação sem duplicá-las na trilha", () => {
