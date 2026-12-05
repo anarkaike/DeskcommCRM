@@ -316,6 +316,97 @@ function settle(f: ReturnType<typeof fixture>, token: string): string {
 }
 
 describe("Telegram P05.1: cada write core exige o claim vigente", () => {
+  it("persiste uma única decisão de owner e intent sob claim, com replay estável", () => {
+    const f = fixture({ text: "resposta para a pergunta do fluxo" });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    const intentKey = `telegram-response:${ingested.message_id}`;
+    const context = {
+      version: 1,
+      match_reply: "turn",
+      menu_gate: "not_handled",
+      human_gate: "not_pending",
+      response_eligible: "yes",
+    };
+    const intent = {
+      kind: "followup_turn",
+      idempotency_key: intentKey,
+      payload: {
+        followup_enrollment_id: randomUUID(),
+        inbound_message_id: ingested.message_id,
+      },
+    };
+    const decide = (
+      owner: string,
+      claimToken = f.tokenA,
+      selectedIntent = intent,
+      selectedContext = context,
+    ) =>
+      sql(`select public.fn_telegram_decide_inbound_claimed(
+        '${f.eventId}', '${claimToken}', '${f.organizationId}', '${f.archiveId}', '${f.sessionId}',
+        '${ingested.message_id}', '${ingested.contact_id}', '${ingested.conversation_id}',
+        '${owner}', '${JSON.stringify(selectedContext)}'::jsonb, '${JSON.stringify(selectedIntent)}'::jsonb
+      )::text`);
+
+    const first = JSON.parse(decide("followup"));
+    const replay = JSON.parse(decide("followup"));
+    expect(first).toMatchObject({ status: "decided", owner: "followup", replayed: false });
+    expect(replay).toMatchObject({
+      status: "decided",
+      owner: "followup",
+      replayed: true,
+      decision_id: first.decision_id,
+      intent_event_id: first.intent_event_id,
+    });
+    expect(
+      sql(`select count(*)::text from public.telegram_inbound_response_decisions
+        where organization_id='${f.organizationId}' and message_id='${ingested.message_id}'`),
+    ).toBe("1");
+    expect(
+      sql(`select count(*)::text from public.event_log
+        where organization_id='${f.organizationId}'
+          and event_type='telegram.inbound_response_intent'
+          and payload->>'message_id'='${ingested.message_id}'`),
+    ).toBe("1");
+    expect(() => decide("followup", f.tokenA, intent, { ...context, menu_gate: null })).toThrow(
+      /telegram_inbound_decision_context_invalid/,
+    );
+    expect(
+      sql(`select (
+        select relrowsecurity from pg_class where oid='public.telegram_inbound_response_decisions'::regclass
+      )::text || ':' ||
+      has_table_privilege('anon', 'public.telegram_inbound_response_decisions', 'SELECT')::text || ':' ||
+      has_table_privilege('authenticated', 'public.telegram_inbound_response_decisions', 'SELECT')::text || ':' ||
+      has_table_privilege('service_role', 'public.telegram_inbound_response_decisions', 'SELECT')::text`),
+    ).toBe("true:false:false:false");
+    expect(
+      sql(`select
+        has_function_privilege('service_role', 'public.fn_telegram_decide_inbound_claimed(uuid,uuid,uuid,uuid,uuid,uuid,uuid,uuid,text,jsonb,jsonb)', 'EXECUTE')::text || ':' ||
+        has_function_privilege('anon', 'public.fn_telegram_decide_inbound_claimed(uuid,uuid,uuid,uuid,uuid,uuid,uuid,uuid,text,jsonb,jsonb)', 'EXECUTE')::text || ':' ||
+        has_function_privilege('authenticated', 'public.fn_telegram_decide_inbound_claimed(uuid,uuid,uuid,uuid,uuid,uuid,uuid,uuid,text,jsonb,jsonb)', 'EXECUTE')::text`),
+    ).toBe("true:false:false");
+
+    const conflictingContext = { ...context, match_reply: "no_turn" };
+    const conflictingIntent = {
+      kind: "inbound_turn",
+      idempotency_key: intentKey,
+      payload: {
+        inbound_message_id: ingested.message_id,
+        conversation_id: ingested.conversation_id,
+        contact_id: ingested.contact_id,
+        channel_session_id: f.sessionId,
+      },
+    };
+    expect(() => decide("agent", f.tokenA, conflictingIntent, conflictingContext)).toThrow(
+      /telegram_inbound_decision_conflict/,
+    );
+    expect(() => decide("followup", f.tokenB)).toThrow(/event_log_claim_lost/);
+    expect(
+      sql(`select owner || ':' || intent_event_id::text
+        from public.telegram_inbound_response_decisions
+        where organization_id='${f.organizationId}' and message_id='${ingested.message_id}'`),
+    ).toBe(`followup:${first.intent_event_id}`);
+  });
+
   it("aplica follow-up com CAS e evento atômicos, replay-safe e cercados pelo claim", () => {
     const f = fixture();
     const ingested = JSON.parse(ingest(f, f.tokenA));
