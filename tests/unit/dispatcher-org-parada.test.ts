@@ -37,6 +37,7 @@ import { conversaoDeNascimentoMetaHandler } from "@/lib/conversoes/nascimento-me
 import { conversaoDeCliqueMetaHandler } from "@/lib/conversoes/clique-meta.handler";
 import { avisoDeAgendamentoNoWhatsAppHandler } from "@/lib/agenda/aviso-de-agendamento.handler";
 import { avisoDeCasoAoSuporteHandler } from "@/lib/escalacao/aviso-ao-suporte.handler";
+import { telegramCaseAlertHandler } from "@/lib/escalacao/telegram-case-alert.handler";
 import { avisoDeHandoffHandler } from "@/lib/escalacao/aviso-de-handoff.handler";
 import { casoNaCentralHandler } from "@/lib/escalacao/caso-na-central.handler";
 import { retomadaAoDevolverHandler } from "@/lib/escalacao/retomada-ao-devolver.handler";
@@ -90,6 +91,7 @@ const RODA: EventHandler[] = [
 ];
 
 const PULA: EventHandler[] = [
+  telegramCaseAlertHandler,
   aiResponseHandler,
   aiSentimentHandler,
   aiHandoffFromSentimentHandler,
@@ -170,7 +172,11 @@ function dublarAdmin(opts: {
       order: () => q,
       limit: () => q,
       then: (resolve: (r: Resposta) => unknown) => {
-        if (ehUpdate) return resolve({ data: [{ id: "ev-1" }], error: null });
+        if (ehUpdate)
+          return resolve({
+            data: [{ id: "ev-1", claim_token: "00000000-0000-4000-8000-000000000001" }],
+            error: null,
+          });
         if (tabela === "organizations") {
           return resolve(
             "erro" in opts.orgs
@@ -188,6 +194,23 @@ function dublarAdmin(opts: {
 }
 
 describe("classificação literal dos handlers registrados", () => {
+  it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])(
+    "recusa batchLimit inválido (%s)",
+    (batchLimit) => {
+      expect(() =>
+        registerHandler({
+          key: `test-invalid-batch-limit-${batchLimit}`,
+          events: [EVENTO_DE_TESTE],
+          naOrgParada: "roda",
+          batchLimit,
+          async handle() {
+            return { consumer_key: "invalid", status: "ok" };
+          },
+        }),
+      ).toThrow("event_handler_batch_limit_invalid");
+    },
+  );
+
   it.each(RODA.map((h) => [h.key, h] as const))("%s roda na org parada", (_chave, h) => {
     expect(h.naOrgParada).toBe("roda");
   });

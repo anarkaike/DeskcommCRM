@@ -17,7 +17,16 @@ type ChildState = {
 const childStates = new WeakMap<ReturnType<typeof spawn>, ChildState>();
 
 function startChild(
-  mode: "crash" | "recover" | "concurrent" | "telegram" | "telegram-valid" | "telegram-reaper",
+  mode:
+    | "crash"
+    | "recover"
+    | "concurrent"
+    | "telegram"
+    | "telegram-valid"
+    | "telegram-reaper"
+    | "batch-limit"
+    | "retry-safe-diagnostic"
+    | "retry-no-diagnostic",
 ) {
   const script = fileURLToPath(new URL("./telegram-event-log-worker-child.ts", import.meta.url));
   // Run the TypeScript loader in this PID. The `tsx` CLI can fork a Node child
@@ -191,6 +200,66 @@ describe("Telegram event_log recovery across worker process death", () => {
       sql(`select status || ':' || attempts || ':' || (claim_token is null)::text
         from public.event_log where id=${literal(eventId)}`),
     ).toBe("pending:5:true");
+  }, 45_000);
+
+  it.each([
+    ["retry-safe-diagnostic", "safe retry waiting for next attempt"],
+    ["retry-no-diagnostic", null],
+  ] as const)("persists only an explicitly safe retry diagnostic (%s)", async (mode, expected) => {
+    seedGov();
+    const eventId = sql(`with inserted as (insert into public.event_log
+      (organization_id,event_type,entity_kind,payload,status)
+      values (${literal(GOV_ORG)},'test.telegram_process_recovery','test','{}'::jsonb,'pending')
+      returning id) select id::text from inserted`);
+
+    const child = startChild(mode);
+    await waitForOutput(child, "TELEGRAM_HANDLER_DRAINED");
+    await expect(waitForExit(child)).resolves.toMatchObject({ code: 0, signal: null });
+
+    expect(
+      sql(`select status || ':' || attempts || ':' || coalesce(last_error,'<null>')
+        from public.event_log where id=${literal(eventId)}`),
+    ).toBe(`pending:0:${expected ?? "<null>"}`);
+    expect(sql(`select coalesce(last_error,'') from public.event_log where id=${literal(eventId)}`)).not.toContain(
+      "MUST_NOT_BE_PERSISTED",
+    );
+  }, 45_000);
+
+  it("applies a per-type cap without reducing the global batch size", async () => {
+    seedGov();
+    sql(`insert into public.event_log
+      (organization_id,event_type,entity_kind,payload,status,created_at)
+      select ${literal(GOV_ORG)},'test.telegram_batch_capped','test','{}'::jsonb,'pending',
+        now()-interval '1 minute' from generate_series(1,30);`);
+    sql(`insert into public.event_log
+      (organization_id,event_type,entity_kind,payload,status)
+      select ${literal(GOV_ORG)},'test.telegram_batch_unlimited','test','{}'::jsonb,'pending'
+      from generate_series(1,30);`);
+
+    const child = startChild("batch-limit");
+    await waitForOutput(child, "BATCH_LIMIT_DRAINED");
+    await expect(waitForExit(child)).resolves.toMatchObject({ code: 0, signal: null });
+
+    expect(
+      sql(`select count(*) from public.event_log
+        where organization_id=${literal(GOV_ORG)} and event_type='test.telegram_batch_capped'
+          and status='done' and consumed_by @> array['test.telegram-batch-capped']::text[]`),
+    ).toBe("25");
+    expect(
+      sql(`select count(*) from public.event_log
+        where organization_id=${literal(GOV_ORG)} and event_type='test.telegram_batch_capped'
+          and status='pending'`),
+    ).toBe("5");
+    expect(
+      sql(`select count(*) from public.event_log
+        where organization_id=${literal(GOV_ORG)} and event_type='test.telegram_batch_unlimited'
+          and status='done' and consumed_by @> array['test.telegram-batch-unlimited']::text[]`),
+    ).toBe("25");
+    expect(
+      sql(`select count(*) from public.event_log
+        where organization_id=${literal(GOV_ORG)} and event_type='test.telegram_batch_unlimited'
+          and status='pending'`),
+    ).toBe("5");
   }, 45_000);
 
   it("does not route Telegram through the legacy pre-accepted provider pipeline", async () => {

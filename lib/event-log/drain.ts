@@ -169,6 +169,22 @@ export interface DrainSummary {
   dead: number;
 }
 
+function diagnosticoSeguroDosRetries(
+  results: Awaited<ReturnType<typeof dispatchEvent>>,
+): string | undefined {
+  const diagnostics = results
+    .filter((result) => result.status === "retry" && typeof result.safe_diagnostic === "string")
+    .map((result) =>
+      result.safe_diagnostic!
+        .replace(/[\r\n\u0000-\u001f\u007f]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 240),
+    )
+    .filter(Boolean);
+  return diagnostics.length ? diagnostics.join("; ") : undefined;
+}
+
 function backoffAt(attempts: number): string {
   // 1min, 2min, 4min, 8min... (2^n minutos)
   const minutes = Math.pow(2, attempts);
@@ -316,13 +332,15 @@ export async function drainEventLog(
   };
 
   const escopo = opts.escopo;
-  const handledTypes = [
-    ...new Set(
-      getRegisteredHandlers()
-        .filter((h) => !escopo || escopo.handlers.includes(h.key))
-        .flatMap((h) => h.events),
-    ),
-  ];
+  const handlers = getRegisteredHandlers().filter((h) => !escopo || escopo.handlers.includes(h.key));
+  const limitsByType = new Map<string, number>();
+  for (const handler of handlers) {
+    for (const eventType of handler.events) {
+      if (handler.batchLimit === undefined) continue;
+      limitsByType.set(eventType, Math.min(limitsByType.get(eventType) ?? limit, handler.batchLimit));
+    }
+  }
+  const handledTypes = [...new Set(handlers.flatMap((h) => h.events))];
   if (!handledTypes.length) return summary;
 
   const nowIso = new Date().toISOString();
@@ -432,38 +450,48 @@ export async function drainEventLog(
     });
   }
 
-  let pendentes = admin
-    .from("event_log")
-    // ─── A VARREDURA NÃO LEVA O CORPO DO EVENTO ────────────────────────────────
-    //
-    // `payload` e `metadata` são as colunas gordas desta tabela (JSONB com o
-    // dossiê inteiro do que disparou o evento) e o dreno carrega 50 linhas por
-    // tique para, na maioria delas, só decidir se a linha ainda interessa. Quem
-    // chega ao handler — e é quem precisa do corpo — é UMA linha por vez, e o
-    // claim abaixo (`update ... select`) já devolve a representação da linha
-    // reclamada: o corpo vem de lá, no mesmo round-trip que já existia, sem uma
-    // consulta a mais (#3878, item 3).
-    //
-    // `created_at` também vai no claim: quem monta o `EventRow` do handler
-    // continua recebendo a idade do evento (`dispatcher.ts`, "quando o evento
-    // foi emitido"), só que lida uma vez por linha processada em vez de 50.
-    .select("id, organization_id, event_type, entity_kind, entity_id, consumed_by, attempts")
-    .eq("status", "pending")
-    .or(`next_attempt_at.is.null,next_attempt_at.lte.${nowIso}`)
-    .in("event_type", handledTypes);
-  if (escopo) pendentes = pendentes.eq("organization_id", escopo.organizationId);
-  // O escopado lê do mais NOVO: a mensagem desta requisição acabou de entrar, e
-  // do mais antigo um acúmulo da organização (rajada de respostas a uma
-  // campanha) ocupava o limite inteiro e ela nunca entrava no lote.
-  const { data: rows, error } = await pendentes
-    .order("created_at", { ascending: !escopo })
-    .limit(limit);
+  const uncappedTypes = handledTypes.filter((eventType) => !limitsByType.has(eventType));
+  const selectPendentes = (eventTypes: string[], typeLimit: number) => {
+    let query = admin
+      .from("event_log")
+      // O corpo (payload/metadata) só é lido após claim, nas linhas do lote.
+      .select(
+        "id, organization_id, event_type, entity_kind, entity_id, consumed_by, attempts, created_at",
+      )
+      .eq("status", "pending")
+      .or(`next_attempt_at.is.null,next_attempt_at.lte.${nowIso}`)
+      .in("event_type", eventTypes);
+    if (escopo) query = query.eq("organization_id", escopo.organizationId);
 
-  if (error) {
-    logger.error("[event-log.drain] select failed", { error: error.message });
-
-    return summary;
+    // No escopo, priorize a mensagem mais recente desta requisição.
+    return query.order("created_at", { ascending: !escopo }).limit(typeLimit);
+  };
+  const selectedRows: unknown[] = [];
+  if (uncappedTypes.length) {
+    const { data, error } = await selectPendentes(uncappedTypes, limit);
+    if (error) {
+      logger.error("[event-log.drain] select failed", { error: error.message });
+      return summary;
+    }
+    selectedRows.push(...(data ?? []));
   }
+  for (const [eventType, eventLimit] of limitsByType) {
+    const { data, error } = await selectPendentes([eventType], Math.min(limit, eventLimit));
+    if (error) {
+      logger.error("[event-log.drain] select failed", { error: error.message, event_type: eventType });
+      return summary;
+    }
+    selectedRows.push(...(data ?? []));
+  }
+  const rows = selectedRows
+    .sort((left, right) => {
+      const a = left as { created_at?: string; id?: string };
+      const b = right as { created_at?: string; id?: string };
+      const timeOrder = (a.created_at ?? "").localeCompare(b.created_at ?? "");
+      const stableOrder = timeOrder || (a.id ?? "").localeCompare(b.id ?? "");
+      return escopo ? -stableOrder : stableOrder;
+    })
+    .slice(0, limit);
 
   // ─── ORGANIZAÇÃO PARADA ────────────────────────────────────────────────────
   //
@@ -599,6 +627,7 @@ export async function drainEventLog(
       );
       // O motivo do `skipped` sobrevive aqui também (ver o ramo `done` abaixo).
       const pulados = results.filter((r) => r.status === "skipped" && r.detail);
+      const diagnosticoSeguro = diagnosticoSeguroDosRetries(results);
       if (pulados.length)
         summary.pulados?.push(
           ...pulados.map((r) => `${row.event_type}/${r.consumer_key}: ${r.detail}`),
@@ -610,6 +639,7 @@ export async function drainEventLog(
         ...(pulados.length
           ? { last_error: pulados.map((r) => `${r.consumer_key}: ${r.detail}`).join("; ") }
           : {}),
+        ...(diagnosticoSeguro ? { last_error: diagnosticoSeguro } : {}),
       });
       if (!settled) continue;
       if (!faltaAlguem) summary.done += 1;
@@ -628,6 +658,7 @@ export async function drainEventLog(
       // retry_at é opcional no HandlerResult — sem ele, aplica o mesmo backoff
       // do branch de erro pra não busy-loop reprocessando a cada tick.
       const retryAt = retry.retry_at ?? backoffAt(row.attempts + 1);
+      const diagnosticoSeguro = diagnosticoSeguroDosRetries(results);
       const settled = await settleClaim(admin, row, {
         status: "pending",
         consumed_by: consumedBy,
@@ -639,7 +670,9 @@ export async function drainEventLog(
                 .map((e) => `${e.consumer_key}: ${e.detail ?? "error"}`)
                 .join("; "),
             }
-          : {}),
+          : diagnosticoSeguro
+            ? { last_error: diagnosticoSeguro }
+            : {}),
       });
       if (!settled) continue;
       summary.retried += 1;

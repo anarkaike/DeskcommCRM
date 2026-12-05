@@ -174,6 +174,24 @@ const handlerKey = "telegram-recovery-process-test";
 
 if (mode === "telegram" || mode === "telegram-valid" || mode === "telegram-reaper") {
   registerHandler(createTelegramInboundEventHandler(() => admin as never));
+} else if (mode === "batch-limit") {
+  registerHandler({
+    key: "test.telegram-batch-capped",
+    events: ["test.telegram_batch_capped"],
+    naOrgParada: "roda",
+    batchLimit: 25,
+    async handle() {
+      return { consumer_key: "test.telegram-batch-capped", status: "ok" };
+    },
+  });
+  registerHandler({
+    key: "test.telegram-batch-unlimited",
+    events: ["test.telegram_batch_unlimited"],
+    naOrgParada: "roda",
+    async handle() {
+      return { consumer_key: "test.telegram-batch-unlimited", status: "ok" };
+    },
+  });
 } else if (mode !== "route-accepted")
   registerHandler({
     key: handlerKey,
@@ -186,6 +204,21 @@ if (mode === "telegram" || mode === "telegram-valid" || mode === "telegram-reape
           setInterval(() => undefined, 1_000);
         });
       }
+      if (mode === "retry-safe-diagnostic")
+        return {
+          consumer_key: handlerKey,
+          status: "retry",
+          retry_at: new Date(Date.now() + 60_000).toISOString(),
+          detail: "provider token MUST_NOT_BE_PERSISTED",
+          safe_diagnostic: "safe retry\nwaiting for next attempt",
+        };
+      if (mode === "retry-no-diagnostic")
+        return {
+          consumer_key: handlerKey,
+          status: "retry",
+          retry_at: new Date(Date.now() + 60_000).toISOString(),
+          detail: "provider token MUST_NOT_BE_PERSISTED",
+        };
       if (mode === "concurrent") {
         process.stdout.write("CONCURRENT_HANDLER_STARTED\n");
         await new Promise((resolve) => setTimeout(resolve, 3_000));
@@ -237,7 +270,13 @@ async function main(): Promise<void> {
     return;
   }
   await runEventLogDrainLoop(
-    { intervalMs: 1, idleIntervalMs: 1, idleMaxMs: 1, staleSweepMs: 1, batchSize: 10 },
+    {
+      intervalMs: 1,
+      idleIntervalMs: 1,
+      idleMaxMs: 1,
+      staleSweepMs: 1,
+      batchSize: mode === "batch-limit" ? 50 : 10,
+    },
     logger,
     controller.signal,
     {
@@ -250,8 +289,14 @@ async function main(): Promise<void> {
       } as never,
     },
   );
-  if (mode === "telegram" || mode === "telegram-valid")
+  if (
+    mode === "telegram" ||
+    mode === "telegram-valid" ||
+    mode === "retry-safe-diagnostic" ||
+    mode === "retry-no-diagnostic"
+  )
     process.stdout.write("TELEGRAM_HANDLER_DRAINED\n");
+  if (mode === "batch-limit") process.stdout.write("BATCH_LIMIT_DRAINED\n");
 }
 
 void main().catch((error: unknown) => {

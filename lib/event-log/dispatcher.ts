@@ -48,6 +48,11 @@ export interface HandlerResult {
   /** ISO timestamp — obrigatório quando status="retry"; drain reagenda sem contar attempt. */
   retry_at?: string;
   detail?: string;
+  /**
+   * Diagnóstico declarado seguro para persistência em `event_log.last_error`.
+   * `detail` pode conter texto de provider/banco e nunca é fallback implícito.
+   */
+  safe_diagnostic?: string;
 }
 
 /** `detail` do `skipped` de um handler "pula" numa organização parada. */
@@ -69,6 +74,8 @@ export interface EventHandler {
    *            reativação (reativação é sem rajada, spec §1.3).
    */
   naOrgParada: "roda" | "pula";
+  /** Teto por `event_type` nesta passagem; não reduz o lote global do dreno. */
+  batchLimit?: number;
   handle(row: EventRow): Promise<HandlerResult>;
 }
 
@@ -76,6 +83,12 @@ const _handlers: EventHandler[] = [];
 const _registeredKeys = new Set<string>();
 
 export function registerHandler(handler: EventHandler): void {
+  if (
+    handler.batchLimit !== undefined &&
+    (!Number.isSafeInteger(handler.batchLimit) || handler.batchLimit < 1)
+  ) {
+    throw new RangeError(`event_handler_batch_limit_invalid:${handler.key}`);
+  }
   if (_registeredKeys.has(handler.key)) {
     // Hot-reload friendly — overwrite by removing prior entry.
     const idx = _handlers.findIndex((h) => h.key === handler.key);
