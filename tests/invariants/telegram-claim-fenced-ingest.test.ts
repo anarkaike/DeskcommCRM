@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Buffer } from "node:buffer";
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import { sql } from "./gov-helpers";
@@ -861,6 +862,108 @@ describe("Telegram P05.1: cada write core exige o claim vigente", () => {
             and payload->>'message_id'='${ingested.message_id}')
         from public.followup_enrollments where id='${enrollmentId}' and organization_id='${f.organizationId}'`),
     ).toBe("waiting_reply:match_reply:1:0:0:0");
+  });
+
+  it("recusa campos extras na intent followup_turn e reverte o passo junto", () => {
+    const f = fixture({ text: "1" });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    applyPageOrigin(
+      f,
+      f.tokenA,
+      ingested.message_id,
+      ingested.contact_id,
+      ingested.conversation_id,
+    );
+    const sentAt = new Date(1_767_000_000 * 1000).toISOString();
+    const enrollmentId = createFollowupEnrollment(
+      f,
+      ingested.contact_id,
+      ingested.conversation_id,
+      {
+        status: "waiting_reply",
+        nodeId: "match_reply",
+        nodeType: "match_reply",
+        updatedAt: sentAt,
+      },
+    );
+
+    expect(() =>
+      applyClaimedMatchReplyDecision(
+        f,
+        f.tokenA,
+        ingested.message_id,
+        ingested.contact_id,
+        ingested.conversation_id,
+        enrollmentId,
+        { intentExtra: { unexpected: true } },
+      ),
+    ).toThrow(/telegram_inbound_response_followup_payload_check/);
+    expect(
+      sql(`select status || ':' || current_node_id || ':' || revision::text || ':' ||
+        (select count(*)::text from public.followup_enrollment_events
+          where organization_id='${f.organizationId}' and enrollment_id='${enrollmentId}') || ':' ||
+        (select count(*)::text from public.telegram_inbound_response_decisions
+          where organization_id='${f.organizationId}' and message_id='${ingested.message_id}') || ':' ||
+        (select count(*)::text from public.event_log
+          where organization_id='${f.organizationId}' and event_type='telegram.inbound_response_intent'
+            and payload->>'message_id'='${ingested.message_id}')
+        from public.followup_enrollments where id='${enrollmentId}' and organization_id='${f.organizationId}'`),
+    ).toBe("waiting_reply:match_reply:1:0:0:0");
+  });
+
+  it("bloqueia o upgrade se uma intent antiga tiver formato desconhecido sem apagar o dado", () => {
+    const f = fixture({ text: "1" });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    applyPageOrigin(
+      f,
+      f.tokenA,
+      ingested.message_id,
+      ingested.contact_id,
+      ingested.conversation_id,
+    );
+    const sentAt = new Date(1_767_000_000 * 1000).toISOString();
+    const enrollmentId = createFollowupEnrollment(
+      f,
+      ingested.contact_id,
+      ingested.conversation_id,
+      {
+        status: "waiting_reply",
+        nodeId: "match_reply",
+        nodeType: "match_reply",
+        updatedAt: sentAt,
+      },
+    );
+    applyClaimedMatchReplyDecision(
+      f,
+      f.tokenA,
+      ingested.message_id,
+      ingested.contact_id,
+      ingested.conversation_id,
+      enrollmentId,
+    );
+    sql(`
+      alter table public.telegram_inbound_response_decisions
+        drop constraint telegram_inbound_response_followup_payload_check;
+      update public.telegram_inbound_response_decisions
+         set intent_payload = intent_payload || '{"unexpected":true}'::jsonb
+       where organization_id = '${f.organizationId}' and message_id = '${ingested.message_id}';
+    `);
+
+    const migration = readFileSync(
+      "supabase/migrations/20261205121000_9750_telegram_followup_intent_payload_contract.sql",
+      "utf8",
+    );
+    expect(() => sql(migration)).toThrow(
+      /telegram_inbound_response_followup_payload_legacy_invalid/,
+    );
+    expect(
+      sql(`select (intent_payload ? 'unexpected')::text || ':' ||
+        (select count(*)::text from pg_constraint
+          where conrelid='public.telegram_inbound_response_decisions'::regclass
+            and conname='telegram_inbound_response_followup_payload_check')
+        from public.telegram_inbound_response_decisions
+        where organization_id='${f.organizationId}' and message_id='${ingested.message_id}'`),
+    ).toBe("true:0");
   });
 
   it("marca o message.received no mesmo commit do inbound Telegram reclamado", () => {

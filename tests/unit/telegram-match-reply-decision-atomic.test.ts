@@ -5,6 +5,10 @@ const migration = readFileSync(
   "supabase/migrations/20261205120000_9749_telegram_match_reply_decision_atomic.sql",
   "utf8",
 );
+const followupPayloadMigration = readFileSync(
+  "supabase/migrations/20261205121000_9750_telegram_followup_intent_payload_contract.sql",
+  "utf8",
+);
 const baseline = readFileSync("supabase/baseline.sql", "utf8");
 const rpcStart = migration.indexOf(
   "create or replace function public.fn_telegram_match_reply_decide_claimed",
@@ -17,6 +21,18 @@ const rpc = migration.slice(rpcStart, rpcEnd);
 describe("Telegram fenced match_reply decision persistence RPC", () => {
   it("keeps the migration and baseline byte-for-byte in sync", () => {
     expect(baseline).toContain(migration.trim());
+    expect(baseline).toContain(followupPayloadMigration.trim());
+  });
+
+  it("defines a closed, two-UUID payload for the follow-up intent", () => {
+    expect(followupPayloadMigration).toContain(
+      "intent_payload - 'followup_enrollment_id' - 'inbound_message_id' = '{}'::jsonb",
+    );
+    expect(followupPayloadMigration).toContain("followup_enrollment_id");
+    expect(followupPayloadMigration).toContain("inbound_message_id");
+    expect(followupPayloadMigration).toContain(
+      "validate constraint telegram_inbound_response_followup_payload_check",
+    );
   });
 
   it("checks claim, exact source, service lock and enrollment lock in order", () => {
