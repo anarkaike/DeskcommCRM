@@ -1,0 +1,325 @@
+import { describe, expect, it, vi } from "vitest";
+
+import type { DecisaoDaConversa } from "@/lib/ai/elegibilidade/gate";
+import { prepararAtendimentoDoMenu, type PreparacaoDoMenu } from "@/lib/atendimento/menu/atender";
+import { CHAVE_NO_SETTINGS } from "@/lib/atendimento/menu/modelo";
+import type { MatchReplyTelegramEvaluatedBatch } from "@/lib/followup/telegram-match-reply-loader";
+import { comporOwnerDaEntradaTelegram } from "@/lib/channels/bot/telegram-response-owner";
+import { makeDb } from "@/tests/helpers/stages-db-double";
+
+vi.mock("@/lib/supabase/server", () => ({ createClient: vi.fn() }));
+vi.mock("@/lib/instalacao/modulos", () => ({
+  moduloLigadoComMemo: vi.fn(async () => true),
+}));
+
+const IDS = {
+  event: "c096aee3-fd3b-42f8-9899-5dd0e12630df",
+  token: "1f6b54fd-9d50-49db-89c6-1377b797a317",
+  organization: "22222222-2222-4222-8222-222222222222",
+  archive: "92dded33-8518-447a-8d59-2c0a8881bbd7",
+  session: "4c6fc9a0-5081-4a86-a420-00ca6cae23f9",
+  contact: "99999999-9999-4999-8999-999999999999",
+  twin: "8d6b777d-8e2c-4c73-af51-2b0cf388d824",
+  conversation: "88888888-8888-4888-8888-888888888888",
+  message: "50e4220e-7c68-4270-a780-80b4e7222486",
+} as const;
+
+const inbound = {
+  organization_id: IDS.organization,
+  contact_id: IDS.contact,
+  conversation_id: IDS.conversation,
+  channel_session_id: IDS.session,
+  message_id: IDS.message,
+  sent_at: "2026-12-05T12:00:01.000Z",
+  text: "Sim",
+};
+
+const aiPermitida: DecisaoDaConversa = {
+  permite: true,
+  motivo: "gate_aberto",
+  bloqueioPorAllowlist: false,
+  contatoDaEquipe: false,
+};
+
+function decisao(overrides: Partial<DecisaoDaConversa> = {}): DecisaoDaConversa {
+  return { ...aiPermitida, ...overrides };
+}
+
+function batch(
+  rows: Array<{ id: string; contactId: string; evaluation: Record<string, unknown> }>,
+): MatchReplyTelegramEvaluatedBatch {
+  const enrollments = rows.map(({ id, contactId }) => ({
+    id,
+    organization_id: IDS.organization,
+    contact_id: contactId,
+    status: "waiting_reply",
+    current_node_id: "node-1",
+  }));
+  return {
+    allowed_contact_ids: [IDS.contact, IDS.twin],
+    enrollments: enrollments as never,
+    non_match_reply_enrollment_ids: [],
+    candidates: enrollments.map((enrollment) => ({
+      enrollment,
+      node: { id: "node-1", type: "match_reply" },
+      edges: [],
+      lead: {},
+    })) as never,
+    inbound,
+    evaluations: rows.map(({ id, contactId, evaluation }) => ({
+      enrollment_id: id,
+      contact_id: contactId,
+      evaluation,
+    })) as never,
+  };
+}
+
+function entrada(overrides: Record<string, unknown> = {}) {
+  return {
+    scope: {
+      event_id: IDS.event,
+      claim_token: IDS.token,
+      organization_id: IDS.organization,
+      archive_id: IDS.archive,
+      channel_session_id: IDS.session,
+      message_id: IDS.message,
+      contact_id: IDS.contact,
+      conversation_id: IDS.conversation,
+    },
+    terminal_gate: null,
+    is_replay: false,
+    menu_preparation: null as Extract<PreparacaoDoMenu, { ok: true }> | null,
+    ai_eligibility: {
+      organization_id: IDS.organization,
+      contact_id: IDS.contact,
+      conversation_id: IDS.conversation,
+      channel_session_id: IDS.session,
+      decision: aiPermitida,
+    },
+    followups: batch([]),
+    ...overrides,
+  } as never;
+}
+
+async function preparacaoDeMenu(): Promise<Extract<PreparacaoDoMenu, { ok: true }>> {
+  const db = makeDb({
+    organizationSettings: {
+      [CHAVE_NO_SETTINGS]: {
+        ativa: true,
+        boas_vindas: "Olá, escolha uma opção:",
+        opcoes: [{ tipo: "fila", rotulo: "Atendimento" }],
+      },
+    },
+    contacts: [
+      {
+        id: IDS.contact,
+        organization_id: IDS.organization,
+        force_human: false,
+        ai_opt_out: false,
+        tags: [],
+      },
+    ],
+    conversas: [
+      {
+        id: IDS.conversation,
+        organization_id: IDS.organization,
+        channel: "telegram",
+        status: "open",
+        assigned_to_user_id: null,
+        bot_silenced_until: null,
+        metadata: {},
+      },
+    ],
+  });
+  const preparation = await prepararAtendimentoDoMenu(
+    db.client as never,
+    {
+      organizationId: IDS.organization,
+      contactId: IDS.contact,
+      conversationId: IDS.conversation,
+      messageId: IDS.message,
+      texto: inbound.text,
+    },
+    { agora: new Date("2026-12-05T12:00:02.000Z") },
+  );
+  if (!preparation.ok) throw new Error(`menu_fixture_${preparation.resultado.motivo}`);
+  return preparation;
+}
+
+function avaliacaoTurn(id: string) {
+  return {
+    eligible: true,
+    message_id: IDS.message,
+    sent_at: inbound.sent_at,
+    match_reply: "turn",
+    result: {
+      kind: "advance",
+      next_node_id: `next-${id}`,
+      next_eval_at: new Date("2026-12-05T12:00:02.000Z"),
+    },
+  };
+}
+
+describe("comporOwnerDaEntradaTelegram", () => {
+  it("mantém todos os match_reply que podem avançar sob um único owner follow-up", () => {
+    const followups = batch([
+      { id: "enrollment-a", contactId: IDS.contact, evaluation: avaliacaoTurn("a") },
+      { id: "enrollment-b", contactId: IDS.twin, evaluation: avaliacaoTurn("b") },
+      {
+        id: "enrollment-c",
+        contactId: IDS.contact,
+        evaluation: { eligible: false, match_reply: "no_turn", reason: "message_before_wait" },
+      },
+    ]);
+    const result = comporOwnerDaEntradaTelegram(entrada({ followups }));
+    expect(result).toMatchObject({
+      owner: { kind: "followup_batch", enrollment_ids: ["enrollment-a", "enrollment-b"] },
+      followups,
+    });
+  });
+
+  it("aplica os gates terminais antes de qualquer owner automático", () => {
+    const result = comporOwnerDaEntradaTelegram(
+      entrada({ terminal_gate: "captured_satisfaction", followups: batch([]) }),
+    );
+    expect(result.owner).toEqual({ kind: "none", reason: "captured_satisfaction" });
+  });
+
+  it("preserva atendimento humano e não deixa menu ou IA disputar a conversa", () => {
+    const result = comporOwnerDaEntradaTelegram(
+      entrada({
+        ai_eligibility: {
+          organization_id: IDS.organization,
+          contact_id: IDS.contact,
+          conversation_id: IDS.conversation,
+          channel_session_id: IDS.session,
+          decision: decisao({ permite: false, motivo: "conversa_de_humano" }),
+        },
+      }),
+    );
+    expect(result.owner).toEqual({ kind: "human", reason: "conversation_has_human_owner" });
+  });
+
+  it("mantém a precedência do follow-up sobre humano e menu", async () => {
+    const followups = batch([
+      { id: "enrollment-a", contactId: IDS.contact, evaluation: avaliacaoTurn("a") },
+    ]);
+    const result = comporOwnerDaEntradaTelegram(
+      entrada({
+        ai_eligibility: {
+          organization_id: IDS.organization,
+          contact_id: IDS.contact,
+          conversation_id: IDS.conversation,
+          channel_session_id: IDS.session,
+          decision: decisao({ permite: false, motivo: "conversa_de_humano" }),
+        },
+        menu_preparation: await preparacaoDeMenu(),
+        followups,
+      }),
+    );
+    expect(result.owner).toEqual({ kind: "followup_batch", enrollment_ids: ["enrollment-a"] });
+  });
+
+  it("usa o passo de uma preparação real do menu antes do agent-engine", async () => {
+    const result = comporOwnerDaEntradaTelegram(
+      entrada({ menu_preparation: await preparacaoDeMenu() }),
+    );
+    expect(result.owner).toEqual({ kind: "menu", step: "enviar_menu" });
+  });
+
+  it("recusa replay até o caller recuperar o receipt persistido do owner", () => {
+    expect(() => comporOwnerDaEntradaTelegram(entrada({ is_replay: true }))).toThrow(
+      "telegram_response_owner_replay_requires_persisted_receipt",
+    );
+  });
+
+  it("só seleciona agent-engine quando o gate canônico permite", () => {
+    const permitido = comporOwnerDaEntradaTelegram(entrada());
+    const negado = comporOwnerDaEntradaTelegram(
+      entrada({
+        ai_eligibility: {
+          organization_id: IDS.organization,
+          contact_id: IDS.contact,
+          conversation_id: IDS.conversation,
+          channel_session_id: IDS.session,
+          decision: decisao({ permite: false, motivo: "force_human" }),
+        },
+      }),
+    );
+    expect(permitido.owner).toEqual({ kind: "agent_engine" });
+    expect(negado.owner).toEqual({ kind: "none", reason: "ai_ineligible:force_human" });
+  });
+
+  it("respeita o gate de canal desativado antes de follow-up, menu e dispatch", () => {
+    const result = comporOwnerDaEntradaTelegram(
+      entrada({
+        ai_eligibility: {
+          organization_id: IDS.organization,
+          contact_id: IDS.contact,
+          conversation_id: IDS.conversation,
+          channel_session_id: IDS.session,
+          decision: decisao({ permite: false, motivo: "canal_desativado" }),
+        },
+        followups: batch([
+          { id: "enrollment-a", contactId: IDS.contact, evaluation: avaliacaoTurn("a") },
+        ]),
+      }),
+    );
+    expect(result.owner).toEqual({ kind: "none", reason: "canal_desativado" });
+  });
+
+  it("falha fechado se evidência ou decisão não corresponderem ao inbound e tenant", () => {
+    const followups = batch([
+      { id: "enrollment-a", contactId: IDS.contact, evaluation: avaliacaoTurn("a") },
+    ]);
+    followups.inbound = { ...inbound, message_id: "another-message" };
+    expect(() => comporOwnerDaEntradaTelegram(entrada({ followups }))).toThrow(
+      "telegram_response_owner_inbound_scope_invalid",
+    );
+    expect(() =>
+      comporOwnerDaEntradaTelegram(
+        entrada({
+          ai_eligibility: {
+            organization_id: IDS.organization,
+            contact_id: IDS.contact,
+            conversation_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            channel_session_id: IDS.session,
+            decision: aiPermitida,
+          },
+        }),
+      ),
+    ).toThrow("telegram_response_owner_inbound_scope_invalid");
+  });
+
+  it("recusa snapshot de candidato que diverge da enrollment classificada", () => {
+    const followups = batch([
+      { id: "enrollment-a", contactId: IDS.contact, evaluation: avaliacaoTurn("a") },
+    ]);
+    followups.candidates[0]!.enrollment = {
+      ...followups.candidates[0]!.enrollment,
+      contact_id: IDS.twin,
+    };
+    expect(() => comporOwnerDaEntradaTelegram(entrada({ followups }))).toThrow(
+      "telegram_response_owner_candidate_scope_invalid",
+    );
+  });
+
+  it("falha fechado se faltar decisão ou classificação de qualquer enrollment", () => {
+    const missingEvaluation = batch([
+      { id: "enrollment-a", contactId: IDS.contact, evaluation: avaliacaoTurn("a") },
+    ]);
+    missingEvaluation.evaluations = [] as never;
+    expect(() => comporOwnerDaEntradaTelegram(entrada({ followups: missingEvaluation }))).toThrow(
+      "telegram_response_owner_evaluation_incomplete",
+    );
+
+    const missingClassification = batch([
+      { id: "enrollment-a", contactId: IDS.contact, evaluation: avaliacaoTurn("a") },
+    ]);
+    missingClassification.candidates = [];
+    missingClassification.evaluations = [];
+    expect(() =>
+      comporOwnerDaEntradaTelegram(entrada({ followups: missingClassification })),
+    ).toThrow("telegram_response_owner_candidate_classification_incomplete");
+  });
+});

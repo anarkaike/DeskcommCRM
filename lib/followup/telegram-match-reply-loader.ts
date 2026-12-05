@@ -51,9 +51,13 @@ export interface MatchReplyTelegramSnapshotBatch {
   enrollments: EnrollmentRow[];
   /** Subconjunto que pode ser avaliado pelo matcher puro match_reply. */
   candidates: ExactInboundMatchReplyCandidate[];
+  /** IDs classificados pelo loader como waiting_reply em outro tipo de nó. */
+  non_match_reply_enrollment_ids: string[];
 }
 
 export interface MatchReplyTelegramEvaluatedBatch extends MatchReplyTelegramSnapshotBatch {
+  /** Evidência vinculada à mensagem lida; preservada para a decisão integrada de ownership. */
+  inbound: TelegramInboundReplyEvidence;
   evaluations: ReturnType<typeof avaliarLoteMatchReplyInboundExato>;
 }
 
@@ -80,6 +84,7 @@ export async function carregarSnapshotsMatchReplyTelegram(
 
   const enrollments: EnrollmentRow[] = [];
   const candidates: ExactInboundMatchReplyCandidate[] = [];
+  const nonMatchReplyEnrollmentIds: string[] = [];
   const seenIds = new Set<string>();
   let afterId: string | null = null;
 
@@ -113,12 +118,18 @@ export async function carregarSnapshotsMatchReplyTelegram(
     for (const enrollment of page) {
       const candidate = await source.loadSnapshot(enrollment);
       if (candidate) candidates.push(candidate);
+      else nonMatchReplyEnrollmentIds.push(enrollment.id);
     }
     afterId = page[page.length - 1]!.id;
     if (page.length < pageSize) break;
   }
 
-  return { allowed_contact_ids: contactIds, enrollments, candidates };
+  return {
+    allowed_contact_ids: contactIds,
+    enrollments,
+    candidates,
+    non_match_reply_enrollment_ids: nonMatchReplyEnrollmentIds,
+  };
 }
 
 /** Carrega snapshots e os avalia com a evidência exata, sem persistir nem enfileirar. */
@@ -150,7 +161,7 @@ export async function carregarEAvaliarLoteMatchReplyTelegram(
     inbound,
     clock: input.clock,
   });
-  return { ...snapshots, evaluations };
+  return { ...snapshots, inbound, evaluations };
 }
 
 /** Adapter read-only de produção; não altera enrollment, evento, job nem outbox. */

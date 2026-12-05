@@ -95,6 +95,7 @@ import { logger } from "@/lib/logger";
 import { sendMessageHandler } from "@/app/api/v1/messages/_handler";
 import {
   aplicarPreparacaoDoMenu,
+  lerPassoPreparadoDoMenu,
   prepararAtendimentoDoMenu,
 } from "@/lib/atendimento/menu/atender";
 import { portasDoMenu } from "@/lib/atendimento/menu/portas";
@@ -251,6 +252,32 @@ describe("preparação read-only do menu", () => {
     );
 
     expect(preparado).toMatchObject({ ok: true, passo: { kind: "enviar_menu" } });
+    if (preparado.ok) {
+      expect(
+        lerPassoPreparadoDoMenu(
+          {
+            organizationId: ORG_ID,
+            conversationId: CONVERSA,
+            contactId: CONTATO,
+            messageId: "msg-preparada",
+            texto: "bom dia",
+          },
+          preparado,
+        ),
+      ).toEqual({ ok: true, passo: { kind: "enviar_menu" } });
+      expect(
+        lerPassoPreparadoDoMenu(
+          {
+            organizationId: ORG_ID,
+            conversationId: CONVERSA,
+            contactId: CONTATO,
+            messageId: "outra-mensagem",
+            texto: "bom dia",
+          },
+          preparado,
+        ),
+      ).toEqual({ ok: false, motivo: "preparacao_incompativel" });
+    }
     expect(registro.escritas).toEqual([]);
     expect(registro.rpcs).toEqual([]);
     expect(enviados).toEqual([]);

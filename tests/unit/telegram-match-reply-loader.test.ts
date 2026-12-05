@@ -71,6 +71,7 @@ describe("carregarSnapshotsMatchReplyTelegram", () => {
 
     expect(resultado.allowed_contact_ids).toEqual([CONTACT, "contact-twin"]);
     expect(resultado.enrollments.map((row) => row.id)).toEqual(["a", "b", "c"]);
+    expect(resultado.non_match_reply_enrollment_ids).toEqual([]);
     expect(resultado.candidates.map((candidate) => candidate.enrollment.id)).toEqual([
       "a",
       "b",
@@ -78,6 +79,26 @@ describe("carregarSnapshotsMatchReplyTelegram", () => {
     ]);
     expect(list).toHaveBeenCalledTimes(2);
     expect(list.mock.calls.map((call) => call[2])).toEqual([null, "b"]);
+  });
+
+  it("classifica explicitamente cada waiting_reply fora de match_reply", async () => {
+    const rows = [enrollment("a"), enrollment("b", "contact-twin")];
+    const source = fonte(rows, 2);
+    vi.spyOn(source, "loadSnapshot").mockImplementation(async (row) =>
+      row.id === "b"
+        ? null
+        : ({ enrollment: row, node: {} as never, edges: [], lead: {} } as never),
+    );
+
+    const resultado = await carregarSnapshotsMatchReplyTelegram(source, {
+      organization_id: ORG,
+      contact_id: CONTACT,
+      page_size: 2,
+    });
+
+    expect(resultado.enrollments.map((row) => row.id)).toEqual(["a", "b"]);
+    expect(resultado.candidates.map((candidate) => candidate.enrollment.id)).toEqual(["a"]);
+    expect(resultado.non_match_reply_enrollment_ids).toEqual(["b"]);
   });
 
   it("falha fechado se a paginação devolver linha fora do tenant ou dos contatos gêmeos", async () => {
@@ -337,6 +358,11 @@ describe("carregarSnapshotsMatchReplyTelegram", () => {
     });
 
     expect(resultado.evaluations).toHaveLength(1);
+    expect(resultado.inbound).toEqual({
+      ...inbound,
+      sent_at: "2026-12-05T12:00:01.000Z",
+      text: "Sim",
+    });
     expect(resultado.evaluations[0]).toMatchObject({
       enrollment_id: "enrollment-match",
       evaluation: {

@@ -193,6 +193,13 @@ export type PreparacaoDoMenu =
       readonly passo: Readonly<PassoDoMenu>;
     };
 
+export type PassoPreparadoDoMenu =
+  | { ok: true; passo: PassoDoMenu }
+  | {
+      ok: false;
+      motivo: "preparacao_invalida" | "preparacao_ja_aplicada" | "preparacao_incompativel";
+    };
+
 const preparacoesValidas = new WeakSet<object>();
 const preparacoesConsumidas = new WeakSet<object>();
 
@@ -507,6 +514,23 @@ export async function prepararAtendimentoDoMenu(
   }) as Extract<PreparacaoDoMenu, { ok: true }>;
   preparacoesValidas.add(preparacao);
   return preparacao;
+}
+
+/** Lê a decisão de uma preparação válida sem consumi-la nem aplicar efeitos. */
+export function lerPassoPreparadoDoMenu(
+  entrada: MensagemDoMenu,
+  preparacao: Extract<PreparacaoDoMenu, { ok: true }>,
+): PassoPreparadoDoMenu {
+  if (!preparacoesValidas.has(preparacao)) {
+    return { ok: false, motivo: "preparacao_invalida" };
+  }
+  if (preparacoesConsumidas.has(preparacao)) {
+    return { ok: false, motivo: "preparacao_ja_aplicada" };
+  }
+  if (!mesmaMensagemDoMenu(entrada, preparacao.entrada)) {
+    return { ok: false, motivo: "preparacao_incompativel" };
+  }
+  return { ok: true, passo: preparacao.passo };
 }
 
 /**
