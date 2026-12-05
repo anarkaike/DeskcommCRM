@@ -486,6 +486,41 @@ function settle(f: ReturnType<typeof fixture>, token: string): string {
 }
 
 describe("Telegram P05.1: cada write core exige o claim vigente", () => {
+  it("versiona a política organizacional sem sobrescrever outras preferências", () => {
+    const f = fixture();
+    sql(`update public.organizations
+      set settings = '{"routing":{"mode":"manual"},"telegram":{"other_setting":true}}'::jsonb
+      where id='${f.organizationId}'`);
+    const policy = (value: string) =>
+      sql(`select public.fn_definir_politica_followup_telegram(
+        '${f.organizationId}', '${value}'
+      )::text`);
+
+    expect(JSON.parse(policy("clarify_ambiguous"))).toEqual({
+      policy: "clarify_ambiguous",
+      version: 1,
+    });
+    expect(JSON.parse(policy("clarify_ambiguous"))).toEqual({
+      policy: "clarify_ambiguous",
+      version: 1,
+    });
+    expect(JSON.parse(policy("one_at_a_time"))).toEqual({
+      policy: "one_at_a_time",
+      version: 2,
+    });
+    expect(
+      sql(`select settings->'routing'->>'mode' || ':' ||
+        (settings->'telegram'->>'other_setting') || ':' ||
+        (settings->'telegram'->'followup_reply'->>'policy') || ':' ||
+        (settings->'telegram'->'followup_reply'->>'version')
+        from public.organizations where id='${f.organizationId}'`),
+    ).toBe("manual:true:one_at_a_time:2");
+    expect(() => policy("not-a-policy")).toThrow(/telegram_followup_response_policy_invalid/);
+    expect(() =>
+      sql(`select public.fn_definir_politica_followup_telegram('${f.organizationId}', null)`),
+    ).toThrow(/telegram_followup_response_policy_invalid/);
+  });
+
   it("avança o lote inteiro com uma decisão/intenção e replay estável", () => {
     const f = fixture({ text: "a resposta reconhece os dois fluxos" });
     const ingested = JSON.parse(ingest(f, f.tokenA));
