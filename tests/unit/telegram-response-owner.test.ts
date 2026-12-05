@@ -5,6 +5,7 @@ import { prepararAtendimentoDoMenu, type PreparacaoDoMenu } from "@/lib/atendime
 import { CHAVE_NO_SETTINGS } from "@/lib/atendimento/menu/modelo";
 import type { MatchReplyTelegramEvaluatedBatch } from "@/lib/followup/telegram-match-reply-loader";
 import { DEFAULT_TELEGRAM_FOLLOWUP_RESPONSE_POLICY } from "@/lib/followup/telegram-response-policy";
+import { prepararComandoMatchReplyBatch } from "@/lib/channels/bot/telegram-match-reply-command";
 import {
   comporOwnerDaEntradaTelegram,
   prepararPassosFollowupDaEntradaTelegram,
@@ -247,6 +248,110 @@ describe("comporOwnerDaEntradaTelegram", () => {
       },
     });
     expect(steps[1]?.revision).toBe(4);
+  });
+
+  it("traduz o lote materializado para o contrato da RPC sem perder saved_reply", () => {
+    const followups = batch([
+      { id: "enrollment-a", contactId: IDS.contact, evaluation: avaliacaoTurn("a") },
+      { id: "enrollment-b", contactId: IDS.twin, evaluation: avaliacaoTurn("b") },
+    ]);
+    for (const candidate of followups.candidates as unknown as Array<{
+      node: unknown;
+      enrollment: { revision: number; steps_taken: number };
+      events: Array<Record<string, unknown>>;
+    }>) {
+      candidate.enrollment.revision = 1;
+      candidate.enrollment.steps_taken = 0;
+      candidate.node = {
+        id: "node-1",
+        type: "match_reply",
+        config: { save_to: { kind: "contact_name" }, if_exists: "overwrite" },
+      };
+      candidate.events = [];
+    }
+    const plan = comporOwnerDaEntradaTelegram(
+      entrada({ followups, followup_reply: { policy: "all_recognized", version: 3 } }),
+    );
+    const command = prepararComandoMatchReplyBatch({
+      plan,
+      updated_at: "2026-12-05T13:00:00.000Z",
+      resolution: "all_explicit",
+      decision_context: {
+        version: "1",
+        match_reply: "turn",
+        menu_gate: "not_handled",
+        human_gate: "not_pending",
+        response_eligible: "yes",
+      },
+    });
+
+    expect(command).toMatchObject({
+      p_event_id: IDS.event,
+      p_claim_token: IDS.token,
+      p_organization_id: IDS.organization,
+      p_message_id: IDS.message,
+      p_steps: [
+        {
+          enrollment_id: "enrollment-a",
+          step: {
+            event_type: "inbound_woke",
+            payload: { inbound_message_id: IDS.message },
+          },
+        },
+        {
+          enrollment_id: "enrollment-b",
+          saved_reply: { save_to: { kind: "contact_name" }, value: "Sim" },
+        },
+      ],
+      p_intent: {
+        idempotency_key: `telegram-response:${IDS.message}`,
+        payload: {
+          followup_enrollment_ids: ["enrollment-a", "enrollment-b"],
+          response_policy: "all_recognized",
+          response_resolution: "all_explicit",
+          policy_version: 3,
+        },
+      },
+    });
+    expect(command.p_steps[0]?.step).toHaveProperty("payload.applied_patch");
+  });
+
+  it("recusa resolução incompatível e não serializa owners diferentes de follow-up", () => {
+    const followups = batch([
+      { id: "enrollment-a", contactId: IDS.contact, evaluation: avaliacaoTurn("a") },
+      { id: "enrollment-b", contactId: IDS.twin, evaluation: avaliacaoTurn("b") },
+    ]);
+    const plan = comporOwnerDaEntradaTelegram(
+      entrada({ followups, followup_reply: { policy: "one_at_a_time", version: 2 } }),
+    );
+    const args = {
+      plan,
+      updated_at: "2026-12-05T13:00:00.000Z",
+      resolution: "subset_explicit" as const,
+      decision_context: {
+        version: "1" as const,
+        match_reply: "turn" as const,
+        menu_gate: "not_handled" as const,
+        human_gate: "not_pending" as const,
+        response_eligible: "yes" as const,
+      },
+    };
+    expect(() => prepararComandoMatchReplyBatch(args)).toThrow(
+      "telegram_match_reply_batch_resolution_policy_mismatch",
+    );
+
+    const humanPlan = comporOwnerDaEntradaTelegram(
+      entrada({
+        followups: batch([]),
+        ai_eligibility: {
+          ...entrada({ followups: batch([]) }).ai_eligibility,
+          decision: decisao({ motivo: "conversa_de_humano", permite: false }),
+        },
+      }),
+    );
+    expect(() =>
+      prepararComandoMatchReplyBatch({ ...args, plan: humanPlan, resolution: "all_explicit" }),
+    ).toThrow("telegram_match_reply_batch_owner_required");
   });
 
   it("pede esclarecimento sem avançar quando a política padrão encontra várias candidatas", () => {
