@@ -101,14 +101,23 @@ const FONTE = readFileSync(
   join(process.cwd(), "lib/agent-engine/agent/inbound-turn.ts"),
   "utf8",
 );
+const FONTE_SINAIS = readFileSync(
+  join(process.cwd(), "lib/agent-engine/agent/inbound-deterministic-signals.ts"),
+  "utf8",
+);
 
 describe("fiação — as duas perguntas leem de fontes diferentes", () => {
   it("handoff, opt-out e urgência leem os inbounds pendentes, POR MENSAGEM", () => {
     // Presença antes de qualquer coisa: uma asserção que some junto com o código
     // que ela vigia não vigia nada.
     expect(FONTE).toMatch(/const inboundsPendentes = inboundsNaoRespondidos\(/);
-    expect(FONTE).toMatch(/inboundsPendentes\.some\([\s\S]{0,200}?detectHumanHandoffRequest\(/);
-    expect(FONTE).toMatch(/inboundsPendentes\.some\(\(texto\) => detectAmbiguousOptOut\(texto\)\)/);
+    expect(FONTE).toMatch(
+      /avaliarSinaisDeterministicosDoInbound\(\{[\s\S]{0,200}?mensagensPendentes: inboundsPendentes/,
+    );
+    expect(FONTE_SINAIS).toMatch(
+      /mensagensPendentes\.some\([\s\S]{0,180}?detectHumanHandoffRequest\(/,
+    );
+    expect(FONTE_SINAIS).toMatch(/mensagensPendentes\.some\(detectAmbiguousOptOut\)/);
     expect(FONTE).toMatch(/inboundsPendentes\.some\(\(texto\) => detectUrgencySignal\(texto\)\)/);
     // E nenhum deles voltou a olhar só a última linha do histórico.
     expect(FONTE).not.toMatch(/detectAmbiguousOptOut\(latestInboundSignal\(/);

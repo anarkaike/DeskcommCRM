@@ -188,11 +188,11 @@ import {
   buildHandoffSummary,
   detectAmbiguousOptOut,
   detectHumanHandoffRequest,
-  ehRespostaDeRobo,
   iaVetadaNoEnvio,
   isLeadInHandoff,
   performHumanHandoff,
 } from './human-handoff';
+import { avaliarSinaisDeterministicosDoInbound } from './inbound-deterministic-signals';
 import {
   maybeCompact,
   renderCompactedSummary,
@@ -229,7 +229,6 @@ import {
 import { composeSystemPrompt, loadOrgMemory, memoriaEscritaPorPessoas, renderOrgMemory } from './org-memory';
 import {
   loadConversationAgentConfig,
-  matchesHandoffKeyword,
   overrideLlmDoAgente,
   type PublishedAgentConfig,
 } from './agent-config';
@@ -2518,13 +2517,12 @@ export async function deteccoesDeterministicasDoAssistido(
   // é o desenho do autor da issue: quem lê a mensagem é o modelo, e ele sabe
   // reconhecer robô. A palavra-chave CONFIGURADA na tela não passa pela guarda: é
   // escolha de quem opera o agente, e não a regra que esta issue corrige.
-  if (
-    inboundsPendentes.some(
-      (texto) =>
-        (detectHumanHandoffRequest(texto) && !ehRespostaDeRobo(texto, historicoDoTurno)) ||
-        matchesHandoffKeyword(texto, agent.handoffKeywords),
-    )
-  ) {
+  const sinaisDoInbound = avaliarSinaisDeterministicosDoInbound({
+    mensagensPendentes: inboundsPendentes,
+    historico: historicoDoTurno,
+    palavrasConfiguradas: agent.handoffKeywords,
+  });
+  if (sinaisDoInbound.pedidoHumano) {
     const briefing = montarBriefingDaPassagem({
       checkpoint: await latestCheckpoint(pool, tenantId, leadId),
       pendentesDoCliente: inboundsPendentes,
@@ -2558,7 +2556,7 @@ export async function deteccoesDeterministicasDoAssistido(
 
   // STOP AMBÍGUO — o rascunho pendente NÃO segura este ramo: o pedido de parar
   // vale por si, e é ele que cancela os follow-ups agendados (LGPD #1648).
-  if (inboundsPendentes.some((texto) => detectAmbiguousOptOut(texto))) {
+  if (sinaisDoInbound.optOutAmbiguo) {
     const briefing = montarBriefingDaPassagem({
       checkpoint: await latestCheckpoint(pool, tenantId, leadId),
       pendentesDoCliente: inboundsPendentes,
@@ -3918,6 +3916,11 @@ async function executarTurnoDoAgente(
   const mensagemDoJob =
     currentInboundText ?? latestInboundSignal(openingContext.context.messages);
   const inboundsPendentes = inboundsNaoRespondidos(openingContext.context.messages);
+  const sinaisDoInbound = avaliarSinaisDeterministicosDoInbound({
+    mensagensPendentes: inboundsPendentes,
+    historico: openingContext.context.messages,
+    palavrasConfiguradas: agentConfig?.handoffKeywords ?? [],
+  });
   // A GUARDA DO MENU DE ROBÔ (issue 3106): o casamento determinístico segue
   // existindo, mas NÃO passa a conversa quando o que casou é fala de automação do
   // outro lado — menu de opções numeradas ("4 - Falar com um atendente"), mensagem
@@ -3928,12 +3931,7 @@ async function executarTurnoDoAgente(
   // do modelo e sem gastar token quando ela barra).
   if (
     !preview &&
-    inboundsPendentes.some(
-      (texto) =>
-        (detectHumanHandoffRequest(texto) &&
-          !ehRespostaDeRobo(texto, openingContext.context.messages)) ||
-        (agentConfig !== null && matchesHandoffKeyword(texto, agentConfig.handoffKeywords)),
-    )
+    sinaisDoInbound.pedidoHumano
   ) {
     const aviso = await avisarLeadDaEscalacao(pool, avisoDaEscalacao().ids, {
       ...avisoDaEscalacao().base,
@@ -3972,7 +3970,7 @@ async function executarTurnoDoAgente(
   // (bot_silenced_until='infinity', que SOBREVIVE à leitura do CRM que sobrescreve o cache
   // is_opted_out) e escala à inbox para o humano confirmar o opt-out real (is_blocked) no
   // CRM. Cancela os follow-ups agendados de tabela. Nada disso reverte (regra dura nº 2).
-  if (!preview && inboundsPendentes.some((texto) => detectAmbiguousOptOut(texto))) {
+  if (!preview && sinaisDoInbound.optOutAmbiguo) {
     // O aviso daqui NÃO fala em atendente — quem pediu para parar não quer ouvir
     // sobre atendimento (`textoDoAviso`, motivo `suspeita_de_opt_out`). Ele
     // CONFIRMA a parada, que é o padrão de mensageria para um opt-out, e diz que
