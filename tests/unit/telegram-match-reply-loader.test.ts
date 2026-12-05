@@ -52,7 +52,7 @@ function fonte(rows: EnrollmentRow[], pageSize: number): MatchReplyTelegramSnaps
       return rows.filter((row) => !afterId || row.id > afterId).slice(0, limit);
     },
     async loadSnapshot(row) {
-      return { enrollment: row, node: {} as never, edges: [], lead: {} } as never;
+      return { enrollment: row, node: {} as never, edges: [], lead: {}, events: [] } as never;
     },
   };
 }
@@ -87,7 +87,7 @@ describe("carregarSnapshotsMatchReplyTelegram", () => {
     vi.spyOn(source, "loadSnapshot").mockImplementation(async (row) =>
       row.id === "b"
         ? null
-        : ({ enrollment: row, node: {} as never, edges: [], lead: {} } as never),
+        : ({ enrollment: row, node: {} as never, edges: [], lead: {}, events: [] } as never),
     );
 
     const resultado = await carregarSnapshotsMatchReplyTelegram(source, {
@@ -302,6 +302,14 @@ describe("carregarSnapshotsMatchReplyTelegram", () => {
     expect(snapshot).toMatchObject({
       enrollment: enrollmentRow,
       node: { id: "node-1", type: "match_reply" },
+      events: [
+        {
+          node_id: "node-1",
+          idempotency_key: "node-1:1",
+          event_type: "ai_classified",
+          payload: { class: "interessado" },
+        },
+      ],
       lead: {
         tags: ["cliente"],
         contact_name: "Contato",
@@ -338,6 +346,7 @@ describe("carregarSnapshotsMatchReplyTelegram", () => {
         },
       ] as FlowEdge[],
       lead: { lead_stage: null, tags: [], steps_taken: 1, last_outcome: null },
+      events: [],
     }));
     source.loadSnapshot = loadSnapshot;
     const inbound = {

@@ -9,6 +9,7 @@ import {
   avaliarLoteMatchReplyInboundExato,
   ultimoDesfechoDe,
   type EnrollmentRow,
+  type EnrollmentEventRef,
   type ExactInboundMatchReplyCandidate,
   type LeadFacts,
 } from "./node-handlers";
@@ -29,6 +30,11 @@ export interface TelegramInboundReplyEvidence extends TelegramInboundMessageRefe
   text: string;
 }
 
+/** Snapshot do candidate com a trilha real para materialização pura posterior. */
+export interface TelegramExactInboundMatchReplyCandidate extends ExactInboundMatchReplyCandidate {
+  events: EnrollmentEventRef[];
+}
+
 export interface MatchReplyTelegramSnapshotSource {
   loadInboundEvidence(
     reference: TelegramInboundMessageReference,
@@ -41,7 +47,7 @@ export interface MatchReplyTelegramSnapshotSource {
     pageSize: number,
   ): Promise<readonly EnrollmentRow[]>;
   /** Retorna null quando a enrollment está em outro tipo de nó de espera. */
-  loadSnapshot(enrollment: EnrollmentRow): Promise<ExactInboundMatchReplyCandidate | null>;
+  loadSnapshot(enrollment: EnrollmentRow): Promise<TelegramExactInboundMatchReplyCandidate | null>;
 }
 
 export interface MatchReplyTelegramSnapshotBatch {
@@ -50,7 +56,7 @@ export interface MatchReplyTelegramSnapshotBatch {
   /** Todas as waiting_reply lidas, também as que não são match_reply. */
   enrollments: EnrollmentRow[];
   /** Subconjunto que pode ser avaliado pelo matcher puro match_reply. */
-  candidates: ExactInboundMatchReplyCandidate[];
+  candidates: TelegramExactInboundMatchReplyCandidate[];
   /** IDs classificados pelo loader como waiting_reply em outro tipo de nó. */
   non_match_reply_enrollment_ids: string[];
 }
@@ -83,7 +89,7 @@ export async function carregarSnapshotsMatchReplyTelegram(
   }
 
   const enrollments: EnrollmentRow[] = [];
-  const candidates: ExactInboundMatchReplyCandidate[] = [];
+  const candidates: TelegramExactInboundMatchReplyCandidate[] = [];
   const nonMatchReplyEnrollmentIds: string[] = [];
   const seenIds = new Set<string>();
   let afterId: string | null = null;
@@ -295,6 +301,7 @@ export function createSupabaseMatchReplyTelegramSnapshotSource(
         node: node as Extract<FlowNode, { type: "match_reply" }>,
         edges: graph.edges as FlowEdge[],
         lead,
+        events,
       };
     },
   };
