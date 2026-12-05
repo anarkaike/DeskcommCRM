@@ -14,7 +14,7 @@ const rpcEnd = migration.indexOf(
 );
 const rpc = migration.slice(rpcStart, rpcEnd);
 
-describe("Telegram exact match_reply decision RPC", () => {
+describe("Telegram fenced match_reply decision persistence RPC", () => {
   it("keeps the migration and baseline byte-for-byte in sync", () => {
     expect(baseline).toContain(migration.trim());
   });
@@ -52,7 +52,10 @@ describe("Telegram exact match_reply decision RPC", () => {
     );
   });
 
-  it("accepts only the follow-up owner when match_reply and the earlier gates agree", () => {
+  it("validates the caller-supplied follow-up decision envelope and its service-role ACL", () => {
+    // This RPC validates source/state and persists an application decision atomically.
+    // The canonical graph matcher and menu/human gates must be executed by its caller;
+    // these sentinel fields are not proof that the response matched a configured branch.
     expect(rpc).toContain("p_decision_context ->> 'match_reply' is distinct from 'turn'");
     expect(rpc).toContain("p_decision_context ->> 'menu_gate' is distinct from 'not_handled'");
     expect(rpc).toContain("p_decision_context ->> 'human_gate' is distinct from 'not_pending'");
