@@ -1,0 +1,66 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+
+const migration = readFileSync(
+  "supabase/migrations/20261205120000_9749_telegram_match_reply_decision_atomic.sql",
+  "utf8",
+);
+const baseline = readFileSync("supabase/baseline.sql", "utf8");
+const rpcStart = migration.indexOf(
+  "create or replace function public.fn_telegram_match_reply_decide_claimed",
+);
+const rpcEnd = migration.indexOf(
+  "revoke all on function public.fn_telegram_match_reply_decide_claimed",
+);
+const rpc = migration.slice(rpcStart, rpcEnd);
+
+describe("Telegram exact match_reply decision RPC", () => {
+  it("keeps the migration and baseline byte-for-byte in sync", () => {
+    expect(baseline).toContain(migration.trim());
+  });
+
+  it("checks claim, exact source, service lock and enrollment lock in order", () => {
+    const claim = rpc.indexOf("fn_event_log_assert_claim");
+    const archive = rpc.indexOf("from public.webhook_events_log");
+    const message = rpc.indexOf("select m.sent_at");
+    const messageLock = rpc.indexOf("for update of m");
+    const serviceLock = rpc.indexOf("fn_service_lock");
+    const enrollmentLock = rpc.indexOf("for update", rpc.indexOf("select * into v_enrollment"));
+
+    expect(claim).toBeGreaterThan(-1);
+    expect(claim).toBeLessThan(archive);
+    expect(archive).toBeLessThan(message);
+    expect(message).toBeLessThan(messageLock);
+    expect(messageLock).toBeLessThan(serviceLock);
+    expect(message).toBeLessThan(serviceLock);
+    expect(serviceLock).toBeLessThan(enrollmentLock);
+    expect(rpc).toContain("v_message_sent_at < v_enrollment.updated_at");
+    expect(rpc).toContain("m.conversation_id = p_conversation_id");
+    expect(rpc).toMatch(/followup_flow_versions[\s\S]*n ->> 'type' = 'match_reply'/);
+  });
+
+  it("applies the fenced step before the owner intent and fails closed on partial replay", () => {
+    const step = rpc.indexOf("fn_telegram_followup_apply_step_claimed");
+    const decision = rpc.indexOf("fn_telegram_decide_inbound_claimed");
+
+    expect(step).toBeGreaterThan(-1);
+    expect(decision).toBeGreaterThan(step);
+    expect(rpc).toContain("telegram_match_reply_partial_replay");
+    expect(rpc).toContain("telegram_match_reply_step_incomplete");
+    expect(rpc).toContain(
+      "v_existing_decision.decision_context is distinct from p_decision_context",
+    );
+  });
+
+  it("accepts only the follow-up owner when match_reply and the earlier gates agree", () => {
+    expect(rpc).toContain("p_decision_context ->> 'match_reply' is distinct from 'turn'");
+    expect(rpc).toContain("p_decision_context ->> 'menu_gate' is distinct from 'not_handled'");
+    expect(rpc).toContain("p_decision_context ->> 'human_gate' is distinct from 'not_pending'");
+    expect(rpc).toContain("p_decision_context ->> 'response_eligible' is distinct from 'yes'");
+    expect(rpc).toContain("p_intent #>> '{payload,followup_enrollment_id}'");
+    expect(migration).toMatch(
+      /revoke all on function public\.fn_telegram_match_reply_decide_claimed\([\s\S]*grant execute on function public\.fn_telegram_match_reply_decide_claimed\([\s\S]*to service_role;/,
+    );
+    expect(migration).toContain(") to service_role;");
+  });
+});
