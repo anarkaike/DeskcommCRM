@@ -12,8 +12,15 @@ import type { DecisaoDaConversa } from "@/lib/ai/elegibilidade/gate";
 import { lerPassoPreparadoDoMenu, type PreparacaoDoMenu } from "@/lib/atendimento/menu/atender";
 import type { PassoDoMenu } from "@/lib/atendimento/menu/decisao";
 import type { MatchReplyTelegramEvaluatedBatch } from "@/lib/followup/telegram-match-reply-loader";
+import {
+  prepararMaterializacaoDoFollowup,
+  type MaterializacaoDoFollowup,
+} from "@/lib/followup/materializacao";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+// Mantém um snapshot privado para materialização. Object.freeze não sela slots
+// internos de Date, por isso não usamos os objetos expostos pelo plano.
+const snapshotsPrivadosDosPlanos = new WeakMap<object, TelegramResponseOwnerPlan>();
 
 /** Envelope de identidade para o plano; não prova que a claim ainda está viva. */
 export interface TelegramInboundIdentityEnvelope {
@@ -46,8 +53,16 @@ export type TelegramResponseOwner =
 export interface TelegramResponseOwnerPlan {
   scope: TelegramInboundIdentityEnvelope;
   owner: TelegramResponseOwner;
-  /** Mantém snapshots, evidência e resultados completos para o aplicador fenced em lote. */
+  /** Snapshot separado e congelado para o aplicador fenced em lote. */
   followups: MatchReplyTelegramEvaluatedBatch;
+}
+
+export interface TelegramPreparedFollowupStep {
+  enrollment_id: string;
+  organization_id: string;
+  contact_id: string;
+  revision: number;
+  materialization: MaterializacaoDoFollowup;
 }
 
 export interface TelegramResponseOwnerInput {
@@ -182,6 +197,17 @@ function validarIdentidadeDaEntrada(scope: TelegramInboundIdentityEnvelope): voi
   }
 }
 
+function clonarEcongelarProfundamente<T>(value: T): T {
+  const clone = structuredClone(value);
+  const congelar = (item: unknown): void => {
+    if (!item || typeof item !== "object" || Object.isFrozen(item)) return;
+    for (const child of Object.values(item)) congelar(child);
+    Object.freeze(item);
+  };
+  congelar(clone);
+  return clone;
+}
+
 function passoDaPreparacaoDoMenu(input: TelegramResponseOwnerInput): PassoDoMenu | null {
   if (!input.menu_preparation) return null;
   const result = lerPassoPreparadoDoMenu(
@@ -260,9 +286,106 @@ export function comporOwnerDaEntradaTelegram(
     }
   }
 
-  return {
-    scope: { ...input.scope },
+  const snapshot = {
+    scope: input.scope,
     owner,
     followups: input.followups,
-  };
+  } as TelegramResponseOwnerPlan;
+  const plan = clonarEcongelarProfundamente(snapshot);
+  snapshotsPrivadosDosPlanos.set(plan, clonarEcongelarProfundamente(snapshot));
+  return plan;
+}
+
+/**
+ * Prepara os passos canônicos do lote escolhido, sem gravar estado, criar job,
+ * despachar resposta ou enviar mensagem. A gravação futura precisa CAS por
+ * revision dentro da RPC que valida o claim; este snapshot não concede posse.
+ * O resultado é materialização de domínio, não o DTO aceito pela RPC de escrita.
+ */
+export function prepararPassosFollowupDaEntradaTelegram(
+  plan: TelegramResponseOwnerPlan,
+  updatedAt: string,
+): TelegramPreparedFollowupStep[] {
+  const trustedPlan = snapshotsPrivadosDosPlanos.get(plan);
+  if (!trustedPlan) {
+    throw new Error("telegram_response_owner_plan_not_composed");
+  }
+  if (trustedPlan.owner.kind !== "followup_batch") return [];
+  if (!Number.isFinite(Date.parse(updatedAt))) {
+    throw new Error("telegram_response_owner_materialization_time_invalid");
+  }
+
+  const ids = [...trustedPlan.owner.enrollment_ids].sort();
+  if (ids.length === 0 || new Set(ids).size !== ids.length) {
+    throw new Error("telegram_response_owner_followup_batch_invalid");
+  }
+  const expectedIds = trustedPlan.followups.evaluations
+    .filter(
+      (item) =>
+        item.evaluation.eligible &&
+        item.evaluation.match_reply === "turn" &&
+        item.evaluation.result.kind === "advance",
+    )
+    .map((item) => item.enrollment_id)
+    .sort();
+  if (ids.length !== expectedIds.length || ids.some((id, index) => id !== expectedIds[index])) {
+    throw new Error("telegram_response_owner_followup_batch_incomplete");
+  }
+  const candidateById = new Map(
+    trustedPlan.followups.candidates.map((candidate) => [candidate.enrollment.id, candidate]),
+  );
+  const evaluationById = new Map(
+    trustedPlan.followups.evaluations.map((item) => [item.enrollment_id, item]),
+  );
+  if (
+    candidateById.size !== trustedPlan.followups.candidates.length ||
+    evaluationById.size !== trustedPlan.followups.evaluations.length
+  ) {
+    throw new Error("telegram_response_owner_followup_batch_duplicate");
+  }
+
+  return ids.map((enrollmentId) => {
+    const candidate = candidateById.get(enrollmentId);
+    const evaluated = evaluationById.get(enrollmentId);
+    if (
+      !candidate ||
+      !evaluated ||
+      candidate.enrollment.organization_id !== trustedPlan.scope.organization_id ||
+      candidate.enrollment.status !== "waiting_reply" ||
+      candidate.node.type !== "match_reply" ||
+      candidate.node.id !== candidate.enrollment.current_node_id ||
+      !trustedPlan.followups.allowed_contact_ids.includes(candidate.enrollment.contact_id) ||
+      trustedPlan.followups.inbound.organization_id !== trustedPlan.scope.organization_id ||
+      trustedPlan.followups.inbound.message_id !== trustedPlan.scope.message_id ||
+      !Array.isArray(candidate.events) ||
+      evaluated.contact_id !== candidate.enrollment.contact_id ||
+      !evaluated.evaluation.eligible ||
+      evaluated.evaluation.match_reply !== "turn" ||
+      evaluated.evaluation.result.kind !== "advance" ||
+      evaluated.evaluation.message_id !== trustedPlan.scope.message_id ||
+      evaluated.evaluation.sent_at !== trustedPlan.followups.inbound.sent_at
+    ) {
+      throw new Error("telegram_response_owner_followup_candidate_invalid");
+    }
+
+    const revision = candidate.enrollment.revision;
+    if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) {
+      throw new Error("telegram_response_owner_followup_revision_invalid");
+    }
+
+    return {
+      enrollment_id: enrollmentId,
+      organization_id: candidate.enrollment.organization_id,
+      contact_id: candidate.enrollment.contact_id,
+      revision,
+      materialization: prepararMaterializacaoDoFollowup({
+        enrollment: candidate.enrollment,
+        node: candidate.node,
+        result: evaluated.evaluation.result,
+        times: { updated_at: updatedAt },
+        inboundReply: trustedPlan.followups.inbound.text.trim() || null,
+        events: candidate.events,
+      }),
+    };
+  });
 }

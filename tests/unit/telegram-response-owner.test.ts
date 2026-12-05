@@ -4,7 +4,10 @@ import type { DecisaoDaConversa } from "@/lib/ai/elegibilidade/gate";
 import { prepararAtendimentoDoMenu, type PreparacaoDoMenu } from "@/lib/atendimento/menu/atender";
 import { CHAVE_NO_SETTINGS } from "@/lib/atendimento/menu/modelo";
 import type { MatchReplyTelegramEvaluatedBatch } from "@/lib/followup/telegram-match-reply-loader";
-import { comporOwnerDaEntradaTelegram } from "@/lib/channels/bot/telegram-response-owner";
+import {
+  comporOwnerDaEntradaTelegram,
+  prepararPassosFollowupDaEntradaTelegram,
+} from "@/lib/channels/bot/telegram-response-owner";
 import { makeDb } from "@/tests/helpers/stages-db-double";
 
 vi.mock("@/lib/supabase/server", () => ({ createClient: vi.fn() }));
@@ -176,6 +179,84 @@ describe("comporOwnerDaEntradaTelegram", () => {
       owner: { kind: "followup_batch", enrollment_ids: ["enrollment-a", "enrollment-b"] },
       followups,
     });
+  });
+
+  it("materializa o lote inteiro pela lógica canônica e usa os eventos preservados no save_to", () => {
+    const followups = batch([
+      { id: "enrollment-a", contactId: IDS.contact, evaluation: avaliacaoTurn("a") },
+      { id: "enrollment-b", contactId: IDS.twin, evaluation: avaliacaoTurn("b") },
+    ]);
+    const candidates = followups.candidates as unknown as Array<{
+      enrollment: { revision?: number; steps_taken: number };
+      node: unknown;
+      events: Array<Record<string, unknown>>;
+    }>;
+    for (const [index, candidate] of candidates.entries()) {
+      candidate.enrollment.revision = index + 3;
+      candidate.enrollment.steps_taken = index + 1;
+      candidate.node = {
+        id: "node-1",
+        type: "match_reply",
+        config: {
+          save_to: { kind: "lead_custom", key: "resposta_{{volta}}" },
+          if_exists: "overwrite",
+        },
+      };
+      candidate.events = [
+        {
+          node_id: "node-1",
+          idempotency_key: "node-1:0",
+          event_type: "repeat_started",
+          payload: { repeat_index: 2, repeat_total: 3 },
+        },
+      ];
+    }
+
+    const plan = comporOwnerDaEntradaTelegram(entrada({ followups }));
+    expect(Object.isFrozen(plan.followups.evaluations)).toBe(true);
+    expect(() => plan.followups.evaluations.pop()).toThrow();
+    if (plan.owner.kind !== "followup_batch") throw new Error("expected_followup_batch");
+    expect(() => plan.owner.enrollment_ids.pop()).toThrow();
+    plan.followups.evaluations[0]!.evaluation.result.next_eval_at.setTime(
+      Date.parse("2030-01-01T00:00:00.000Z"),
+    );
+    const steps = prepararPassosFollowupDaEntradaTelegram(plan, "2026-12-05T13:00:00.000Z");
+
+    expect(steps.map((step) => step.enrollment_id)).toEqual(["enrollment-a", "enrollment-b"]);
+    expect(steps[0]).toMatchObject({
+      revision: 3,
+      materialization: {
+        step: { node_id: "node-1", idempotency_key: "node-1:1", event_type: "node_advanced" },
+        patch: {
+          current_node_id: "next-a",
+          status: "active",
+          steps_taken: 2,
+          next_eval_at: "2026-12-05T12:00:02.000Z",
+        },
+        savedReply: { save_to: { kind: "lead_custom", key: "resposta_2" }, value: "Sim" },
+      },
+    });
+    expect(steps[1]?.revision).toBe(4);
+  });
+
+  it("falha fechado se faltar revision para o CAS futuro", () => {
+    const followups = batch([
+      { id: "enrollment-a", contactId: IDS.contact, evaluation: avaliacaoTurn("a") },
+    ]);
+    const candidates = followups.candidates as unknown as Array<{ events: unknown[] }>;
+    candidates[0]!.events = [];
+    const plan = comporOwnerDaEntradaTelegram(entrada({ followups }));
+    expect(() => prepararPassosFollowupDaEntradaTelegram(plan, "2026-12-05T13:00:00.000Z")).toThrow(
+      "telegram_response_owner_followup_revision_invalid",
+    );
+  });
+
+  it("recusa plano copiado fora do compositor confiável", () => {
+    const plan = comporOwnerDaEntradaTelegram(entrada());
+    const copy = { ...plan };
+    expect(() => prepararPassosFollowupDaEntradaTelegram(copy, "2026-12-05T13:00:00.000Z")).toThrow(
+      "telegram_response_owner_plan_not_composed",
+    );
   });
 
   it("aplica os gates terminais antes de qualquer owner automático", () => {
