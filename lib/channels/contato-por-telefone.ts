@@ -84,24 +84,27 @@ async function contatoDonoDoExtra(
   admin: SupabaseClient,
   orgId: string,
   rawPhone: string,
+  strict = false,
 ): Promise<{ contactId: string; numero: string } | null> {
   const numero = canonicalPhoneBR(rawPhone);
   if (!numero) return null;
-  const { data: extra } = await admin
+  const { data: extra, error: extraError } = await admin
     .from("contact_phones")
     .select("contact_id")
     .eq("organization_id", orgId)
     .eq("phone_number", numero)
     .maybeSingle();
+  if (strict && extraError) throw new Error("telegram_contact_twin_lookup_failed");
   const contactId = (extra as { contact_id: string } | null)?.contact_id;
   if (!contactId) return null;
-  const { data: viva } = await admin
+  const { data: viva, error: ownerError } = await admin
     .from("contacts")
     .select("id")
     .eq("organization_id", orgId)
     .eq("id", contactId)
     .is("is_merged_into", null)
     .maybeSingle();
+  if (strict && ownerError) throw new Error("telegram_contact_twin_lookup_failed");
   if (!viva) return null;
   return { contactId, numero };
 }
@@ -303,32 +306,36 @@ export async function idsDoContatoEGemeos(
   admin: SupabaseClient,
   orgId: string,
   contactId: string,
+  options?: { strict?: boolean },
 ): Promise<string[]> {
+  const strict = options?.strict === true;
   const ids = new Set<string>([contactId]);
-  const { data: me } = await admin
+  const { data: me, error: meError } = await admin
     .from("contacts")
     .select("phone_number")
     .eq("organization_id", orgId)
     .eq("id", contactId)
     .maybeSingle();
+  if (strict && (meError || !me)) throw new Error("telegram_contact_twin_lookup_failed");
   const phone = typeof me?.phone_number === "string" ? me.phone_number : null;
   if (!phone) return [...ids];
   const variantes = phoneLookupVariants(phone);
   if (variantes.length === 0) return [...ids];
   // Aqui NÃO se escolhe uma: o objetivo é o conjunto inteiro dos gêmeos, e
   // `limit` nenhum entra. Esta busca nunca teve o defeito das outras.
-  const { data: gemeos } = await admin
+  const { data: gemeos, error: twinsError } = await admin
     .from("contacts")
     .select("id")
     .eq("organization_id", orgId)
     .in("phone_number", variantes)
     .is("is_merged_into", null);
+  if (strict && twinsError) throw new Error("telegram_contact_twin_lookup_failed");
   for (const row of gemeos ?? []) {
     if (typeof row.id === "string") ids.add(row.id);
   }
   // A ficha que tem este número como EXTRA também é gêmea: a mensagem que chega
   // por ele pertence a ela, e o follow-up precisa vê-la como o mesmo contato.
-  const dona = await contatoDonoDoExtra(admin, orgId, phone);
+  const dona = await contatoDonoDoExtra(admin, orgId, phone, strict);
   if (dona) ids.add(dona.contactId);
   return [...ids];
 }

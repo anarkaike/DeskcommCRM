@@ -52,7 +52,11 @@ interface Filtro {
  * cada um em `filtros`, para o teste poder perguntar "a consulta aos extras
  * filtrou por organização?".
  */
-function fakeAdmin(banco: Banco, filtros: Filtro[] = []) {
+function fakeAdmin(
+  banco: Banco,
+  filtros: Filtro[] = [],
+  errors: Partial<Record<keyof Banco, Error>> = {},
+) {
   return {
     from(tabela: string) {
       const linhas = banco[tabela as keyof Banco] ?? [];
@@ -90,11 +94,11 @@ function fakeAdmin(banco: Banco, filtros: Filtro[] = []) {
         },
         maybeSingle() {
           const primeira = projeta(limite !== null ? resultado.slice(0, limite) : resultado)[0] ?? null;
-          return Promise.resolve({ data: primeira, error: null });
+          return Promise.resolve({ data: errors[tabela as keyof Banco] ? null : primeira, error: errors[tabela as keyof Banco] ?? null });
         },
         then(onF: (v: unknown) => unknown, onR?: (e: unknown) => unknown) {
           const corte = projeta(limite !== null ? resultado.slice(0, limite) : resultado);
-          return Promise.resolve({ data: corte, error: null }).then(onF, onR);
+          return Promise.resolve({ data: errors[tabela as keyof Banco] ? null : corte, error: errors[tabela as keyof Banco] ?? null }).then(onF, onR);
         },
       };
       return b;
@@ -239,6 +243,25 @@ describe("gêmeos e pilhas de números", () => {
     const ids = await idsDoContatoEGemeos(fakeAdmin(banco), ORG, "msg");
 
     expect(ids).toEqual(expect.arrayContaining(["msg", "dona"]));
+  });
+
+  it("modo estrito não trata erro de consulta dos contatos gêmeos como conjunto completo", async () => {
+    const banco: Banco = {
+      contacts: [
+        { id: "msg", organization_id: ORG, phone_number: SEM_NONO, is_merged_into: null },
+        { id: "gemea", organization_id: ORG, phone_number: COM_NONO, is_merged_into: null },
+      ],
+      contact_phones: [],
+    };
+
+    await expect(
+      idsDoContatoEGemeos(
+        fakeAdmin(banco, [], { contacts: new Error("contacts unavailable") }),
+        ORG,
+        "msg",
+        { strict: true },
+      ),
+    ).rejects.toThrow("telegram_contact_twin_lookup_failed");
   });
 
   it("contatosDonosDosExtras devolve número canônico -> dona, e só fichas vivas", async () => {
