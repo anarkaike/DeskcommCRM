@@ -25,6 +25,10 @@ describe("Telegram fenced match_reply decision persistence RPC", () => {
   });
 
   it("defines a closed, two-UUID payload for the follow-up intent", () => {
+    expect(followupPayloadMigration).toContain("begin;");
+    expect(followupPayloadMigration).toContain(
+      "lock table public.telegram_inbound_response_decisions in share row exclusive mode;",
+    );
     expect(followupPayloadMigration).toContain(
       "intent_payload - 'followup_enrollment_id' - 'inbound_message_id' = '{}'::jsonb",
     );
@@ -33,6 +37,7 @@ describe("Telegram fenced match_reply decision persistence RPC", () => {
     expect(followupPayloadMigration).toContain(
       "validate constraint telegram_inbound_response_followup_payload_check",
     );
+    expect(followupPayloadMigration.trimEnd().endsWith("commit;")).toBe(true);
   });
 
   it("checks claim, exact source, service lock and enrollment lock in order", () => {

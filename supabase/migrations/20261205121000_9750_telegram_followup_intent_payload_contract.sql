@@ -1,5 +1,11 @@
 -- manifest: Restrict a durable followup_turn intent to the enrollment and exact inbound message it advances.
 
+begin;
+
+-- Block concurrent writes before checking legacy rows, so the preflight and
+-- validated constraint cover one stable table state.
+lock table public.telegram_inbound_response_decisions in share row exclusive mode;
+
 do $$
 declare
   v_has_legacy_payload boolean;
@@ -45,3 +51,5 @@ $$;
 
 alter table public.telegram_inbound_response_decisions
   validate constraint telegram_inbound_response_followup_payload_check;
+
+commit;
