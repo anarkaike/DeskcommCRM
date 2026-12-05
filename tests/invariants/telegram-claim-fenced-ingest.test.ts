@@ -11,6 +11,7 @@ function fixture(
     username?: string;
     text?: string;
     chatType?: string;
+    telegramMessageId?: number;
   } = {},
 ) {
   const suffix = randomUUID().replaceAll("-", "");
@@ -24,7 +25,7 @@ function fixture(
   const body = JSON.stringify({
     update_id: Number(updateId),
     message: {
-      message_id: 15,
+      message_id: input.telegramMessageId ?? 15,
       date: 1_767_000_000,
       chat: { id: 5551, type: input.chatType ?? "private" },
       from: {
@@ -93,13 +94,14 @@ function fixture(
     botId,
     displayName,
     text: input.text ?? "mensagem de fencing",
+    telegramMessageId: input.telegramMessageId ?? 15,
   };
 }
 
 function ingest(f: ReturnType<typeof fixture>, token: string, displayName = f.displayName): string {
   return sql(`select public.fn_telegram_ingest_claimed(
     '${f.eventId}', '${token}', '${f.organizationId}', '${f.archiveId}', '${f.sessionId}',
-    '42', '5551', '15', '${f.text.replaceAll("'", "''")}',
+    '42', '5551', '${f.telegramMessageId}', '${f.text.replaceAll("'", "''")}',
     to_timestamp(1767000000), '${displayName}'
   )::text`);
 }
@@ -450,6 +452,76 @@ function openFollowupClarification(
   )::text`);
 }
 
+function secondTelegramInbound(
+  f: ReturnType<typeof fixture>,
+  telegramMessageId: number,
+  text: string,
+): {
+  fixture: ReturnType<typeof fixture>;
+  ingested: { message_id: string; contact_id: string; conversation_id: string };
+} {
+  const timestamp = 1_767_000_000;
+  const body = JSON.stringify({
+    update_id: Number(`${Date.now()}${Math.floor(Math.random() * 1000)}`),
+    message: {
+      message_id: telegramMessageId,
+      date: timestamp,
+      chat: { id: 5551, type: "private" },
+      from: { id: 42, is_bot: false, first_name: "Ana" },
+      text,
+    },
+  }).replaceAll("'", "''");
+  sql(`insert into public.webhook_events_log (
+      organization_id, channel_session_id, provider, raw_body, status, valid_signature
+    ) values (
+      '${f.organizationId}', '${f.sessionId}', 'telegram', '${body}', 'received', true
+    )`);
+  const row = sql(`select json_build_object(
+      'archive_id', w.id, 'event_id', e.id
+    )::text
+    from public.webhook_events_log w
+    join public.event_log e on e.organization_id=w.organization_id
+      and e.event_type='channel.update_received' and e.entity_kind='webhook_event'
+      and e.entity_id=w.id
+    where w.organization_id='${f.organizationId}' and w.channel_session_id='${f.sessionId}'
+      and w.provider='telegram' and w.raw_body::jsonb #>> '{message,text}'='${text.replaceAll("'", "''")}'
+    order by w.received_at desc limit 1`);
+  const ids = JSON.parse(row) as { archive_id: string; event_id: string };
+  const token = randomUUID();
+  sql(`update public.event_log set status='processing', claim_token='${token}'
+    where id='${ids.event_id}' and organization_id='${f.organizationId}' and status='pending'`);
+  const m2 = {
+    ...f,
+    archiveId: ids.archive_id,
+    eventId: ids.event_id,
+    tokenA: token,
+    text,
+    telegramMessageId,
+  };
+  const ingested = JSON.parse(ingest(m2, token)) as {
+    message_id: string;
+    contact_id: string;
+    conversation_id: string;
+  };
+  applyPageOrigin(m2, token, ingested.message_id, ingested.contact_id, ingested.conversation_id);
+  return { fixture: m2, ingested };
+}
+
+function resolveFollowupClarification(
+  m2: ReturnType<typeof secondTelegramInbound>,
+  token: string,
+  clarificationId: string,
+  selectedEnrollmentIds: string[],
+): string {
+  const ids = selectedEnrollmentIds.length
+    ? `array[${selectedEnrollmentIds.map((id) => `'${id}'::uuid`).join(", ")}]`
+    : "array[]::uuid[]";
+  return sql(`select public.fn_telegram_resolve_followup_clarification_claimed(
+    '${m2.fixture.eventId}', '${token}', '${m2.fixture.organizationId}', '${m2.fixture.archiveId}', '${m2.fixture.sessionId}',
+    '${m2.ingested.message_id}', '${m2.ingested.contact_id}', '${m2.ingested.conversation_id}', '${clarificationId}', ${ids}
+  )::text`);
+}
+
 function applyClaimedFollowupStep(
   f: ReturnType<typeof fixture>,
   token: string,
@@ -694,6 +766,140 @@ describe("Telegram P05.1: cada write core exige o claim vigente", () => {
         from public.telegram_inbound_response_decisions d
         where d.organization_id='${f.organizationId}' and d.message_id='${ingested.message_id}'`),
     ).toBe("clarification_pending:true");
+  });
+
+  it("resolve M2 sob claim mantendo M1 como fonte, com subconjunto e replay estável", () => {
+    const f = fixture({ text: "sim, os dois", telegramMessageId: 15 });
+    sql(`select public.fn_definir_politica_followup_telegram(
+      '${f.organizationId}', 'clarify_ambiguous'
+    )`);
+    const m1 = JSON.parse(ingest(f, f.tokenA));
+    applyPageOrigin(f, f.tokenA, m1.message_id, m1.contact_id, m1.conversation_id);
+    const twin = createTelegramContactTwin(f, m1.contact_id);
+    const sentAt = new Date(1_767_000_000 * 1000).toISOString();
+    const ids = [
+      createFollowupEnrollment(f, m1.contact_id, m1.conversation_id, {
+        status: "waiting_reply",
+        nodeId: "match_reply",
+        nodeType: "match_reply",
+        updatedAt: sentAt,
+      }),
+      createFollowupEnrollment(f, twin.contactId, twin.conversationId, {
+        status: "waiting_reply",
+        nodeId: "match_reply",
+        nodeType: "match_reply",
+        updatedAt: sentAt,
+      }),
+    ].sort();
+    const opened = JSON.parse(
+      openFollowupClarification(
+        f,
+        f.tokenA,
+        m1.message_id,
+        m1.contact_id,
+        m1.conversation_id,
+        ids,
+        "Você quer dizer A ou B?",
+      ),
+    ) as { clarification_id: string };
+    const m2 = secondTelegramInbound(f, 16, "A");
+    const resolve = (token: string, selected = [ids[0]]) =>
+      resolveFollowupClarification(m2, token, opened.clarification_id, selected);
+
+    expect(() => resolve(f.tokenA)).toThrow(/event_log_claim_lost/);
+    expect(
+      sql(`select status from public.telegram_followup_clarifications
+      where id='${opened.clarification_id}'`),
+    ).toBe("pending");
+    expect(() => resolve(m2.fixture.tokenA, [...ids].reverse())).toThrow(/selection_invalid/);
+    expect(() => resolve(m2.fixture.tokenA, [ids[0], ids[0]])).toThrow(/selection_invalid/);
+    expect(() => resolve(m2.fixture.tokenA, [randomUUID()])).toThrow(/outside_snapshot/);
+    expect(
+      sql(`select status from public.telegram_followup_clarifications
+      where id='${opened.clarification_id}'`),
+    ).toBe("pending");
+    expect(JSON.parse(resolve(m2.fixture.tokenA))).toMatchObject({
+      status: "resolved",
+      replayed: false,
+    });
+    expect(JSON.parse(resolve(m2.fixture.tokenA))).toMatchObject({
+      status: "resolved",
+      replayed: true,
+    });
+    expect(
+      sql(`select
+      c.status || ':' || (c.source_message_id='${m1.message_id}')::text || ':' ||
+      (c.resolution_message_id='${m2.ingested.message_id}')::text || ':' ||
+      (c.resolution_event_id='${m2.fixture.eventId}')::text || ':' ||
+      (c.resolution_archive_id='${m2.fixture.archiveId}')::text || ':' ||
+      (c.resolved_enrollment_ids= array['${ids[0]}']::uuid[])::text
+      from public.telegram_followup_clarifications c where c.id='${opened.clarification_id}'`),
+    ).toBe("resolved:true:true:true:true:true");
+    expect(
+      sql(`select
+      d.owner || ':' || (d.intent_payload->>'response_resolution') || ':' ||
+      d.intent_event_id::text || ':' ||
+      (e.payload#>>'{intent_payload,inbound_message_id}'='${m1.message_id}')::text || ':' ||
+      (e.payload#>>'{intent_payload,response_resolution}'='clarification_answer')::text || ':' ||
+      (e.payload#>'{intent_payload,followup_enrollment_ids}'=to_jsonb(array['${ids[0]}']::uuid[]))::text
+      from public.telegram_inbound_response_decisions d
+      join public.event_log e on e.id=d.intent_event_id
+      where d.organization_id='${f.organizationId}' and d.message_id='${m1.message_id}'`),
+    ).toBe(
+      `followup:clarification_pending:${sql(`select intent_event_id::text from public.telegram_followup_clarifications where id='${opened.clarification_id}'`)}:true:true:true`,
+    );
+  });
+
+  it("cancela a clarificação sem ativar a intent M1", () => {
+    const f = fixture({ text: "sim, os dois", telegramMessageId: 15 });
+    sql(`select public.fn_definir_politica_followup_telegram(
+      '${f.organizationId}', 'clarify_ambiguous'
+    )`);
+    const m1 = JSON.parse(ingest(f, f.tokenA));
+    applyPageOrigin(f, f.tokenA, m1.message_id, m1.contact_id, m1.conversation_id);
+    const twin = createTelegramContactTwin(f, m1.contact_id);
+    const sentAt = new Date(1_767_000_000 * 1000).toISOString();
+    const ids = [
+      createFollowupEnrollment(f, m1.contact_id, m1.conversation_id, {
+        status: "waiting_reply",
+        nodeId: "match_reply",
+        nodeType: "match_reply",
+        updatedAt: sentAt,
+      }),
+      createFollowupEnrollment(f, twin.contactId, twin.conversationId, {
+        status: "waiting_reply",
+        nodeId: "match_reply",
+        nodeType: "match_reply",
+        updatedAt: sentAt,
+      }),
+    ].sort();
+    const opened = JSON.parse(
+      openFollowupClarification(
+        f,
+        f.tokenA,
+        m1.message_id,
+        m1.contact_id,
+        m1.conversation_id,
+        ids,
+        "Você quer dizer A ou B?",
+      ),
+    ) as { clarification_id: string };
+    const m2 = secondTelegramInbound(f, 16, "Cancelar");
+    const resolve = () =>
+      resolveFollowupClarification(m2, m2.fixture.tokenA, opened.clarification_id, []);
+    expect(JSON.parse(resolve())).toMatchObject({
+      status: "cancelled",
+      selected_enrollment_ids: [],
+      replayed: false,
+    });
+    expect(JSON.parse(resolve())).toMatchObject({ status: "cancelled", replayed: true });
+    expect(
+      sql(`select c.status || ':' || (c.resolved_enrollment_ids is null)::text || ':' ||
+      (e.status='pending')::text || ':' || (e.payload->>'resolution_state') || ':' ||
+      (e.payload#>>'{intent_payload,response_resolution}')
+      from public.telegram_followup_clarifications c join public.event_log e on e.id=c.intent_event_id
+      where c.id='${opened.clarification_id}'`),
+    ).toBe("cancelled:true:true:cancelled:clarification_pending");
   });
 
   it("persiste respostas salvas por enrollment na mesma transação sem duplicá-las na trilha", () => {
