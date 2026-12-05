@@ -80,6 +80,7 @@ import { aplicarEfeitosPosEntrada, type EntradaDeMensagem } from "@/lib/channels
 import {
   CHAVE_NO_METADATA,
   TETO_DO_RESUMO,
+  aplicarPreparacaoDaOuvidoria,
   atenderOuvidoriaNoWhatsApp,
   comRascunho,
   ehCancelamento,
@@ -87,6 +88,7 @@ import {
   ehFimDoRelato,
   lerRascunho,
   pedeOuvidoria,
+  prepararAtendimentoDaOuvidoria,
   portasDaOuvidoria,
   resumirRelato,
   type EntradaDaOuvidoria,
@@ -264,6 +266,56 @@ describe("rascunho da manifestação", () => {
 // ---------------------------------------------------------------------------
 
 describe("conversa da Ouvidoria no WhatsApp", () => {
+  it("prepara o gate sem efeitos e aplica o snapshot uma única vez", async () => {
+    const registro = db();
+    const supabase = registro.client as unknown as SupabaseClient;
+    const entradaDaVez = entrada({
+      texto: "ouvidoria: o pedido não chegou",
+      messageId: "preparar-1",
+    });
+    const registroPortas: Array<{ texto: string; chave: string }> = [];
+    const regras = portas(registro, registroPortas);
+
+    const preparado = await prepararAtendimentoDaOuvidoria(supabase, entradaDaVez, regras);
+
+    expect(preparado).toMatchObject({ ok: true, motivo: "iniciar" });
+    if (!preparado.ok) throw new Error("A mensagem de reclamação deveria preparar a Ouvidoria.");
+    expect(registro.escritas).toEqual([]);
+    expect(registroPortas).toEqual([]);
+    expect(registro.tabelas.ouvidoria_manifestacoes).toHaveLength(0);
+
+    expect(await aplicarPreparacaoDaOuvidoria(supabase, entradaDaVez, preparado, regras)).toEqual({
+      tratado: true,
+      motivo: "iniciar",
+    });
+    expect(registro.escritas.filter((escrita) => escrita.table === "conversations")).toHaveLength(
+      1,
+    );
+    expect(registroPortas).toHaveLength(1);
+
+    expect(await aplicarPreparacaoDaOuvidoria(supabase, entradaDaVez, preparado, regras)).toEqual({
+      tratado: true,
+      motivo: "reentrega",
+    });
+    expect(registroPortas).toHaveLength(1);
+  });
+
+  it("não prepara posse quando mensagem comum não pertence à Ouvidoria", async () => {
+    const registro = db();
+    const supabase = registro.client as unknown as SupabaseClient;
+    const preparado = await prepararAtendimentoDaOuvidoria(
+      supabase,
+      entrada({ texto: "qual o valor do plano?" }),
+      portas(registro, []),
+    );
+
+    expect(preparado).toEqual({
+      ok: false,
+      resultado: { tratado: false, motivo: "nao_e_ouvidoria" },
+    });
+    expect(registro.escritas).toEqual([]);
+  });
+
   it("abre com as boas-vindas e guarda o relato da PRÓPRIA mensagem de abertura", async () => {
     const registro = db();
     const registroPortas: Array<{ texto: string; chave: string }> = [];

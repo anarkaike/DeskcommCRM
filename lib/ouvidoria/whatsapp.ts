@@ -443,9 +443,47 @@ export interface Atendimento {
     | "descartar"
     | "limite"
     | "reentrega"
-    | "erro_interno";
+    | "erro_interno"
+    | "preparacao_invalida"
+    | "preparacao_incompativel";
   /** Só quando a linha foi gravada — e é o protocolo DELA. */
   manifestacao?: ManifestacaoRegistrada;
+}
+
+export type PreparacaoDaOuvidoria =
+  { ok: false; resultado: Atendimento } | { ok: true; motivo: PassoDaOuvidoria };
+
+interface PreparacaoInternaDaOuvidoria {
+  entrada: Readonly<EntradaDaOuvidoria>;
+  portas: PortasDaOuvidoria;
+  agoraIso: string;
+  metadata: unknown;
+  rascunho: RascunhoDaOuvidoria | null;
+  passo: PassoDaOuvidoria;
+}
+
+const preparacoesValidasDaOuvidoria = new WeakMap<object, PreparacaoInternaDaOuvidoria>();
+const preparacoesConsumidasDaOuvidoria = new WeakSet<object>();
+
+function mesmaEntradaDaOuvidoria(a: EntradaDaOuvidoria, b: EntradaDaOuvidoria): boolean {
+  return (
+    a.organizationId === b.organizationId &&
+    a.conversationId === b.conversationId &&
+    a.contactId === b.contactId &&
+    a.messageId === b.messageId &&
+    a.texto === b.texto
+  );
+}
+
+function clonarEFixar<T>(valor: T): T {
+  const copia = structuredClone(valor);
+  const visitar = (atual: unknown): void => {
+    if (atual === null || typeof atual !== "object" || Object.isFrozen(atual)) return;
+    for (const filho of Object.values(atual)) visitar(filho);
+    Object.freeze(atual);
+  };
+  visitar(copia);
+  return copia;
 }
 
 interface ConversaDaOuvidoria {
@@ -519,11 +557,11 @@ async function gravarRascunho(
  *     oportunidade de venda, que é o defeito que a issue inteira existe para
  *     fechar.
  */
-export async function atenderOuvidoriaNoWhatsApp(
+export async function prepararAtendimentoDaOuvidoria(
   supabase: SupabaseClient,
   entrada: EntradaDaOuvidoria,
   portas: PortasDaOuvidoria,
-): Promise<Atendimento> {
+): Promise<PreparacaoDaOuvidoria> {
   const agora = portas.agora ?? new Date();
 
   // 1) A porta de entrada do módulo. Falha de leitura aqui NÃO desvia: sem saber
@@ -542,28 +580,85 @@ export async function atenderOuvidoriaNoWhatsApp(
       organization_id: entrada.organizationId,
       detail: err instanceof Error ? err.message.slice(0, 160) : "desconhecido",
     });
-    return { tratado: false, motivo: "erro_de_leitura" };
+    return { ok: false, resultado: { tratado: false, motivo: "erro_de_leitura" } };
   }
-  if (!ligada) return { tratado: false, motivo: "modulo_desligado" };
+  if (!ligada) {
+    return { ok: false, resultado: { tratado: false, motivo: "modulo_desligado" } };
+  }
 
   // 2) A conversa. Canal e rascunho saem da MESMA linha — duas leituras da mesma
   //    conversa divergiriam na primeira mensagem que chegasse no meio.
-  const { conversa, falhou } = await lerConversa(
-    supabase,
-    entrada.organizationId,
-    entrada.conversationId,
-  );
-  if (falhou || !conversa) return { tratado: false, motivo: "erro_de_leitura" };
+  let leitura: Awaited<ReturnType<typeof lerConversa>>;
+  try {
+    leitura = await lerConversa(supabase, entrada.organizationId, entrada.conversationId);
+  } catch (err) {
+    logger.warn("[ouvidoria] leitura da conversa falhou no canal do WhatsApp", {
+      organization_id: entrada.organizationId,
+      conversation_id: entrada.conversationId,
+      error: err instanceof Error ? err.message.slice(0, 160) : "desconhecido",
+    });
+    return { ok: false, resultado: { tratado: false, motivo: "erro_de_leitura" } };
+  }
+  const { conversa, falhou } = leitura;
+  if (falhou || !conversa) {
+    return { ok: false, resultado: { tratado: false, motivo: "erro_de_leitura" } };
+  }
   // O fluxo é do WhatsApp (fatia 2). Instagram e Facebook seguem o de hoje até
   // a fatia que os trouxer — e o desvio não pode valer para eles.
-  if (conversa.channel !== "whatsapp") return { tratado: false, motivo: "canal_fora_do_escopo" };
+  if (conversa.channel !== "whatsapp") {
+    return { ok: false, resultado: { tratado: false, motivo: "canal_fora_do_escopo" } };
+  }
 
   const rascunho = lerRascunho(conversa.metadata, agora);
   const passo = decidirPasso({ texto: entrada.texto, rascunho, messageId: entrada.messageId });
 
-  // A partir daqui a conversa É da Ouvidoria quando: já havia rascunho, ou a
-  // mensagem pediu a Ouvidoria. Qualquer erro abaixo continua sem tocar no funil.
-  const daOuvidoria = rascunho !== null || passo === "iniciar";
+  // Sem rascunho nem pedido explícito, a mensagem ainda pertence ao fluxo
+  // comum. A preparação só concede o resultado positivo depois desta fronteira.
+  if (rascunho === null && passo !== "iniciar") {
+    return { ok: false, resultado: { tratado: false, motivo: "nao_e_ouvidoria" } };
+  }
+
+  const preparacao = Object.freeze({ ok: true as const, motivo: passo });
+  preparacoesValidasDaOuvidoria.set(preparacao, {
+    entrada: clonarEFixar(entrada),
+    portas,
+    agoraIso: agora.toISOString(),
+    metadata: clonarEFixar(conversa.metadata),
+    rascunho: rascunho ? clonarEFixar(rascunho) : null,
+    passo,
+  });
+  return preparacao;
+}
+
+/**
+ * Aplica, uma única vez, o snapshot positivo produzido pelo gate read-only.
+ * A aplicação continua no mesmo request do wrapper atual; o snapshot não é
+ * claim, CAS nem autorização para executar depois de outro processo.
+ */
+export async function aplicarPreparacaoDaOuvidoria(
+  supabase: SupabaseClient,
+  entradaRecebida: EntradaDaOuvidoria,
+  preparacao: Extract<PreparacaoDaOuvidoria, { ok: true }>,
+  portas: PortasDaOuvidoria,
+): Promise<Atendimento> {
+  const interna = preparacoesValidasDaOuvidoria.get(preparacao);
+  if (!interna) return { tratado: false, motivo: "preparacao_invalida" };
+  if (!mesmaEntradaDaOuvidoria(interna.entrada, entradaRecebida)) {
+    return { tratado: false, motivo: "preparacao_incompativel" };
+  }
+  if (preparacoesConsumidasDaOuvidoria.has(preparacao)) {
+    return { tratado: true, motivo: "reentrega" };
+  }
+  if (interna.portas !== portas) {
+    return { tratado: true, motivo: "erro_interno" };
+  }
+  preparacoesConsumidasDaOuvidoria.add(preparacao);
+
+  const entrada = interna.entrada as EntradaDaOuvidoria;
+  const agora = new Date(interna.agoraIso);
+  const { metadata, rascunho, passo } = interna;
+  const daOuvidoria = true;
+
   const chave = (sufixo: string): string =>
     `ouvidoria:${entrada.conversationId}:${entrada.messageId ?? "sem-mensagem"}:${sufixo}`;
 
@@ -584,7 +679,7 @@ export async function atenderOuvidoriaNoWhatsApp(
   };
 
   const gravar = (novo: RascunhoDaOuvidoria | null) =>
-    gravarRascunho(supabase, entrada, conversa.metadata, novo);
+    gravarRascunho(supabase, entrada, metadata, novo);
 
   try {
     if (passo === "reentrega") return { tratado: daOuvidoria, motivo: "reentrega" };
@@ -710,6 +805,17 @@ export async function atenderOuvidoriaNoWhatsApp(
     });
     return { tratado: daOuvidoria, motivo: "erro_interno" };
   }
+}
+
+/** Mantém o caminho de produção atual como preparar → aplicar no mesmo request. */
+export async function atenderOuvidoriaNoWhatsApp(
+  supabase: SupabaseClient,
+  entrada: EntradaDaOuvidoria,
+  portas: PortasDaOuvidoria,
+): Promise<Atendimento> {
+  const preparacao = await prepararAtendimentoDaOuvidoria(supabase, entrada, portas);
+  if (!preparacao.ok) return preparacao.resultado;
+  return aplicarPreparacaoDaOuvidoria(supabase, entrada, preparacao, portas);
 }
 
 /**
