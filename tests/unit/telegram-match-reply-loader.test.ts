@@ -4,10 +4,12 @@ import type { EnrollmentRow } from "@/lib/followup/node-handlers";
 import {
   carregarSnapshotsMatchReplyTelegram,
   createSupabaseMatchReplyTelegramSnapshotSource,
+  carregarEAvaliarLoteMatchReplyTelegram,
   type MatchReplyTelegramSnapshotSource,
 } from "@/lib/followup/telegram-match-reply-loader";
 import type { AdminClient } from "@/lib/followup/engine";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import type { FlowEdge, FlowGraph, FlowNode } from "@/lib/followup/graph-schema";
 
 const ORG = "org-1";
 const CONTACT = "contact-1";
@@ -38,6 +40,9 @@ function enrollment(id: string, contactId = CONTACT): EnrollmentRow {
 
 function fonte(rows: EnrollmentRow[], pageSize: number): MatchReplyTelegramSnapshotSource {
   return {
+    async loadInboundEvidence(reference) {
+      return { ...reference, sent_at: "2026-12-05T12:00:01.000Z", text: "Sim" };
+    },
     async resolveContactIds() {
       return [CONTACT, "contact-twin"];
     },
@@ -150,5 +155,227 @@ describe("carregarSnapshotsMatchReplyTelegram", () => {
       ["limit", 37],
       ["gt", "id", "cursor-id"],
     ]);
+  });
+
+  it("adapter Supabase lê a linha inbound pelo escopo completo da mensagem", async () => {
+    const trace: Array<[string, ...unknown[]]> = [];
+    const responses: Record<string, { data: unknown; error: null }> = {
+      messages: {
+        data: {
+          id: "telegram-message-1",
+          organization_id: ORG,
+          contact_id: CONTACT,
+          conversation_id: "conversation-1",
+          channel_session_id: "session-1",
+          direction: "inbound",
+          sent_at: "2026-12-05T12:00:01.000Z",
+          body: "Sim",
+        },
+        error: null,
+      },
+      channel_sessions: { data: { provider: "telegram" }, error: null },
+      conversations: {
+        data: { channel: "telegram", channel_session_id: "session-1" },
+        error: null,
+      },
+    };
+    const admin = {
+      from: (table: string) => {
+        trace.push(["from", table]);
+        type Builder = {
+          select(...args: unknown[]): Builder;
+          eq(...args: unknown[]): Builder;
+          maybeSingle(): Promise<{ data: unknown; error: null }>;
+        };
+        const builder: Builder = {
+          select: (...args) => (trace.push([table, "select", ...args]), builder),
+          eq: (...args) => (trace.push([table, "eq", ...args]), builder),
+          maybeSingle: async () => responses[table]!,
+        };
+        return builder;
+      },
+    } as unknown as SupabaseClient;
+    const source = createSupabaseMatchReplyTelegramSnapshotSource(admin, {} as AdminClient);
+    const reference = {
+      organization_id: ORG,
+      contact_id: CONTACT,
+      conversation_id: "conversation-1",
+      channel_session_id: "session-1",
+      message_id: "telegram-message-1",
+    };
+
+    await expect(source.loadInboundEvidence(reference)).resolves.toEqual({
+      ...reference,
+      sent_at: "2026-12-05T12:00:01.000Z",
+      text: "Sim",
+    });
+    expect(trace).toEqual([
+      ["from", "messages"],
+      [
+        "messages",
+        "select",
+        "id, organization_id, contact_id, conversation_id, channel_session_id, direction, sent_at, body",
+      ],
+      ["messages", "eq", "id", "telegram-message-1"],
+      ["messages", "eq", "organization_id", ORG],
+      ["messages", "eq", "contact_id", CONTACT],
+      ["messages", "eq", "conversation_id", "conversation-1"],
+      ["messages", "eq", "channel_session_id", "session-1"],
+      ["messages", "eq", "direction", "inbound"],
+      ["from", "channel_sessions"],
+      ["channel_sessions", "select", "provider"],
+      ["channel_sessions", "eq", "organization_id", ORG],
+      ["channel_sessions", "eq", "id", "session-1"],
+      ["from", "conversations"],
+      ["conversations", "select", "channel, channel_session_id"],
+      ["conversations", "eq", "organization_id", ORG],
+      ["conversations", "eq", "id", "conversation-1"],
+      ["conversations", "eq", "contact_id", CONTACT],
+    ]);
+
+    responses.channel_sessions = { data: { provider: "waha" }, error: null };
+    await expect(source.loadInboundEvidence(reference)).rejects.toThrow(
+      "telegram_inbound_channel_scope_invalid",
+    );
+  });
+
+  it("adapter carrega grafo/fatos/eventos e não chama métodos de persistência", async () => {
+    const efeitos = vi.fn();
+    const enrollmentRow = enrollment("snapshot-row");
+    const graph = {
+      nodes: [
+        {
+          id: "node-1",
+          type: "match_reply",
+          config: { branches: [], grace_timeout_ms: 60_000 },
+        },
+      ],
+      edges: [],
+    } as unknown as FlowGraph;
+    const followup = {
+      loadFlowGraph: vi.fn(async () => graph),
+      loadFunisDasEtapas: vi.fn(async () => []),
+      loadLeadFacts: vi.fn(async () => ({
+        lead_stage: null,
+        tags: ["cliente"],
+        contact_name: "Contato",
+        custom_fields: { interesse: "produto" },
+      })),
+      loadEnrollmentEvents: vi.fn(async () => [
+        {
+          node_id: "node-1",
+          idempotency_key: "node-1:1",
+          event_type: "ai_classified",
+          payload: { class: "interessado" },
+        },
+      ]),
+      applyEnrollmentStep: efeitos,
+      updateEnrollment: efeitos,
+      insertEnrollmentEvent: efeitos,
+      persistirRespostaFollowup: efeitos,
+    } as unknown as AdminClient;
+    const source = createSupabaseMatchReplyTelegramSnapshotSource({} as SupabaseClient, followup);
+
+    const snapshot = await source.loadSnapshot(enrollmentRow);
+
+    expect(snapshot).toMatchObject({
+      enrollment: enrollmentRow,
+      node: { id: "node-1", type: "match_reply" },
+      lead: {
+        tags: ["cliente"],
+        contact_name: "Contato",
+        custom_fields: { interesse: "produto" },
+        last_outcome: "interessado",
+      },
+    });
+    expect(followup.loadFlowGraph).toHaveBeenCalledOnce();
+    expect(followup.loadLeadFacts).toHaveBeenCalledOnce();
+    expect(followup.loadEnrollmentEvents).toHaveBeenCalledOnce();
+    expect(efeitos).not.toHaveBeenCalled();
+  });
+
+  it("leva a evidência exata da mensagem ao matcher canônico sem produzir efeitos", async () => {
+    const row = enrollment("enrollment-match");
+    const source = fonte([row], 1);
+    const loadSnapshot = vi.fn(async (enrollmentRow: EnrollmentRow) => ({
+      enrollment: enrollmentRow,
+      node: {
+        id: "node-1",
+        type: "match_reply",
+        config: {
+          branches: [{ id: "branch-yes", op: "eq", label: "Sim", pattern: "sim" }],
+          grace_timeout_ms: 60_000,
+        },
+      } as Extract<FlowNode, { type: "match_reply" }>,
+      edges: [
+        {
+          id: "edge-yes",
+          source: "node-1",
+          target: "next-node",
+          priority: 0,
+          condition: { type: "branch", branch_id: "branch-yes" },
+        },
+      ] as FlowEdge[],
+      lead: { lead_stage: null, tags: [], steps_taken: 1, last_outcome: null },
+    }));
+    source.loadSnapshot = loadSnapshot;
+    const inbound = {
+      organization_id: ORG,
+      contact_id: CONTACT,
+      conversation_id: "conversation-1",
+      channel_session_id: "session-1",
+      message_id: "telegram-message-1",
+    };
+    const clock = () => new Date("2026-12-05T12:00:02.000Z");
+
+    const resultado = await carregarEAvaliarLoteMatchReplyTelegram(source, {
+      organization_id: ORG,
+      contact_id: CONTACT,
+      inbound,
+      clock,
+      page_size: 1,
+    });
+
+    expect(resultado.evaluations).toHaveLength(1);
+    expect(resultado.evaluations[0]).toMatchObject({
+      enrollment_id: "enrollment-match",
+      evaluation: {
+        eligible: true,
+        message_id: inbound.message_id,
+        sent_at: "2026-12-05T12:00:01.000Z",
+        match_reply: "turn",
+        result: { kind: "advance", next_node_id: "next-node" },
+      },
+    });
+    expect(loadSnapshot).toHaveBeenCalledOnce();
+  });
+
+  it("recusa evidência carregada fora do escopo da referência", async () => {
+    const source = fonte([], 1);
+    const list = vi.spyOn(source, "listWaitingReplyPage");
+    vi.spyOn(source, "loadInboundEvidence").mockImplementation(async (reference) => ({
+      ...reference,
+      contact_id: "different-contact",
+      sent_at: "2026-12-05T12:00:01.000Z",
+      text: "Sim",
+    }));
+
+    await expect(
+      carregarEAvaliarLoteMatchReplyTelegram(source, {
+        organization_id: ORG,
+        contact_id: CONTACT,
+        inbound: {
+          organization_id: ORG,
+          contact_id: CONTACT,
+          conversation_id: "conversation-1",
+          channel_session_id: "session-1",
+          message_id: "telegram-message-1",
+        },
+        clock: () => new Date("2026-12-05T12:00:02.000Z"),
+        page_size: 1,
+      }),
+    ).rejects.toThrow("telegram_inbound_scope_invalid");
+
+    expect(list).not.toHaveBeenCalled();
   });
 });

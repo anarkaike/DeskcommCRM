@@ -6,6 +6,7 @@ import { createSupabaseAdminClient, type AdminClient } from "./engine";
 import { idsDeEtapaCitados, funilUnicoDasEtapas } from "./etapas-citadas";
 import type { FlowEdge, FlowGraph, FlowNode } from "./graph-schema";
 import {
+  avaliarLoteMatchReplyInboundExato,
   ultimoDesfechoDe,
   type EnrollmentRow,
   type ExactInboundMatchReplyCandidate,
@@ -14,7 +15,24 @@ import {
 
 const PAGE_SIZE_PADRAO = 100;
 
+export interface TelegramInboundMessageReference {
+  organization_id: string;
+  contact_id: string;
+  conversation_id: string;
+  channel_session_id: string;
+  message_id: string;
+}
+
+export interface TelegramInboundReplyEvidence extends TelegramInboundMessageReference {
+  /** Lidos da linha `messages`; a escrita fenced ainda revalida claim e vínculo. */
+  sent_at: string;
+  text: string;
+}
+
 export interface MatchReplyTelegramSnapshotSource {
+  loadInboundEvidence(
+    reference: TelegramInboundMessageReference,
+  ): Promise<TelegramInboundReplyEvidence>;
   resolveContactIds(organizationId: string, contactId: string): Promise<readonly string[]>;
   listWaitingReplyPage(
     organizationId: string,
@@ -33,6 +51,10 @@ export interface MatchReplyTelegramSnapshotBatch {
   enrollments: EnrollmentRow[];
   /** Subconjunto que pode ser avaliado pelo matcher puro match_reply. */
   candidates: ExactInboundMatchReplyCandidate[];
+}
+
+export interface MatchReplyTelegramEvaluatedBatch extends MatchReplyTelegramSnapshotBatch {
+  evaluations: ReturnType<typeof avaliarLoteMatchReplyInboundExato>;
 }
 
 /**
@@ -99,6 +121,38 @@ export async function carregarSnapshotsMatchReplyTelegram(
   return { allowed_contact_ids: contactIds, enrollments, candidates };
 }
 
+/** Carrega snapshots e os avalia com a evidência exata, sem persistir nem enfileirar. */
+export async function carregarEAvaliarLoteMatchReplyTelegram(
+  source: MatchReplyTelegramSnapshotSource,
+  input: {
+    organization_id: string;
+    contact_id: string;
+    inbound: TelegramInboundMessageReference;
+    clock: () => Date;
+    page_size?: number;
+  },
+): Promise<MatchReplyTelegramEvaluatedBatch> {
+  const inbound = await source.loadInboundEvidence(input.inbound);
+  if (
+    inbound.organization_id !== input.organization_id ||
+    inbound.contact_id !== input.contact_id ||
+    inbound.conversation_id !== input.inbound.conversation_id ||
+    inbound.channel_session_id !== input.inbound.channel_session_id ||
+    inbound.message_id !== input.inbound.message_id
+  ) {
+    throw new Error("telegram_inbound_scope_invalid");
+  }
+  const snapshots = await carregarSnapshotsMatchReplyTelegram(source, input);
+  const evaluations = avaliarLoteMatchReplyInboundExato({
+    organization_id: input.organization_id,
+    allowed_contact_ids: snapshots.allowed_contact_ids,
+    candidates: snapshots.candidates,
+    inbound,
+    clock: input.clock,
+  });
+  return { ...snapshots, evaluations };
+}
+
 /** Adapter read-only de produção; não altera enrollment, evento, job nem outbox. */
 export function createSupabaseMatchReplyTelegramSnapshotSource(
   admin: SupabaseClient,
@@ -108,6 +162,61 @@ export function createSupabaseMatchReplyTelegramSnapshotSource(
   const facts = new Map<string, ReturnType<AdminClient["loadLeadFacts"]>>();
 
   return {
+    async loadInboundEvidence(reference) {
+      const { data, error } = await admin
+        .from("messages")
+        .select(
+          "id, organization_id, contact_id, conversation_id, channel_session_id, direction, sent_at, body",
+        )
+        .eq("id", reference.message_id)
+        .eq("organization_id", reference.organization_id)
+        .eq("contact_id", reference.contact_id)
+        .eq("conversation_id", reference.conversation_id)
+        .eq("channel_session_id", reference.channel_session_id)
+        .eq("direction", "inbound")
+        .maybeSingle();
+      if (error) throw new Error(`telegram_inbound_message_query_failed: ${error.message}`);
+      if (!data) throw new Error("telegram_inbound_message_not_found");
+      const [sessionResult, conversationResult] = await Promise.all([
+        admin
+          .from("channel_sessions")
+          .select("provider")
+          .eq("organization_id", reference.organization_id)
+          .eq("id", reference.channel_session_id)
+          .maybeSingle(),
+        admin
+          .from("conversations")
+          .select("channel, channel_session_id")
+          .eq("organization_id", reference.organization_id)
+          .eq("id", reference.conversation_id)
+          .eq("contact_id", reference.contact_id)
+          .maybeSingle(),
+      ]);
+      if (sessionResult.error) {
+        throw new Error(`telegram_inbound_session_query_failed: ${sessionResult.error.message}`);
+      }
+      if (conversationResult.error) {
+        throw new Error(
+          `telegram_inbound_conversation_query_failed: ${conversationResult.error.message}`,
+        );
+      }
+      if (
+        sessionResult.data?.provider !== "telegram" ||
+        conversationResult.data?.channel !== "telegram" ||
+        conversationResult.data.channel_session_id !== reference.channel_session_id
+      ) {
+        throw new Error("telegram_inbound_channel_scope_invalid");
+      }
+      return {
+        organization_id: data.organization_id,
+        contact_id: data.contact_id,
+        conversation_id: data.conversation_id,
+        channel_session_id: data.channel_session_id,
+        message_id: data.id,
+        sent_at: data.sent_at,
+        text: data.body ?? "",
+      };
+    },
     async resolveContactIds(organizationId, contactId) {
       return idsDoContatoEGemeos(admin, organizationId, contactId, { strict: true });
     },
