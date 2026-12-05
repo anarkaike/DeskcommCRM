@@ -2389,6 +2389,9 @@ export const DICIONARIO: Traducoes = {
   "Buscar cliente": { es: "Buscar cliente" },
   "Quem será atendido": { es: "Quién será atendido" },
   "Compromisso pessoal, sem cliente": { es: "Cita personal, sin cliente" },
+  "Este é um serviço: a reserva precisa de um cliente salvo. Escolha na lista ou crie o contato — um nome digitado e não salvo não conta.": {
+    es: "Este es un servicio: la reserva necesita un cliente guardado. Elígelo en la lista o crea el contacto — un nombre escrito y no guardado no cuenta.",
+  },
   "Conversa vinculada (opcional)": { es: "Conversación vinculada (opcional)" },
   "Sem conversa vinculada": { es: "Sin conversación vinculada" },
   "Não foi possível carregar os vínculos. Tente novamente.": { es: "No se pudieron cargar los vínculos. Inténtalo de nuevo." },
@@ -24288,6 +24291,20 @@ export const DICIONARIO: Traducoes = {
   "Todos os operadores deste bot perderão o acesso aos casos pelo Telegram e os códigos pendentes serão cancelados. O bot continuará conectado.": { es: "Todos los operadores de este bot perderán el acceso a los casos por Telegram y se cancelarán los códigos pendientes. El bot seguirá conectado." },
   "O acesso deste vínculo será removido e será necessário gerar outro código para vincular novamente. Os outros operadores continuarão vinculados.": { es: "Se quitará el acceso de este vínculo y tendrás que generar otro código para volver a vincular la cuenta. Los demás operadores seguirán vinculados." },
   "Desvinculando…": { es: "Desvinculando…" },
+  // #5545 — o aviso de follow-up que não nasceu por origem obsoleta. A Central
+  // mostra título e corpo como foram GRAVADOS, então a tradução precisa existir
+  // aqui: sem ela, a organização em espanhol lê português no aviso.
+  "Follow-up não iniciado porque o atendimento mudou": {
+    es: "Follow-up no iniciado porque la atención cambió",
+  },
+  "O contato entrou numa etapa que inscreve o follow-up, mas a inscrição não foi feita: o atendimento dele estava encerrado (ou mudou depois que o card foi movido), e um follow-up não começa sobre um atendimento encerrado. Se quiser que ele comece, inscreva o contato pelo painel dele na conversa; marque como resolvido para descartar.":
+    {
+      es: "El contacto entró en una etapa que inscribe el follow-up, pero la inscripción no se hizo: su atención estaba cerrada (o cambió después de mover la tarjeta), y un follow-up no empieza sobre una atención cerrada. Si quieres que empiece, inscribe el contacto desde su panel en la conversación; marca como resuelto para descartar.",
+    },
+  "O contato entrou numa etapa com {quantas} follow-ups armados, mas nenhuma inscrição foi feita: o atendimento dele estava encerrado (ou mudou depois que o card foi movido), e um follow-up não começa sobre um atendimento encerrado. Se quiser que eles comecem, inscreva o contato pelo painel dele na conversa; marque como resolvido para descartar.":
+    {
+      es: "El contacto entró en una etapa con {quantas} follow-ups armados, pero no se hizo ninguna inscripción: su atención estaba cerrada (o cambió después de mover la tarjeta), y un follow-up no empieza sobre una atención cerrada. Si quieres que empiecen, inscribe el contacto desde su panel en la conversación; marca como resuelto para descartar.",
+    },
   // #5391 — os identificadores do contato que cada etapa pode pedir ao enviar
   // a conversão. A chave é o `rotulo` de
   // `lib/conversoes/identificadores-da-conversao.ts`; um teste do vocabulário
