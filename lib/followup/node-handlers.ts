@@ -1133,3 +1133,89 @@ export function processNode(input: {
     }
   }
 }
+
+/** Resultado semântico da espera de resposta, separado do resultado técnico do nó. */
+export type MatchReplyInboundDecision = "turn" | "no_turn" | "not_applicable";
+
+export interface NodeEvaluationWithInboundDecision {
+  result: NodeResult;
+  /** Fallback também é um turno do follow-up quando o inbound acordou a espera. */
+  match_reply: MatchReplyInboundDecision;
+}
+
+/** Avalia pela lógica canônica, sem acesso ao banco nem efeitos externos. */
+export function avaliarNoComPropriedadeInbound(
+  input: Parameters<typeof processNode>[0],
+): NodeEvaluationWithInboundDecision {
+  const result = processNode(input);
+  const match_reply: MatchReplyInboundDecision =
+    input.node.type !== "match_reply"
+      ? "not_applicable"
+      : input.wokeEarly === true && result.kind === "advance"
+        ? "turn"
+        : "no_turn";
+  return { result, match_reply };
+}
+
+export type ExactInboundMatchReplyEvaluation =
+  | ({ eligible: true; message_id: string; sent_at: string } & NodeEvaluationWithInboundDecision)
+  | {
+      eligible: false;
+      match_reply: "no_turn";
+      reason: "wrong_enrollment_state" | "message_before_wait" | "invalid_message_evidence";
+    };
+
+function instanteEmNanos(value: string): bigint | null {
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$/i.exec(
+    value,
+  );
+  if (!match) return null;
+  const milliseconds = Date.parse(`${match[1]}${match[3]}`);
+  if (!Number.isFinite(milliseconds)) return null;
+  const seconds = BigInt(Math.trunc(milliseconds / 1000));
+  const fraction = BigInt((match[2] ?? "").padEnd(9, "0").slice(0, 9));
+  return seconds * 1_000_000_000n + fraction;
+}
+
+/** Usa exclusivamente o inbound recebido e exige que ele pertença à espera atual. */
+export function avaliarMatchReplyInboundExato(input: {
+  node: FlowNode;
+  edges: FlowEdge[];
+  enrollment: EnrollmentRow;
+  lead: LeadFacts;
+  clock: () => Date;
+  inbound: { message_id: string; sent_at: string; text: string };
+}): ExactInboundMatchReplyEvaluation {
+  if (input.node.type !== "match_reply" || input.enrollment.status !== "waiting_reply") {
+    return { eligible: false, match_reply: "no_turn", reason: "wrong_enrollment_state" };
+  }
+  const sentAt = instanteEmNanos(input.inbound.sent_at);
+  const waitedSince = instanteEmNanos(input.enrollment.updated_at);
+  if (
+    !input.inbound.message_id.trim() ||
+    sentAt === null ||
+    waitedSince === null ||
+    typeof input.inbound.text !== "string"
+  ) {
+    return { eligible: false, match_reply: "no_turn", reason: "invalid_message_evidence" };
+  }
+  if (sentAt < waitedSince) {
+    return { eligible: false, match_reply: "no_turn", reason: "message_before_wait" };
+  }
+  const evaluation = avaliarNoComPropriedadeInbound({
+    node: input.node,
+    edges: input.edges,
+    enrollment: input.enrollment,
+    lead: input.lead,
+    clock: input.clock,
+    waitElapsed: true,
+    wokeEarly: true,
+    lastInboundBody: input.inbound.text,
+  });
+  return {
+    eligible: true,
+    message_id: input.inbound.message_id,
+    sent_at: input.inbound.sent_at,
+    ...evaluation,
+  };
+}

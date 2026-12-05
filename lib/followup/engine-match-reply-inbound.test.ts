@@ -8,7 +8,12 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { avancarEnrollmentAtivo, type AdminClient, type TickDeps } from "./engine";
-import type { EnrollmentEventRef, EnrollmentRow } from "./node-handlers";
+import {
+  avaliarMatchReplyInboundExato,
+  avaliarNoComPropriedadeInbound,
+  type EnrollmentEventRef,
+  type EnrollmentRow,
+} from "./node-handlers";
 import type { FlowGraph } from "./graph-schema";
 
 const NOW = new Date("2026-09-20T17:03:00.000Z");
@@ -33,8 +38,20 @@ const GRAFO = {
     { id: "action-7", type: "action", config: { mode: "text", body: "agendar" } },
   ],
   edges: [
-    { id: "e-sim", source: "match_reply-1", target: "action-7", priority: 0, condition: { type: "branch", branch_id: "br_sim" } },
-    { id: "e-always", source: "match_reply-1", target: "action-6", priority: 0, condition: { type: "always" } },
+    {
+      id: "e-sim",
+      source: "match_reply-1",
+      target: "action-7",
+      priority: 0,
+      condition: { type: "branch", branch_id: "br_sim" },
+    },
+    {
+      id: "e-always",
+      source: "match_reply-1",
+      target: "action-6",
+      priority: 0,
+      condition: { type: "always" },
+    },
   ],
 } as unknown as FlowGraph;
 
@@ -87,11 +104,13 @@ describe("match_reply — resposta do lead após wait_started na mesma chave", (
       loadFlowGraph: vi.fn(async () => GRAFO),
       loadLeadFacts: vi.fn(async () => ({ lead_stage: null, tags: [] })),
       loadEnrollmentEvents: vi.fn(async () => EVENTOS),
-      loadLastInboundBody: vi.fn(async (_org: string, _c: string, _conv: string | null, naoAntesDe?: string | null) => {
-        inboundPorPiso.push(naoAntesDe ?? "");
-        if (!naoAntesDe || REPLY_AT >= naoAntesDe) return "1";
-        return null;
-      }),
+      loadLastInboundBody: vi.fn(
+        async (_org: string, _c: string, _conv: string | null, naoAntesDe?: string | null) => {
+          inboundPorPiso.push(naoAntesDe ?? "");
+          if (!naoAntesDe || REPLY_AT >= naoAntesDe) return "1";
+          return null;
+        },
+      ),
       loadFlowPointerName: vi.fn(async () => null),
       insertEnrollmentEvent: vi.fn(async (event: { idempotency_key: string }) => {
         if (chaves.has(event.idempotency_key)) return { inserted: false };
@@ -149,7 +168,11 @@ describe("match_reply — resposta do lead após wait_started na mesma chave", (
     } as unknown as AdminClient;
 
     const deps: TickDeps = { db, clock: () => NOW, enqueueJob: async () => {} };
-    await avancarEnrollmentAtivo(deps, { ...enrollment(), steps_taken: 6, next_eval_at: NOW.toISOString() });
+    await avancarEnrollmentAtivo(deps, {
+      ...enrollment(),
+      steps_taken: 6,
+      next_eval_at: NOW.toISOString(),
+    });
 
     expect(passos.some((p) => p.current_node_id === "action-6")).toBe(false);
     expect(passos.some((p) => p.current_node_id === "action-7")).toBe(false);
@@ -189,5 +212,122 @@ describe("match_reply — resposta do lead após wait_started na mesma chave", (
 
     expect(passos.some((p) => p.current_node_id === "action-6")).toBe(false);
     expect(passos.some((p) => p.status === "waiting_reply")).toBe(true);
+  });
+});
+
+describe("decisão de inbound do match_reply", () => {
+  const no = GRAFO.nodes[0]!;
+  const entrada = (opts: { body: string; wokeEarly: boolean; saveTo?: boolean }) => {
+    const node = opts.saveTo
+      ? ({
+          ...no,
+          config: { ...no.config, save_to: { kind: "contact_name" } },
+        } as typeof no)
+      : no;
+    return avaliarNoComPropriedadeInbound({
+      node: node as never,
+      edges: GRAFO.edges as never,
+      enrollment: enrollment(),
+      lead: { lead_stage: null, tags: [], contact_name: null, custom_fields: {} } as never,
+      clock: () => NOW,
+      waitElapsed: true,
+      wokeEarly: opts.wokeEarly,
+      lastInboundBody: opts.body,
+    });
+  };
+
+  it("classifica texto que casa e texto que cai no fallback como turn do follow-up", () => {
+    const match = entrada({ body: "1", wokeEarly: true });
+    const fallback = entrada({ body: "talvez depois", wokeEarly: true });
+
+    expect(match).toMatchObject({
+      match_reply: "turn",
+      result: { kind: "advance", next_node_id: "action-7" },
+    });
+    expect(fallback).toMatchObject({
+      match_reply: "turn",
+      result: { kind: "advance", next_node_id: "action-6" },
+    });
+  });
+
+  it("mídia que acorda uma espera segue o caminho de resposta, mas captação sem texto continua esperando", () => {
+    const media = entrada({ body: "", wokeEarly: true });
+    const capture = entrada({ body: "", wokeEarly: true, saveTo: true });
+
+    expect(media).toMatchObject({
+      match_reply: "turn",
+      result: { kind: "advance", next_node_id: "action-6" },
+    });
+    expect(capture).toMatchObject({
+      match_reply: "no_turn",
+      result: { kind: "wait", wake_status: "waiting_reply" },
+    });
+  });
+
+  it("timeout sem inbound não escolhe o follow-up e nós diferentes não se aplicam", () => {
+    const timeout = entrada({ body: "", wokeEarly: false });
+    const wait = avaliarNoComPropriedadeInbound({
+      node: { id: "wait-1", type: "wait", config: { mode: "fixed", duration_ms: 1000 } } as never,
+      edges: [
+        {
+          id: "always",
+          source: "wait-1",
+          target: "action-6",
+          priority: 0,
+          condition: { type: "always" },
+        },
+      ] as never,
+      enrollment: enrollment(),
+      lead: { lead_stage: null, tags: [] } as never,
+      clock: () => NOW,
+      waitElapsed: true,
+      wokeEarly: false,
+    });
+
+    expect(timeout.match_reply).toBe("no_turn");
+    expect(wait.match_reply).toBe("not_applicable");
+  });
+
+  it("usa somente a evidência da mensagem recebida e respeita o limite sent_at >= updated_at", () => {
+    const enrollmentWaiting = {
+      ...enrollment(),
+      status: "waiting_reply",
+      updated_at: PARK,
+    } as EnrollmentRow;
+    const exact = (sent_at: string) =>
+      avaliarMatchReplyInboundExato({
+        node: no as never,
+        edges: GRAFO.edges as never,
+        enrollment: enrollmentWaiting,
+        lead: { lead_stage: null, tags: [], contact_name: null, custom_fields: {} } as never,
+        clock: () => NOW,
+        inbound: { message_id: "message-1", sent_at, text: "1" },
+      });
+
+    expect(exact(PARK)).toMatchObject({
+      eligible: true,
+      message_id: "message-1",
+      match_reply: "turn",
+      result: { kind: "advance", next_node_id: "action-7" },
+    });
+    expect(exact("2026-09-20T17:02:30.000Z")).toMatchObject({
+      eligible: false,
+      match_reply: "no_turn",
+      reason: "message_before_wait",
+    });
+
+    const enrollmentWithMicros = {
+      ...enrollmentWaiting,
+      updated_at: "2026-09-20T17:02:31.123456Z",
+    };
+    const oneMicrosecondOlder = avaliarMatchReplyInboundExato({
+      node: no as never,
+      edges: GRAFO.edges as never,
+      enrollment: enrollmentWithMicros,
+      lead: { lead_stage: null, tags: [], contact_name: null, custom_fields: {} } as never,
+      clock: () => NOW,
+      inbound: { message_id: "message-old", sent_at: "2026-09-20T17:02:31.123455Z", text: "1" },
+    });
+    expect(oneMicrosecondOlder).toMatchObject({ eligible: false, reason: "message_before_wait" });
   });
 });
