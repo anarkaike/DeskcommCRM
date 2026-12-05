@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 const migration = readFileSync(
-  "supabase/migrations/20261205120000_9749_telegram_match_reply_decision_atomic.sql",
+  "supabase/migrations/20261205120001_9749_telegram_match_reply_decision_atomic.sql",
   "utf8",
 );
 const followupPayloadMigration = readFileSync(
