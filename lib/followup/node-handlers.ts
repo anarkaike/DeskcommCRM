@@ -1219,3 +1219,76 @@ export function avaliarMatchReplyInboundExato(input: {
     ...evaluation,
   };
 }
+
+export type ExactInboundMatchReplyBatchEvaluation =
+  | ExactInboundMatchReplyEvaluation
+  | {
+      eligible: false;
+      match_reply: "no_turn";
+      reason: "candidate_scope_mismatch" | "node_not_current";
+    };
+
+export interface ExactInboundMatchReplyCandidate {
+  enrollment: EnrollmentRow;
+  node: FlowNode;
+  edges: FlowEdge[];
+  lead: LeadFacts;
+}
+
+/** Avalia, sem mutação, o conjunto já carregado de enrollments do contato e gêmeos. */
+export function avaliarLoteMatchReplyInboundExato(input: {
+  organization_id: string;
+  allowed_contact_ids: readonly string[];
+  candidates: readonly ExactInboundMatchReplyCandidate[];
+  inbound: { message_id: string; sent_at: string; text: string };
+  clock: () => Date;
+}): Array<{
+  enrollment_id: string;
+  contact_id: string;
+  evaluation: ExactInboundMatchReplyBatchEvaluation;
+}> {
+  const allowedContactIds = new Set(input.allowed_contact_ids);
+  const seenEnrollmentIds = new Set<string>();
+
+  for (const candidate of input.candidates) {
+    if (seenEnrollmentIds.has(candidate.enrollment.id)) {
+      throw new Error("telegram_followup_candidate_duplicate_enrollment");
+    }
+    seenEnrollmentIds.add(candidate.enrollment.id);
+  }
+
+  return [...input.candidates]
+    .sort((a, b) =>
+      a.enrollment.id < b.enrollment.id ? -1 : a.enrollment.id > b.enrollment.id ? 1 : 0,
+    )
+    .map(({ enrollment, node, edges, lead }) => {
+      let evaluation: ExactInboundMatchReplyBatchEvaluation;
+      if (
+        enrollment.organization_id !== input.organization_id ||
+        !allowedContactIds.has(enrollment.contact_id)
+      ) {
+        evaluation = {
+          eligible: false,
+          match_reply: "no_turn",
+          reason: "candidate_scope_mismatch",
+        };
+      } else if (node.id !== enrollment.current_node_id) {
+        evaluation = {
+          eligible: false,
+          match_reply: "no_turn",
+          reason: "node_not_current",
+        };
+      } else {
+        evaluation = avaliarMatchReplyInboundExato({
+          node,
+          edges,
+          enrollment,
+          lead,
+          clock: input.clock,
+          inbound: input.inbound,
+        });
+      }
+
+      return { enrollment_id: enrollment.id, contact_id: enrollment.contact_id, evaluation };
+    });
+}

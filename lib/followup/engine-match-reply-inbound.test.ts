@@ -14,6 +14,7 @@ import {
   type TickDeps,
 } from "./engine";
 import {
+  avaliarLoteMatchReplyInboundExato,
   avaliarMatchReplyInboundExato,
   avaliarNoComPropriedadeInbound,
   type EnrollmentEventRef,
@@ -408,5 +409,115 @@ describe("materialização canônica de resultado do follow-up", () => {
       save_to: { kind: "contact_name" },
       value: "Ana",
     });
+  });
+});
+
+describe("avaliação em lote de respostas Telegram para match_reply", () => {
+  it("avalia todas as enrollments waiting_reply de contatos gêmeos, na mesma mensagem e em ordem estável", () => {
+    const principal = {
+      ...enrollment(),
+      id: "enr-b",
+      contact_id: "contact-principal",
+      status: "waiting_reply",
+      updated_at: PARK,
+    } as EnrollmentRow;
+    const gemea = {
+      ...enrollment(),
+      id: "enr-a",
+      contact_id: "contact-gemea",
+      status: "waiting_reply",
+      updated_at: PARK,
+    } as EnrollmentRow;
+    const node = GRAFO.nodes[0] as unknown as FlowNode;
+    const lead = {
+      lead_stage: null,
+      tags: [],
+      steps_taken: 3,
+      last_outcome: null,
+      custom_fields: {},
+    } as never;
+
+    const result = avaliarLoteMatchReplyInboundExato({
+      organization_id: "org-1",
+      allowed_contact_ids: ["contact-principal", "contact-gemea"],
+      inbound: { message_id: "telegram-message-1", sent_at: REPLY_AT, text: "1" },
+      clock: () => NOW,
+      candidates: [
+        { enrollment: principal, node, edges: GRAFO.edges as never, lead },
+        { enrollment: gemea, node, edges: GRAFO.edges as never, lead },
+      ],
+    });
+
+    expect(
+      result.map(({ enrollment_id, contact_id, evaluation }) => ({
+        enrollment_id,
+        contact_id,
+        eligible: evaluation.eligible,
+        match_reply: evaluation.match_reply,
+        ...(evaluation.eligible
+          ? {
+              next_node_id:
+                evaluation.result.kind === "advance" ? evaluation.result.next_node_id : null,
+            }
+          : {}),
+      })),
+    ).toEqual([
+      {
+        enrollment_id: "enr-a",
+        contact_id: "contact-gemea",
+        eligible: true,
+        match_reply: "turn",
+        next_node_id: "action-7",
+      },
+      {
+        enrollment_id: "enr-b",
+        contact_id: "contact-principal",
+        eligible: true,
+        match_reply: "turn",
+        next_node_id: "action-7",
+      },
+    ]);
+  });
+
+  it("falha fechado para tenant ou contato fora do conjunto autorizado e mantém o piso temporal", () => {
+    const valid = {
+      ...enrollment(),
+      status: "waiting_reply",
+      updated_at: "2026-09-20T17:02:45.000001Z",
+    } as EnrollmentRow;
+    const wrongTenant = { ...valid, id: "enr-wrong-org", organization_id: "org-2" };
+    const wrongContact = { ...valid, id: "enr-wrong-contact", contact_id: "contact-outsider" };
+    const node = GRAFO.nodes[0] as unknown as FlowNode;
+    const lead = {
+      lead_stage: null,
+      tags: [],
+      steps_taken: 3,
+      last_outcome: null,
+      custom_fields: {},
+    } as never;
+
+    const result = avaliarLoteMatchReplyInboundExato({
+      organization_id: "org-1",
+      allowed_contact_ids: ["contact-1"],
+      inbound: { message_id: "telegram-message-1", sent_at: REPLY_AT, text: "1" },
+      clock: () => NOW,
+      candidates: [
+        { enrollment: wrongTenant, node, edges: GRAFO.edges as never, lead },
+        { enrollment: wrongContact, node, edges: GRAFO.edges as never, lead },
+        { enrollment: valid, node, edges: GRAFO.edges as never, lead },
+      ],
+    });
+
+    expect(
+      result.map(({ enrollment_id, evaluation }) => ({
+        enrollment_id,
+        eligible: evaluation.eligible,
+        reason: evaluation.eligible ? null : evaluation.reason,
+      })),
+    ).toEqual([
+      { enrollment_id: "enr-1", eligible: false, reason: "message_before_wait" },
+      { enrollment_id: "enr-wrong-contact", eligible: false, reason: "candidate_scope_mismatch" },
+      { enrollment_id: "enr-wrong-org", eligible: false, reason: "candidate_scope_mismatch" },
+    ]);
   });
 });
