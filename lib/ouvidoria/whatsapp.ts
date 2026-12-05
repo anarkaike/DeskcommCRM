@@ -455,6 +455,7 @@ export type PreparacaoDaOuvidoria =
 
 interface PreparacaoInternaDaOuvidoria {
   entrada: Readonly<EntradaDaOuvidoria>;
+  supabase: SupabaseClient;
   portas: PortasDaOuvidoria;
   agoraIso: string;
   metadata: unknown;
@@ -621,6 +622,7 @@ export async function prepararAtendimentoDaOuvidoria(
   const preparacao = Object.freeze({ ok: true as const, motivo: passo });
   preparacoesValidasDaOuvidoria.set(preparacao, {
     entrada: clonarEFixar(entrada),
+    supabase,
     portas,
     agoraIso: agora.toISOString(),
     metadata: clonarEFixar(conversa.metadata),
@@ -648,6 +650,9 @@ export async function aplicarPreparacaoDaOuvidoria(
   }
   if (preparacoesConsumidasDaOuvidoria.has(preparacao)) {
     return { tratado: true, motivo: "reentrega" };
+  }
+  if (interna.supabase !== supabase) {
+    return { tratado: true, motivo: "erro_interno" };
   }
   if (interna.portas !== portas) {
     return { tratado: true, motivo: "erro_interno" };

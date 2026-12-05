@@ -316,6 +316,33 @@ describe("conversa da Ouvidoria no WhatsApp", () => {
     expect(registro.escritas).toEqual([]);
   });
 
+  it("recusa aplicar a preparação em outra instância Supabase", async () => {
+    const registroOriginal = db();
+    const registroDivergente = db();
+    const entradaDaVez = entrada({
+      texto: "ouvidoria: o pedido não chegou",
+      messageId: "preparar-outro-cliente",
+    });
+    const regras = portas(registroOriginal, []);
+    const preparado = await prepararAtendimentoDaOuvidoria(
+      registroOriginal.client as unknown as SupabaseClient,
+      entradaDaVez,
+      regras,
+    );
+
+    if (!preparado.ok) throw new Error("A mensagem de reclamação deveria preparar a Ouvidoria.");
+
+    expect(
+      await aplicarPreparacaoDaOuvidoria(
+        registroDivergente.client as unknown as SupabaseClient,
+        entradaDaVez,
+        preparado,
+        regras,
+      ),
+    ).toEqual({ tratado: true, motivo: "erro_interno" });
+    expect(registroDivergente.escritas).toEqual([]);
+  });
+
   it("abre com as boas-vindas e guarda o relato da PRÓPRIA mensagem de abertura", async () => {
     const registro = db();
     const registroPortas: Array<{ texto: string; chave: string }> = [];
