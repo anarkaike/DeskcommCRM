@@ -16,7 +16,9 @@ type ChildState = {
 };
 const childStates = new WeakMap<ReturnType<typeof spawn>, ChildState>();
 
-function startChild(mode: "crash" | "recover" | "concurrent" | "telegram" | "telegram-valid") {
+function startChild(
+  mode: "crash" | "recover" | "concurrent" | "telegram" | "telegram-valid" | "telegram-reaper",
+) {
   const script = fileURLToPath(new URL("./telegram-event-log-worker-child.ts", import.meta.url));
   // Run the TypeScript loader in this PID. The `tsx` CLI can fork a Node child
   // that inherits stdio, so SIGKILL on the CLI parent leaves the real worker
@@ -171,7 +173,27 @@ describe("Telegram event_log recovery across worker process death", () => {
     }
   }, 45_000);
 
-  it("persists a valid Telegram message through the consumer in a separate process", async () => {
+  it("uses the Telegram retry policy when reclaiming a stale processing claim", async () => {
+    seedGov();
+    const eventId = sql(`with created as (insert into public.event_log
+      (organization_id,event_type,entity_kind,entity_id,payload,metadata,status,attempts,claim_token,updated_at)
+      values (${literal(GOV_ORG)},'channel.update_received','webhook_event',gen_random_uuid(),
+        '{"webhook_event_id":"invalid"}'::jsonb,
+        '{"source":"telegram_webhook_backfill","retry_policy":{"max_attempts":8}}'::jsonb,
+        'processing',4,'00000000-0000-4000-8000-000000000088',now() - interval '30 minutes')
+      returning id) select id::text from created`);
+
+    const child = startChild("telegram-reaper");
+    await waitForOutput(child, "TELEGRAM_REAPER_COMPLETED");
+    await expect(waitForExit(child)).resolves.toMatchObject({ code: 0, signal: null });
+
+    expect(
+      sql(`select status || ':' || attempts || ':' || (claim_token is null)::text
+        from public.event_log where id=${literal(eventId)}`),
+    ).toBe("pending:5:true");
+  }, 45_000);
+
+  it("does not route Telegram through the legacy pre-accepted provider pipeline", async () => {
     seedGov();
     const botId = `${Date.now()}${Math.floor(Math.random() * 1_000_000)}`;
     const chatId = `${Math.floor(Math.random() * 1_000_000_000)}`;
@@ -218,20 +240,13 @@ describe("Telegram event_log recovery across worker process death", () => {
         from public.event_log where id=${literal(eventId)}`),
     ).toBe("done:true");
     expect(
-      sql(`select status from public.webhook_events_log
+      sql(`select status || ':' || error_message from public.webhook_events_log
         where id=(select entity_id from public.event_log where id=${literal(eventId)})`),
-    ).toBe("processed");
+    ).toBe("error:canal não responde antes de processar");
     expect(
       sql(`select count(*) from public.messages where organization_id=${literal(GOV_ORG)}
-        and external_id=${literal(`tg:${botId}:${chatId}:${messageId}`)}
-        and body='synthetic worker process inbound' and direction='inbound'`),
-    ).toBe("1");
-    expect(
-      sql(`select last_message_preview from public.conversations
-        where organization_id=${literal(GOV_ORG)} and channel='telegram'
-          and channel_session_id=(select channel_session_id from public.webhook_events_log
-            where id=(select entity_id from public.event_log where id=${literal(eventId)}))`),
-    ).toBe("synthetic worker process inbound");
+        and external_id=${literal(`tg:${botId}:${chatId}:${messageId}`)}`),
+    ).toBe("0");
   }, 45_000);
 
   it("reclaims a real processing claim after SIGKILL and finishes through the core drain loop", async () => {

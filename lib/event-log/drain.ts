@@ -19,11 +19,28 @@ import { ehOperante } from "@/lib/organizacao/operante";
 import { randomId } from "@/lib/random-id";
 
 const MAX_ATTEMPTS = 5;
+const TELEGRAM_INGRESS_MAX_ATTEMPTS = 8;
 const TELEGRAM_CLAIMED_INGRESS_KEY = "telegram_claimed_ingress_event_id";
 const TELEGRAM_CLAIMED_INGRESS_OWNER = "telegram-claimed-ingest";
 const TELEGRAM_PARENT_RECHECK_MS = 5_000;
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function maxAttemptsFor(row: Pick<EventRow, "event_type" | "metadata">): number {
+  if (row.event_type !== "channel.update_received") return MAX_ATTEMPTS;
+  const metadata = row.metadata;
+  const retryPolicy = metadata?.retry_policy;
+  if (
+    (metadata?.source === "telegram_webhook" || metadata?.source === "telegram_webhook_backfill") &&
+    typeof retryPolicy === "object" &&
+    retryPolicy !== null &&
+    "max_attempts" in retryPolicy &&
+    retryPolicy.max_attempts === TELEGRAM_INGRESS_MAX_ATTEMPTS
+  ) {
+    return TELEGRAM_INGRESS_MAX_ATTEMPTS;
+  }
+  return MAX_ATTEMPTS;
+}
 
 /** Depois disto, um evento em `processing` é considerado órfão e volta à fila. */
 const PROCESSING_STALE_MS = 10 * 60 * 1000;
@@ -340,7 +357,7 @@ export async function drainEventLog(
       ? { data: [] }
       : await admin
           .from("event_log")
-          .select("id, organization_id, event_type, attempts, claim_token, updated_at")
+          .select("id, organization_id, event_type, attempts, metadata, claim_token, updated_at")
           .eq("status", "processing")
           .lt("updated_at", limiteDePresos);
 
@@ -382,7 +399,7 @@ export async function drainEventLog(
     const claimToken = (preso as { claim_token?: string | null }).claim_token;
     if (!claimToken) continue;
     const attempts = preso.attempts + 1;
-    const dead = attempts >= MAX_ATTEMPTS;
+    const dead = attempts >= maxAttemptsFor(preso as Pick<EventRow, "event_type" | "metadata">);
     // `preso.attempts === 0` é a PRIMEIRA volta deste evento — ninguém o
     // reclamou antes. Ele volta pronto para o mesmo tique (ver acima).
     const primeiraVolta = preso.attempts === 0;
@@ -628,7 +645,7 @@ export async function drainEventLog(
       summary.retried += 1;
     } else if (errors.length) {
       const attempts = row.attempts + 1;
-      const dead = attempts >= MAX_ATTEMPTS;
+      const dead = attempts >= maxAttemptsFor(row);
       const motivo = errors.map((e) => `${e.consumer_key}: ${e.detail ?? "error"}`).join("; ");
       const settled = await settleClaim(admin, row, {
         status: dead ? "dead" : "pending",

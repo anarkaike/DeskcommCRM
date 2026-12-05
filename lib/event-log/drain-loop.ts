@@ -94,11 +94,12 @@ interface Deps {
 }
 
 /**
- * O que o laço aceita de fora, além dos knobs. Hoje só o sinal de trabalho: o
- * teste injeta um sinal próprio para medir o corte da soneca com relógio falso,
- * sem que o caso anterior deixe um pedido pendente para o seguinte.
+ * O que o laço aceita de fora, além dos knobs. Produção mantém o loader
+ * canônico; testes de processo podem injetar o admin isolado e controlar a soneca.
  */
 export interface DepsDoLaco {
+  /** Sobrescrita das dependências para testes isolados; produção usa o loader canônico. */
+  deps?: { drainEventLog: DrainFn; admin: SupabaseClient };
   sinal?: SinalDeTrabalhoDeEventLog;
 }
 
@@ -294,7 +295,7 @@ export async function runEventLogDrainLoop(
   signal: AbortSignal,
   opts: DepsDoLaco = {},
 ): Promise<void> {
-  const deps = await carregarDepsDoLaco(log);
+  const deps = opts.deps ?? (await carregarDepsDoLaco(log));
   if (!deps) return;
 
   const sinal = opts.sinal ?? sinalDeTrabalhoDoLacoDeEventLog();

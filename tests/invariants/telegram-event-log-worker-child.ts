@@ -172,7 +172,7 @@ Object.assign(admin, {
 const mode = process.argv[2];
 const handlerKey = "telegram-recovery-process-test";
 
-if (mode === "telegram" || mode === "telegram-valid") {
+if (mode === "telegram" || mode === "telegram-valid" || mode === "telegram-reaper") {
   registerHandler(createTelegramInboundEventHandler(() => admin as never));
 } else if (mode !== "route-accepted")
   registerHandler({
@@ -207,6 +207,11 @@ const logger = {
 };
 
 async function main(): Promise<void> {
+  if (mode === "telegram-reaper") {
+    await drainEventLog(admin, { limit: 0 });
+    process.stdout.write("TELEGRAM_REAPER_COMPLETED\n");
+    return;
+  }
   if (mode === "route-accepted") {
     const session = JSON.parse(process.env.TEST_TELEGRAM_SESSION ?? "null") as Record<
       string,
