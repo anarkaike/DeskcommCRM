@@ -106777,7 +106777,7 @@ commit;
 
 begin;
 
--- manifest: Atomically advances a selected Telegram match_reply batch and records one replay-stable response intent.
+-- manifest: Atomically advances a selected Telegram match_reply batch, saves configured replies and records one replay-stable response intent.
 
 create or replace function public.fn_telegram_followup_payload_contract_ok(p_payload jsonb)
 returns boolean
@@ -106885,6 +106885,12 @@ declare
   v_patch jsonb;
   v_enrollment_id uuid;
   v_revision bigint;
+  v_saved_reply jsonb;
+  v_saved_contact_id uuid;
+  v_saved_value text;
+  v_config_save_to jsonb;
+  v_expected_key text;
+  v_repeat_index text;
   v_previous_id text := null;
   v_step_count integer;
   v_seen integer := 0;
@@ -107040,7 +107046,7 @@ begin
   -- lock. This also creates the canonical IDs recorded in the one intent.
   for v_item in select value from jsonb_array_elements(p_steps) loop
     if jsonb_typeof(v_item) is distinct from 'object'
-       or v_item - 'enrollment_id' - 'revision' - 'patch' - 'step' <> '{}'::jsonb
+       or v_item - 'enrollment_id' - 'revision' - 'patch' - 'step' - 'saved_reply' <> '{}'::jsonb
        or not (v_item ?& array['enrollment_id', 'revision', 'patch', 'step'])
        or v_item ->> 'enrollment_id' !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
        or v_item ->> 'revision' !~ '^[0-9]+$'
@@ -107052,7 +107058,23 @@ begin
        or nullif(v_item #>> '{step,node_id}', '') is null
        or v_item #>> '{step,event_type}' is distinct from 'inbound_woke'
        or v_item #>> '{step,payload,inbound_message_id}' is distinct from p_message_id::text
-       or v_item #> '{step,payload,applied_patch}' is distinct from v_item -> 'patch' then
+       or v_item #> '{step,payload,applied_patch}' is distinct from v_item -> 'patch'
+       or (v_item ? 'saved_reply' and (
+         jsonb_typeof(v_item -> 'saved_reply') is distinct from 'object'
+         or (v_item -> 'saved_reply') - 'save_to' - 'value' <> '{}'::jsonb
+         or not ((v_item -> 'saved_reply') ?& array['save_to', 'value'])
+         or jsonb_typeof(v_item #> '{saved_reply,save_to}') is distinct from 'object'
+         or (v_item #> '{saved_reply,save_to}') - 'kind' - 'key' <> '{}'::jsonb
+         or not ((v_item #> '{saved_reply,save_to}') ? 'kind')
+         or jsonb_typeof(v_item #> '{saved_reply,save_to,kind}') is distinct from 'string'
+         or jsonb_typeof(v_item #> '{saved_reply,value}') is distinct from 'string'
+         or octet_length(v_item #>> '{saved_reply,value}') > 32768
+         or (v_item #>> '{saved_reply,save_to,kind}' = 'contact_name'
+             and (v_item #> '{saved_reply,save_to}') ? 'key')
+         or (v_item #>> '{saved_reply,save_to,kind}' = 'lead_custom'
+             and (v_item #>> '{saved_reply,save_to,key}') !~ '^[a-zA-Z][a-zA-Z0-9_{}]{0,59}$')
+         or v_item #>> '{saved_reply,save_to,kind}' not in ('contact_name', 'lead_custom')
+       )) then
       raise exception 'telegram_match_reply_batch_step_invalid' using errcode = '22023';
     end if;
 
@@ -107206,6 +107228,42 @@ begin
     ) then
       raise exception 'telegram_match_reply_batch_node_invalid' using errcode = 'PT409';
     end if;
+    if v_item ? 'saved_reply' then
+      select n -> 'config' -> 'save_to' into v_config_save_to
+        from public.followup_flow_versions fv
+        cross join lateral jsonb_array_elements(
+          case when jsonb_typeof(fv.graph -> 'nodes') = 'array' then fv.graph -> 'nodes' else '[]'::jsonb end
+        ) n
+       where fv.organization_id = p_organization_id and fv.id = v_enrollment.version_id
+         and n ->> 'id' = v_enrollment.current_node_id and n ->> 'type' = 'match_reply';
+      if v_config_save_to is null
+         or v_config_save_to ->> 'kind' is distinct from (v_item #>> '{saved_reply,save_to,kind}') then
+        raise exception 'telegram_match_reply_batch_saved_reply_target_mismatch' using errcode = 'PT409';
+      end if;
+      if v_config_save_to ->> 'kind' = 'lead_custom' then
+        v_expected_key := v_config_save_to ->> 'key';
+        if position('{{volta}}' in v_expected_key) > 0 then
+          select fe.payload ->> 'repeat_index' into v_repeat_index
+            from public.followup_enrollment_events fe
+           where fe.organization_id = p_organization_id and fe.enrollment_id = v_enrollment_id
+             and fe.payload ? 'repeat_index' and fe.payload ? 'repeat_total'
+           order by fe.created_at desc, fe.id desc
+           limit 1;
+          if v_repeat_index is not null then
+            v_expected_key := replace(v_expected_key, '{{volta}}', v_repeat_index);
+          end if;
+        end if;
+        if (v_item #>> '{saved_reply,save_to,key}') is distinct from v_expected_key then
+          raise exception 'telegram_match_reply_batch_saved_reply_target_mismatch' using errcode = 'PT409';
+        end if;
+      elsif (v_item #> '{saved_reply,save_to}') is distinct from v_config_save_to then
+        raise exception 'telegram_match_reply_batch_saved_reply_target_mismatch' using errcode = 'PT409';
+      end if;
+      if regexp_replace(v_item #>> '{saved_reply,value}', '^[[:space:]]+|[[:space:]]+$', '', 'g')
+         is distinct from regexp_replace(v_body #>> '{message,text}', '^[[:space:]]+|[[:space:]]+$', '', 'g') then
+        raise exception 'telegram_match_reply_batch_saved_reply_value_mismatch' using errcode = 'PT409';
+      end if;
+    end if;
   end loop;
 
   for v_item in select value from jsonb_array_elements(p_steps) order by value ->> 'enrollment_id' loop
@@ -107223,6 +107281,40 @@ begin
     v_revision_result := public.fn_followup_apply_step(
       p_organization_id, v_enrollment_id, v_revision, v_patch, v_step
     );
+    -- Saved answers are part of the same claim-fenced transaction as the
+    -- enrollment advance and response decision. Keep PII out of the event
+    -- timeline; only the canonical contact/lead field receives the value.
+    if v_item ? 'saved_reply' then
+      v_saved_reply := v_item -> 'saved_reply';
+      v_saved_value := left(regexp_replace(v_saved_reply ->> 'value', '^[[:space:]]+|[[:space:]]+$', '', 'g'), 2000);
+      if v_saved_value <> '' then
+        select en.contact_id into v_contact_id
+          from public.followup_enrollments en
+         where en.organization_id = p_organization_id and en.id = v_enrollment_id;
+        if v_saved_reply #>> '{save_to,kind}' = 'contact_name' then
+          update public.contacts
+             set name = v_saved_value, updated_at = now()
+           where organization_id = p_organization_id and id = v_contact_id
+             and not is_anonymized and is_merged_into is null;
+        else
+          v_saved_contact_id := null;
+          select l.id into v_saved_contact_id
+            from public.crm_leads l
+           where l.organization_id = p_organization_id and l.contact_id = v_contact_id
+           order by l.updated_at desc, l.id
+           limit 1
+           for update;
+          if v_saved_contact_id is not null then
+            update public.crm_leads
+               set custom_fields = (case when jsonb_typeof(custom_fields) = 'object'
+                                         then custom_fields else '{}'::jsonb end) ||
+                     jsonb_build_object(v_saved_reply #>> '{save_to,key}', v_saved_value),
+                   updated_at = now()
+             where organization_id = p_organization_id and id = v_saved_contact_id;
+          end if;
+        end if;
+      end if;
+    end if;
     v_revisions := v_revisions || jsonb_build_array(jsonb_build_object(
       'enrollment_id', v_enrollment_id,
       'revision', v_revision_result
@@ -107256,7 +107348,7 @@ grant execute on function public.fn_telegram_match_reply_batch_decide_claimed(
 comment on function public.fn_telegram_match_reply_batch_decide_claimed(
   uuid, uuid, uuid, uuid, uuid, uuid, uuid, uuid, jsonb, jsonb, jsonb
 ) is
-  'Atomically validates and applies a sorted set of exact Telegram match_reply steps under one webhook claim, then records one replay-stable owner and response intent.';
+  'Atomically validates and applies a sorted set of exact Telegram match_reply steps, saves configured contact/lead replies, and records one replay-stable owner and response intent under one webhook claim.';
 
 notify pgrst, 'reload schema';
 

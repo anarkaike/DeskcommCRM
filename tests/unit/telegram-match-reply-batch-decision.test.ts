@@ -65,4 +65,14 @@ describe("Telegram fenced batch match_reply decision persistence", () => {
     expect(rpc).toContain("telegram_match_reply_batch_ids_unsorted_or_duplicate");
     expect(rpc).toContain("v_total_event_count <> v_existing_step_count");
   });
+
+  it("saves only configured inbound replies in the same transaction without copying PII to events", () => {
+    expect(rpc).toContain("telegram_match_reply_batch_saved_reply_target_mismatch");
+    expect(rpc).toContain("telegram_match_reply_batch_saved_reply_value_mismatch");
+    expect(rpc).toContain("v_item -> 'saved_reply'");
+    expect(rpc).toContain("Keep PII out of the event");
+    expect(rpc).toContain("public.fn_followup_apply_step(");
+    expect(rpc).toContain("update public.contacts");
+    expect(rpc).toContain("update public.crm_leads");
+  });
 });

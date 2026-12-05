@@ -230,6 +230,7 @@ function createFollowupEnrollment(
     status?: "active" | "waiting_reply";
     nodeId?: string;
     nodeType?: "match_reply";
+    saveTo?: { kind: "contact_name" } | { kind: "lead_custom"; key: string };
     updatedAt?: string;
   } = {},
 ): string {
@@ -238,7 +239,12 @@ function createFollowupEnrollment(
   const enrollmentId = randomUUID();
   const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
   const graph = opts.nodeType
-    ? { nodes: [{ id: opts.nodeId ?? "waiting", type: opts.nodeType }], edges: [] }
+    ? {
+        nodes: [
+          { id: opts.nodeId ?? "waiting", type: opts.nodeType, config: { save_to: opts.saveTo } },
+        ],
+        edges: [],
+      }
     : {};
   sql(`
     insert into public.followup_flow_versions (id, organization_id, graph)
@@ -361,7 +367,16 @@ function applyClaimedMatchReplyBatch(
   contactId: string,
   conversationId: string,
   enrollmentIds: string[],
-  opts: { staleRevisionFor?: string } = {},
+  opts: {
+    staleRevisionFor?: string;
+    savedRepliesByEnrollment?: Record<
+      string,
+      {
+        save_to: { kind: "contact_name" } | { kind: "lead_custom"; key: string };
+        value: string;
+      }
+    >;
+  } = {},
 ): string {
   const ids = [...enrollmentIds].sort();
   const steps = ids.map((enrollmentId, index) => {
@@ -374,6 +389,9 @@ function applyClaimedMatchReplyBatch(
       enrollment_id: enrollmentId,
       revision: opts.staleRevisionFor === enrollmentId ? 2 : 1,
       patch,
+      ...(opts.savedRepliesByEnrollment?.[enrollmentId]
+        ? { saved_reply: opts.savedRepliesByEnrollment[enrollmentId] }
+        : {}),
       step: {
         node_id: "match_reply",
         event_type: "inbound_woke",
@@ -577,6 +595,128 @@ describe("Telegram P05.1: cada write core exige o claim vigente", () => {
           where organization_id='${f.organizationId}' and event_type='telegram.inbound_response_intent'
             and payload->>'message_id'='${ingested.message_id}')`),
     ).toBe("2:1:1");
+  });
+
+  it("persiste respostas salvas por enrollment na mesma transação sem duplicá-las na trilha", () => {
+    const f = fixture({ text: "Catarina" });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    applyPageOrigin(
+      f,
+      f.tokenA,
+      ingested.message_id,
+      ingested.contact_id,
+      ingested.conversation_id,
+    );
+    const twin = createTelegramContactTwin(f, ingested.contact_id);
+    const lead = createLeadFixture(f, ingested.contact_id);
+    const sentAt = new Date(1_767_000_000 * 1000).toISOString();
+    const contactNameEnrollment = createFollowupEnrollment(f, twin.contactId, twin.conversationId, {
+      status: "waiting_reply",
+      nodeId: "match_reply",
+      nodeType: "match_reply",
+      updatedAt: sentAt,
+      saveTo: { kind: "contact_name" },
+    });
+    const leadCustomEnrollment = createFollowupEnrollment(
+      f,
+      ingested.contact_id,
+      ingested.conversation_id,
+      {
+        status: "waiting_reply",
+        nodeId: "match_reply",
+        nodeType: "match_reply",
+        updatedAt: sentAt,
+        saveTo: { kind: "lead_custom", key: "nome_preferido" },
+      },
+    );
+    const enrollmentIds = [contactNameEnrollment, leadCustomEnrollment].sort();
+    const savedRepliesByEnrollment = {
+      [contactNameEnrollment]: {
+        save_to: { kind: "contact_name" } as const,
+        value: "  Catarina  ",
+      },
+      [leadCustomEnrollment]: {
+        save_to: { kind: "lead_custom", key: "nome_preferido" } as const,
+        value: "Catarina",
+      },
+    };
+    const decide = () =>
+      applyClaimedMatchReplyBatch(
+        f,
+        f.tokenA,
+        ingested.message_id,
+        ingested.contact_id,
+        ingested.conversation_id,
+        enrollmentIds,
+        { savedRepliesByEnrollment },
+      );
+
+    expect(JSON.parse(decide())).toMatchObject({ status: "applied", replayed: false });
+    expect(JSON.parse(decide())).toMatchObject({ status: "applied", replayed: true });
+    expect(
+      sql(
+        `select name from public.contacts where organization_id='${f.organizationId}' and id='${twin.contactId}'`,
+      ),
+    ).toBe("Catarina");
+    expect(
+      sql(
+        `select custom_fields->>'nome_preferido' from public.crm_leads where organization_id='${f.organizationId}' and id='${lead.leadId}'`,
+      ),
+    ).toBe("Catarina");
+    expect(
+      sql(`select count(*)::text from public.followup_enrollment_events
+      where organization_id='${f.organizationId}' and enrollment_id in ('${enrollmentIds.join("','")}')
+        and payload::text like '%Catarina%'`),
+    ).toBe("0");
+  });
+
+  it("rejeita destino de resposta salva que não corresponde ao nó antes de avançar o lote", () => {
+    const f = fixture({ text: "Resposta" });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    applyPageOrigin(
+      f,
+      f.tokenA,
+      ingested.message_id,
+      ingested.contact_id,
+      ingested.conversation_id,
+    );
+    const sentAt = new Date(1_767_000_000 * 1000).toISOString();
+    const enrollmentId = createFollowupEnrollment(
+      f,
+      ingested.contact_id,
+      ingested.conversation_id,
+      {
+        status: "waiting_reply",
+        nodeId: "match_reply",
+        nodeType: "match_reply",
+        saveTo: { kind: "contact_name" },
+        updatedAt: sentAt,
+      },
+    );
+
+    expect(() =>
+      applyClaimedMatchReplyBatch(
+        f,
+        f.tokenA,
+        ingested.message_id,
+        ingested.contact_id,
+        ingested.conversation_id,
+        [enrollmentId],
+        {
+          savedRepliesByEnrollment: {
+            [enrollmentId]: {
+              save_to: { kind: "lead_custom", key: "nao_configurado" },
+              value: "Resposta",
+            },
+          },
+        },
+      ),
+    ).toThrow(/telegram_match_reply_batch_saved_reply_target_mismatch/);
+    expect(
+      sql(`select status || ':' || revision::text || ':' ||
+      (select count(*)::text from public.followup_enrollment_events where enrollment_id='${enrollmentId}')
+      from public.followup_enrollments where organization_id='${f.organizationId}' and id='${enrollmentId}'`),
+    ).toBe("waiting_reply:1:0");
   });
 
   it("valida todas as revisões antes do primeiro avanço e recusa IDs nulos", () => {
