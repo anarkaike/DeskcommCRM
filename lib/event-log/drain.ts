@@ -340,7 +340,7 @@ export async function drainEventLog(
       ? { data: [] }
       : await admin
           .from("event_log")
-          .select("id, organization_id, event_type, attempts, claim_token")
+          .select("id, organization_id, event_type, attempts, claim_token, updated_at")
           .eq("status", "processing")
           .lt("updated_at", limiteDePresos);
 
@@ -400,6 +400,7 @@ export async function drainEventLog(
       .eq("id", preso.id)
       .eq("status", "processing")
       .eq("claim_token", claimToken)
+      .eq("updated_at", preso.updated_at)
       .select("id");
     if (!tocado?.length) continue;
     reclamados += 1;

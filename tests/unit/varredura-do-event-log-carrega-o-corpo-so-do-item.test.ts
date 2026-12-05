@@ -65,6 +65,8 @@ function dublarAdmin(opcoes: {
   lote?: Array<Record<string, unknown>>;
   /** O corpo que o claim devolve, por id. É o "banco" do teste. */
   corpos?: Record<string, Corpo>;
+  /** Linhas antigas em `processing` encontradas pelo reaper. */
+  presos?: Array<Record<string, unknown>>;
   orgs?: Array<{ id: string; status: string | null }>;
   /** `true` = outro worker reclamou a linha primeiro: o claim volta vazio. */
   claimPerdido?: boolean;
@@ -99,7 +101,7 @@ function dublarAdmin(opcoes: {
     }
     if (registro.tabela === "organizations") return { data: opcoes.orgs ?? [], error: null };
     const pedePresos = registro.filtros.some(([c, v]) => c === "status" && v === "processing");
-    if (pedePresos) return { data: [], error: null };
+    if (pedePresos) return { data: opcoes.presos ?? [], error: null };
     return { data: opcoes.lote ?? [], error: null };
   };
 
@@ -320,6 +322,46 @@ describe("varredura do event_log — o corpo só do item processado (#3878)", ()
         (c) => c.tabela === "event_log" && c.op === "update" && c.dados?.status !== "processing",
       ),
     ).toHaveLength(0);
+  });
+
+  it("o reaper faz CAS também pelo updated_at que leu, além do token", async () => {
+    const atualizadoEm = "2026-12-05T04:00:00.123456Z";
+    const { admin, chamadas } = dublarAdmin({
+      presos: [
+        {
+          id: "preso-1",
+          organization_id: "org-1",
+          event_type: "knowledge_source.updated",
+          attempts: 0,
+          claim_token: CLAIM_TOKEN,
+          updated_at: atualizadoEm,
+        },
+      ],
+    });
+
+    await drainEventLog(admin as never);
+
+    const reaper = chamadas.find(
+      (chamada) =>
+        chamada.tabela === "event_log" &&
+        chamada.op === "update" &&
+        chamada.dados?.status === "pending",
+    );
+    expect(reaper?.filtros).toEqual(
+      expect.arrayContaining([
+        ["id", "preso-1"],
+        ["status", "processing"],
+        ["claim_token", CLAIM_TOKEN],
+        ["updated_at", atualizadoEm],
+      ]),
+    );
+    const leituraDosPresos = chamadas.find(
+      (chamada) =>
+        chamada.tabela === "event_log" &&
+        chamada.op === "select" &&
+        chamada.filtros.some(([campo, valor]) => campo === "status" && valor === "processing"),
+    );
+    expect(colunasDe(leituraDosPresos!)).toContain("updated_at");
   });
 
   it("organização parada continua chegando ao handler, e o evento fecha", async () => {
