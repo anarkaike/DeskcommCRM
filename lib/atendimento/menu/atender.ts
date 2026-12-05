@@ -84,6 +84,7 @@ import {
   limiteDeValidade,
   type EstadoDescartado,
   type EstadoDoMenu,
+  type PassoDoMenu,
 } from "./decisao";
 import {
   menuDeclarado,
@@ -111,6 +112,8 @@ export interface MensagemDoMenu {
  * "quebrou" não interessa a quem chama, e um throw atravessaria a ingestão.
  */
 export interface PortasDoMenu {
+  /** Contexto imutável ao qual todas as portas de efeito estão vinculadas. */
+  readonly contexto: Readonly<MensagemDoMenu>;
   /** Texto para o cliente. `chave` é a chave de idempotência do envio. */
   responde: (p: { texto: string; chave: string }) => Promise<boolean>;
   /**
@@ -169,6 +172,55 @@ export interface AtendimentoDoMenu {
   /** `true` = o menu é dono desta mensagem; a ingestão NÃO acorda a IA. */
   tratado: boolean;
   motivo: string;
+}
+
+/**
+ * Snapshot read-only do menu antes de qualquer efeito. Ele pode ser preparado
+ * antes dos producers do pipeline comum e aplicado depois, sem repetir as
+ * consultas nem as regras. Este snapshot NÃO reserva a conversa nem transfere
+ * claim; a posse efetiva continua sendo decidida pelas portas de escrita.
+ */
+export type PreparacaoDoMenu =
+  | { ok: false; resultado: AtendimentoDoMenu }
+  | {
+      ok: true;
+      readonly entrada: Readonly<MensagemDoMenu>;
+      readonly agoraMs: number;
+      readonly menu: Readonly<MenuSemIa>;
+      readonly conversa: Readonly<ConversaDoMenu>;
+      readonly estadoDescartado: Readonly<EstadoDescartado> | null;
+      readonly limite: string;
+      readonly passo: Readonly<PassoDoMenu>;
+    };
+
+const preparacoesValidas = new WeakSet<object>();
+const preparacoesConsumidas = new WeakSet<object>();
+
+/** Copia dados simples do snapshot antes de congelá-los, sem congelar o DB double. */
+function clonarCongelado<T>(valor: T): T {
+  if (Array.isArray(valor)) {
+    return Object.freeze(valor.map((item) => clonarCongelado(item))) as T;
+  }
+  if (valor !== null && typeof valor === "object") {
+    const copia = Object.fromEntries(
+      Object.entries(valor as Record<string, unknown>).map(([chave, item]) => [
+        chave,
+        clonarCongelado(item),
+      ]),
+    );
+    return Object.freeze(copia) as T;
+  }
+  return valor;
+}
+
+function mesmaMensagemDoMenu(a: MensagemDoMenu, b: MensagemDoMenu): boolean {
+  return (
+    a.organizationId === b.organizationId &&
+    a.conversationId === b.conversationId &&
+    a.contactId === b.contactId &&
+    a.messageId === b.messageId &&
+    a.texto === b.texto
+  );
 }
 
 /** Os status em que a conversa não aceita mais menu nenhum. */
@@ -287,10 +339,27 @@ export async function atenderMenuSemIa(
   entrada: MensagemDoMenu,
   portas: PortasDoMenu,
 ): Promise<AtendimentoDoMenu> {
-  const agora = portas.agora ?? new Date();
   const log = portas.log ?? loggerPadrao;
-  const chave = (sufixo: string): string =>
-    `menu-de-atendimento:${entrada.conversationId}:${entrada.messageId ?? "sem-mensagem"}:${sufixo}`;
+  const preparacao = await prepararAtendimentoDoMenu(admin, entrada, {
+    ...(portas.agora ? { agora: portas.agora } : {}),
+    log,
+  });
+  if (!preparacao.ok) return preparacao.resultado;
+  return aplicarPreparacaoDoMenu(admin, entrada, preparacao, portas);
+}
+
+/**
+ * Lê os gates atuais e calcula o passo do menu sem gravar estado, tomar posse,
+ * enviar mensagem/arquivo nem transferir atendimento. Falha de leitura mantém
+ * o comportamento atual: o menu não sequestra a entrada.
+ */
+export async function prepararAtendimentoDoMenu(
+  admin: SupabaseClient,
+  entrada: MensagemDoMenu,
+  opcoes: { agora?: Date; log?: typeof loggerPadrao } = {},
+): Promise<PreparacaoDoMenu> {
+  const agora = opcoes.agora ?? new Date();
+  const log = opcoes.log ?? loggerPadrao;
 
   // ── 1 · A chave do menu, da empresa ──────────────────────────────────────
   // O `settings` é lido uma vez só: dele saem a configuração do menu E as duas
@@ -307,13 +376,18 @@ export async function atenderMenuSemIa(
     settings = (data as { settings?: unknown } | null)?.settings;
     menu = menuDeclarado(settings);
   } catch (erro) {
-    log.warn("[menu-de-atendimento] leitura da configuração falhou — ingestão segue o fluxo de hoje", {
-      organization_id: entrada.organizationId,
-      detail: erroCurto(erro),
-    });
-    return { tratado: false, motivo: "erro_de_leitura" };
+    log.warn(
+      "[menu-de-atendimento] leitura da configuração falhou — ingestão segue o fluxo de hoje",
+      {
+        organization_id: entrada.organizationId,
+        detail: erroCurto(erro),
+      },
+    );
+    return { ok: false, resultado: { tratado: false, motivo: "erro_de_leitura" } };
   }
-  if (!menu || menu.ativa !== true) return { tratado: false, motivo: "menu_desligado" };
+  if (!menu || menu.ativa !== true) {
+    return { ok: false, resultado: { tratado: false, motivo: "menu_desligado" } };
+  }
 
   // ── 1b · A porta da INSTALAÇÃO ───────────────────────────────────────────
   // Duas chaves, como na Ouvidoria: quem administra o servidor decide se o
@@ -330,7 +404,7 @@ export async function atenderMenuSemIa(
     });
     instalado = false;
   }
-  if (!instalado) return { tratado: false, motivo: "modulo_desligado" };
+  if (!instalado) return { ok: false, resultado: { tratado: false, motivo: "modulo_desligado" } };
 
   // ── 2 · O CONTATO: a trava do gate da IA, lida aqui ──────────────────────
   // "Marcar como sempre humano" grava `force_human`/`ai_opt_out` no contato e
@@ -354,9 +428,11 @@ export async function atenderMenuSemIa(
       contact_id: entrada.contactId,
       detail: erroCurto(erro),
     });
-    return { tratado: false, motivo: "erro_de_leitura" };
+    return { ok: false, resultado: { tratado: false, motivo: "erro_de_leitura" } };
   }
-  if (!contato) return { tratado: false, motivo: "contato_nao_encontrado" };
+  if (!contato) {
+    return { ok: false, resultado: { tratado: false, motivo: "contato_nao_encontrado" } };
+  }
 
   const vetoDoContato = motivoDoVetoDoContato(contato, {
     internas: tagsInternasDaOrg(settings),
@@ -368,7 +444,7 @@ export async function atenderMenuSemIa(
       conversation_id: entrada.conversationId,
       motivo: vetoDoContato,
     });
-    return { tratado: false, motivo: vetoDoContato };
+    return { ok: false, resultado: { tratado: false, motivo: vetoDoContato } };
   }
 
   // ── 3 · A conversa: estado, dono, silêncio e saída na MESMA linha ────────
@@ -388,12 +464,16 @@ export async function atenderMenuSemIa(
       conversation_id: entrada.conversationId,
       detail: erroCurto(erro),
     });
-    return { tratado: false, motivo: "erro_de_leitura" };
+    return { ok: false, resultado: { tratado: false, motivo: "erro_de_leitura" } };
   }
-  if (!conversa) return { tratado: false, motivo: "conversa_nao_encontrada" };
+  if (!conversa) {
+    return { ok: false, resultado: { tratado: false, motivo: "conversa_nao_encontrada" } };
+  }
 
   const disponivel = conversaDisponivel(conversa, agora);
-  if (!disponivel.livre) return { tratado: false, motivo: disponivel.motivo };
+  if (!disponivel.livre) {
+    return { ok: false, resultado: { tratado: false, motivo: disponivel.motivo } };
+  }
 
   const estado = lerEstadoDoMenu(conversa.metadata, agora);
   /**
@@ -414,6 +494,51 @@ export async function atenderMenuSemIa(
     // de uma conversa sem dono"), e é o que impede o menu no meio do diálogo.
     atendimentoJaComecou: (conversa.last_outbound_at ?? null) !== null,
   });
+
+  const preparacao = Object.freeze({
+    ok: true,
+    entrada: clonarCongelado(entrada),
+    agoraMs: agora.getTime(),
+    menu: clonarCongelado(menu),
+    conversa: clonarCongelado(conversa),
+    estadoDescartado: estadoDescartado ? clonarCongelado(estadoDescartado) : null,
+    limite,
+    passo: clonarCongelado(passo),
+  }) as Extract<PreparacaoDoMenu, { ok: true }>;
+  preparacoesValidas.add(preparacao);
+  return preparacao;
+}
+
+/**
+ * Aplica exatamente uma preparação, vinculada à mesma mensagem. O snapshot é
+ * consumido antes do primeiro efeito, inclusive quando um efeito falha, para
+ * impedir repetição acidental do mesmo objeto preparado.
+ */
+export async function aplicarPreparacaoDoMenu(
+  admin: SupabaseClient,
+  entrada: MensagemDoMenu,
+  preparacao: Extract<PreparacaoDoMenu, { ok: true }>,
+  portas: PortasDoMenu,
+): Promise<AtendimentoDoMenu> {
+  if (!preparacoesValidas.has(preparacao)) {
+    return { tratado: false, motivo: "preparacao_invalida" };
+  }
+  if (preparacoesConsumidas.has(preparacao)) {
+    return { tratado: false, motivo: "preparacao_ja_aplicada" };
+  }
+  if (!mesmaMensagemDoMenu(entrada, preparacao.entrada)) {
+    return { tratado: false, motivo: "preparacao_incompativel" };
+  }
+  if (!mesmaMensagemDoMenu(entrada, portas.contexto)) {
+    return { tratado: false, motivo: "portas_incompativeis" };
+  }
+  preparacoesConsumidas.add(preparacao);
+
+  const agora = new Date(preparacao.agoraMs);
+  const { menu, conversa, estadoDescartado, limite, passo } = preparacao;
+  const log = portas.log ?? loggerPadrao;
+  const chave = (sufixo: string): string =>
+    `menu-de-atendimento:${entrada.conversationId}:${entrada.messageId ?? "sem-mensagem"}:${sufixo}`;
 
   /**
    * Grava o estado e diz se deu. Usado pelos caminhos que DECIDEM depois da

@@ -56,18 +56,20 @@ function moduloDeEnvio(): Promise<typeof import("@/app/api/v1/messages/_handler"
 }
 
 export function portasDoMenu(admin: SupabaseClient, entrada: MensagemDoMenu): PortasDoMenu {
+  const contexto = Object.freeze({ ...entrada });
   return {
+    contexto,
     async responde({ texto, chave }) {
       const { sendMessageHandler } = await moduloDeEnvio();
       const mensagem = await sendMessageHandler(
         admin,
         {
-          organization_id: entrada.organizationId,
+          organization_id: contexto.organizationId,
           actor: ATOR_DO_MENU,
           requestId: chave,
         },
         {
-          conversation_id: entrada.conversationId,
+          conversation_id: contexto.conversationId,
           type: "text",
           body: texto,
           metadata: { idempotency_key: chave, menu_de_atendimento: true },
@@ -87,8 +89,8 @@ export function portasDoMenu(admin: SupabaseClient, entrada: MensagemDoMenu): Po
         const { error } = await admin
           .from("conversations")
           .update({ metadata })
-          .eq("organization_id", entrada.organizationId)
-          .eq("id", entrada.conversationId);
+          .eq("organization_id", contexto.organizationId)
+          .eq("id", contexto.conversationId);
         return !error;
       } catch {
         return false;
@@ -134,8 +136,8 @@ export function portasDoMenu(admin: SupabaseClient, entrada: MensagemDoMenu): Po
         const base = admin
           .from("conversations")
           .update({ metadata })
-          .eq("organization_id", entrada.organizationId)
-          .eq("id", entrada.conversationId);
+          .eq("organization_id", contexto.organizationId)
+          .eq("id", contexto.conversationId);
         return (
           condicao === "ausente"
             ? base.is("metadata->menu_de_atendimento", null)
@@ -164,12 +166,12 @@ export function portasDoMenu(admin: SupabaseClient, entrada: MensagemDoMenu): Po
       const mensagem = await sendMessageHandler(
         admin,
         {
-          organization_id: entrada.organizationId,
+          organization_id: contexto.organizationId,
           actor: ATOR_DO_MENU,
           requestId: chave,
         },
         {
-          conversation_id: entrada.conversationId,
+          conversation_id: contexto.conversationId,
           type: classificada.type,
           media_url: mediaUrl,
           media_mime: classificada.mime,
@@ -182,8 +184,8 @@ export function portasDoMenu(admin: SupabaseClient, entrada: MensagemDoMenu): Po
 
     async passaParaFila({ chave }) {
       const resultado = await triggerHandoff({
-        organizationId: entrada.organizationId,
-        conversationId: entrada.conversationId,
+        organizationId: contexto.organizationId,
+        conversationId: contexto.conversationId,
         reason: "requested_human",
         // O menu é runtime DETERMINÍSTICO do núcleo: a passagem não veio de um
         // modelo e não veio de um humano. Sem esta origem, a linha da passagem
@@ -196,8 +198,8 @@ export function portasDoMenu(admin: SupabaseClient, entrada: MensagemDoMenu): Po
 
     async passaParaPessoa({ userId, chave }) {
       const { data, error } = await admin.rpc("fn_conversation_assign" as never, {
-        p_organization_id: entrada.organizationId,
-        p_conversation_id: entrada.conversationId,
+        p_organization_id: contexto.organizationId,
+        p_conversation_id: contexto.conversationId,
         p_to_user_id: userId,
         p_reason: "transfer",
       } as never);

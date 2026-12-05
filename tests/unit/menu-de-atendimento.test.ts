@@ -94,6 +94,11 @@ import { aplicarEfeitosPosEntrada, type EntradaDeMensagem } from "@/lib/channels
 import { logger } from "@/lib/logger";
 import { sendMessageHandler } from "@/app/api/v1/messages/_handler";
 import {
+  aplicarPreparacaoDoMenu,
+  prepararAtendimentoDoMenu,
+} from "@/lib/atendimento/menu/atender";
+import { portasDoMenu } from "@/lib/atendimento/menu/portas";
+import {
   CHAVE_NO_METADATA,
   lerEstadoDoMenu,
   type EstadoDoMenu,
@@ -229,6 +234,76 @@ beforeEach(() => {
 // ---------------------------------------------------------------------------
 // 1. o modelo
 // ---------------------------------------------------------------------------
+
+describe("preparação read-only do menu", () => {
+  it("calcula o candidato a envio sem gravar, enviar ou transferir a conversa", async () => {
+    const registro = db();
+    const preparado = await prepararAtendimentoDoMenu(
+      registro.client as unknown as SupabaseClient,
+      {
+        organizationId: ORG_ID,
+        conversationId: CONVERSA,
+        contactId: CONTATO,
+        messageId: "msg-preparada",
+        texto: "bom dia",
+      },
+      { agora: AGORA },
+    );
+
+    expect(preparado).toMatchObject({ ok: true, passo: { kind: "enviar_menu" } });
+    expect(registro.escritas).toEqual([]);
+    expect(registro.rpcs).toEqual([]);
+    expect(enviados).toEqual([]);
+    expect(triggerHandoff).not.toHaveBeenCalled();
+  });
+
+  it("vincula a aplicação à mesma mensagem e consome o snapshot uma única vez", async () => {
+    const registro = db();
+    const client = registro.client as unknown as SupabaseClient;
+    const mensagem = {
+      organizationId: ORG_ID,
+      conversationId: CONVERSA,
+      contactId: CONTATO,
+      messageId: "msg-preparada",
+      texto: "bom dia",
+    };
+    const preparado = await prepararAtendimentoDoMenu(client, mensagem, { agora: AGORA });
+    if (!preparado.ok) throw new Error("A fixture deveria preparar o envio do menu.");
+
+    expect(Object.isFrozen(preparado)).toBe(true);
+    expect(Object.isFrozen(preparado.entrada)).toBe(true);
+    expect(
+      await aplicarPreparacaoDoMenu(
+        client,
+        { ...mensagem, messageId: "outra-mensagem" },
+        preparado,
+        portasDoMenu(client, mensagem),
+      ),
+    ).toEqual({ tratado: false, motivo: "preparacao_incompativel" });
+    expect(registro.escritas).toEqual([]);
+
+    expect(
+      await aplicarPreparacaoDoMenu(
+        client,
+        mensagem,
+        preparado,
+        portasDoMenu(client, { ...mensagem, conversationId: "outra-conversa" }),
+      ),
+    ).toEqual({ tratado: false, motivo: "portas_incompativeis" });
+    expect(registro.escritas).toEqual([]);
+
+    const portas = portasDoMenu(client, mensagem);
+    expect(await aplicarPreparacaoDoMenu(client, mensagem, preparado, portas)).toEqual({
+      tratado: true,
+      motivo: "menu_enviado",
+    });
+    expect(await aplicarPreparacaoDoMenu(client, mensagem, preparado, portas)).toEqual({
+      tratado: false,
+      motivo: "preparacao_ja_aplicada",
+    });
+    expect(menusEnviados()).toHaveLength(1);
+  });
+});
 
 describe("o modelo do menu", () => {
   it("a posição no array É o número impresso — as duas coisas não podem divergir", () => {
