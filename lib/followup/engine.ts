@@ -447,6 +447,126 @@ function eventPayload(result: NodeResult): Record<string, unknown> {
   }
 }
 
+type ResultadoAplicavel = Extract<
+  NodeResult,
+  { kind: "advance" | "wait" | "enqueue_turn" | "recheck" | "complete" }
+>;
+
+export interface StepDoFollowup {
+  node_id: string;
+  idempotency_key: string;
+  event_type: string;
+  payload: Record<string, unknown>;
+}
+
+export interface MaterializacaoDoFollowup {
+  step: StepDoFollowup;
+  patch: EnrollmentPatch;
+  savedReply: { save_to: ReplySaveTo; value: string } | null;
+}
+
+export interface TemposDaMaterializacaoDoFollowup {
+  updated_at: string;
+  completed_at?: string;
+  enqueue_at?: string;
+}
+
+export function prepararStepDoFollowup(
+  enrollment: EnrollmentRow,
+  node: FlowNode,
+  result: ResultadoAplicavel,
+): StepDoFollowup {
+  return {
+    node_id: node.id,
+    idempotency_key: `${node.id}:${enrollment.steps_taken}`,
+    event_type: eventTypeFor(result),
+    payload: eventPayload(result),
+  };
+}
+
+export function prepararPatchDoFollowup(input: {
+  enrollment: EnrollmentRow;
+  node: FlowNode;
+  result: ResultadoAplicavel;
+  times: TemposDaMaterializacaoDoFollowup;
+}): EnrollmentPatch {
+  const { enrollment, node, result, times } = input;
+  const patch: EnrollmentPatch = {
+    steps_taken: enrollment.steps_taken + 1,
+    claimed_until: null,
+    updated_at: times.updated_at,
+  };
+
+  switch (result.kind) {
+    case "advance":
+      patch.current_node_id = result.next_node_id;
+      patch.status = "active";
+      patch.next_eval_at = result.next_eval_at.toISOString();
+      break;
+    case "wait":
+      patch.current_node_id = enrollment.current_node_id;
+      patch.status = result.wake_status ?? "active";
+      patch.next_eval_at = result.next_eval_at.toISOString();
+      break;
+    case "recheck":
+      patch.current_node_id = enrollment.current_node_id;
+      patch.status = "active";
+      patch.next_eval_at = result.next_eval_at.toISOString();
+      break;
+    case "enqueue_turn": {
+      patch.current_node_id = enrollment.current_node_id;
+      patch.status = result.wake_status;
+      const graceMs = node.type === "ai_classify" || node.type === "match_reply"
+        ? node.config.grace_timeout_ms
+        : ACTION_RECHECK_MS;
+      const enqueueAt = times.enqueue_at ?? times.updated_at;
+      patch.next_eval_at = new Date(new Date(enqueueAt).getTime() + graceMs).toISOString();
+      break;
+    }
+    case "complete":
+      patch.current_node_id = enrollment.current_node_id;
+      patch.status = "completed";
+      patch.next_eval_at = null;
+      patch.completed_at = times.completed_at ?? times.updated_at;
+      patch.outcome = result.outcome;
+      if (result.cancel_reason) patch.cancel_reason = result.cancel_reason;
+      break;
+  }
+  return patch;
+}
+
+export function prepararRespostaSalvaDoFollowup(input: {
+  node: FlowNode;
+  result: ResultadoAplicavel;
+  inboundReply?: string | null;
+  events?: EnrollmentEventRef[];
+}): { save_to: ReplySaveTo; value: string } | null {
+  const { node, result } = input;
+  const reply = input.inboundReply;
+  if (
+    result.kind !== "advance" || !reply || node.type !== "match_reply" ||
+    !node.config.save_to || (node.config.if_exists ?? "overwrite") === "skip" ||
+    ((node.config.if_exists ?? "overwrite") === "confirm" && ehConfirmacao(reply))
+  ) return null;
+
+  return { save_to: interpolarDestino(node.config.save_to, input.events ?? []), value: reply };
+}
+
+export function prepararMaterializacaoDoFollowup(input: {
+  enrollment: EnrollmentRow;
+  node: FlowNode;
+  result: ResultadoAplicavel;
+  times: TemposDaMaterializacaoDoFollowup;
+  inboundReply?: string | null;
+  events?: EnrollmentEventRef[];
+}): MaterializacaoDoFollowup {
+  return {
+    step: prepararStepDoFollowup(input.enrollment, input.node, input.result),
+    patch: prepararPatchDoFollowup(input),
+    savedReply: prepararRespostaSalvaDoFollowup(input),
+  };
+}
+
 /**
  * O texto do passo com `{{volta}}`/`{{voltas}}` — e, quando o chamador manda o
  * contexto do contato e do negócio (#2528), com `{{nome}}`, `{{primeiro_nome}}`,
@@ -753,14 +873,15 @@ async function applyResult(
     return;
   }
 
-  const idemKey = `${node.id}:${enrollment.steps_taken}`;
-  const wantedType = eventTypeFor(result);
+  const step = prepararStepDoFollowup(enrollment, node, result);
+  const idemKey = step.idempotency_key;
+  const wantedType = step.event_type;
   const { inserted } = await db.insertEnrollmentEvent({
     organization_id: enrollment.organization_id,
     enrollment_id: enrollment.id,
-    node_id: node.id,
+    node_id: step.node_id,
     event_type: wantedType,
-    payload: eventPayload(result),
+    payload: step.payload,
     idempotency_key: idemKey,
   });
   const isReplay = !inserted;
@@ -889,67 +1010,37 @@ async function applyResult(
     }
   }
 
-  const patch: EnrollmentPatch = {
-    steps_taken: enrollment.steps_taken + 1,
-    claimed_until: null,
-    updated_at: clock().toISOString(),
-  };
-
-  switch (result.kind) {
-    case "advance":
-      patch.current_node_id = result.next_node_id;
-      patch.status = "active";
-      patch.next_eval_at = result.next_eval_at.toISOString();
-      break;
-    case "wait":
-      patch.current_node_id = enrollment.current_node_id;
-      patch.status = result.wake_status ?? "active";
-      patch.next_eval_at = result.next_eval_at.toISOString();
-      break;
-    case "recheck":
-      // recheck = action turn in flight: stay on the node, stay active, look again after the
-      // recheck delay. No enqueueJob (the whole point) — the in-flight turn owns the send.
-      patch.current_node_id = enrollment.current_node_id;
-      patch.status = "active";
-      patch.next_eval_at = result.next_eval_at.toISOString();
-      break;
-    case "enqueue_turn": {
-      patch.current_node_id = enrollment.current_node_id;
-      patch.status = result.wake_status;
-      // node.type narrado (union discriminada de FlowNode) — sem cast: dentro
-      // do `if`, node.config já é o config do ai_classify de verdade.
-      const graceMs =
-        node.type === "ai_classify" || node.type === "match_reply"
-          ? node.config.grace_timeout_ms
-          : ACTION_RECHECK_MS;
-      patch.next_eval_at = new Date(clock().getTime() + graceMs).toISOString();
-      if (!isReplay) {
-        await db.assertServiceBoundary?.(enrollment);
-        await enqueueJob({
-          organization_id: enrollment.organization_id,
-          contact_id: enrollment.contact_id,
-          payload: {
-            service_boundary: enrollment.service_boundary ?? null,
-            followup_enrollment_id: enrollment.id,
-            node_id: node.id,
-            source_step_key: idemKey,
-            purpose: result.purpose,
-            ...turnPayloadExtras(node, smartWaits, events, contexto, enrollment.contact_id),
-            ...(result.fixed_body ? { fixed_body: result.fixed_body } : {}),
-          },
-        });
-      }
-      break;
+  const updatedAt = clock().toISOString();
+  let enqueueAt: string | undefined;
+  if (result.kind === "enqueue_turn") {
+    enqueueAt = clock().toISOString();
+    if (!isReplay) {
+      await db.assertServiceBoundary?.(enrollment);
+      await enqueueJob({
+        organization_id: enrollment.organization_id,
+        contact_id: enrollment.contact_id,
+        payload: {
+          service_boundary: enrollment.service_boundary ?? null,
+          followup_enrollment_id: enrollment.id,
+          node_id: node.id,
+          source_step_key: idemKey,
+          purpose: result.purpose,
+          ...turnPayloadExtras(node, smartWaits, events, contexto, enrollment.contact_id),
+          ...(result.fixed_body ? { fixed_body: result.fixed_body } : {}),
+        },
+      });
     }
-    case "complete":
-      patch.current_node_id = enrollment.current_node_id;
-      patch.status = "completed";
-      patch.next_eval_at = null;
-      patch.completed_at = clock().toISOString();
-      patch.outcome = result.outcome;
-      if (result.cancel_reason) patch.cancel_reason = result.cancel_reason;
-      break;
   }
+  const patch = prepararPatchDoFollowup({
+    enrollment,
+    node,
+    result,
+    times: {
+      updated_at: updatedAt,
+      ...(result.kind === "complete" ? { completed_at: clock().toISOString() } : {}),
+      ...(enqueueAt ? { enqueue_at: enqueueAt } : {}),
+    },
+  });
 
   // Aviso ANTES do `status='completed'`, mesma ordem (e mesma razão) de
   // `markDead`: se cair entre as duas escritas, o enrollment continua
@@ -963,23 +1054,19 @@ async function applyResult(
 
   await db.updateEnrollment(enrollment.id, enrollment.organization_id, patch);
 
-  if (
-    result.kind === "advance" &&
-    !isReplay &&
-    respostaParaGravar &&
-    node.type === "match_reply" &&
-    node.config.save_to &&
-    (node.config.if_exists ?? "overwrite") !== "skip" &&
-    !((node.config.if_exists ?? "overwrite") === "confirm" && ehConfirmacao(respostaParaGravar))
-  ) {
+  if (result.kind === "advance" && !isReplay && respostaParaGravar) {
     try {
-      await db.assertServiceBoundary?.(enrollment);
-      await db.persistirRespostaFollowup({
-        organization_id: enrollment.organization_id,
-        contact_id: enrollment.contact_id,
-        save_to: interpolarDestino(node.config.save_to, events),
-        value: respostaParaGravar,
+      const savedReply = prepararRespostaSalvaDoFollowup({
+        node, result, inboundReply: respostaParaGravar, events,
       });
+      if (savedReply) {
+        await db.assertServiceBoundary?.(enrollment);
+        await db.persistirRespostaFollowup({
+          organization_id: enrollment.organization_id,
+          contact_id: enrollment.contact_id,
+          ...savedReply,
+        });
+      }
     } catch (err) {
       logger.warn("followup: gravar resposta falhou; o fluxo já avançou", {
         error: err instanceof Error ? err.message : String(err),

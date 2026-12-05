@@ -7,14 +7,19 @@
  */
 import { describe, expect, it, vi } from "vitest";
 
-import { avancarEnrollmentAtivo, type AdminClient, type TickDeps } from "./engine";
+import {
+  avancarEnrollmentAtivo,
+  prepararMaterializacaoDoFollowup,
+  type AdminClient,
+  type TickDeps,
+} from "./engine";
 import {
   avaliarMatchReplyInboundExato,
   avaliarNoComPropriedadeInbound,
   type EnrollmentEventRef,
   type EnrollmentRow,
 } from "./node-handlers";
-import type { FlowGraph } from "./graph-schema";
+import type { FlowGraph, FlowNode } from "./graph-schema";
 
 const NOW = new Date("2026-09-20T17:03:00.000Z");
 const PARK = "2026-09-20T17:02:31.053Z";
@@ -329,5 +334,79 @@ describe("decisão de inbound do match_reply", () => {
       inbound: { message_id: "message-old", sent_at: "2026-09-20T17:02:31.123455Z", text: "1" },
     });
     expect(oneMicrosecondOlder).toMatchObject({ eligible: false, reason: "message_before_wait" });
+  });
+});
+
+describe("materialização canônica de resultado do follow-up", () => {
+  it("produz o evento e patch de avanço compartilháveis com o adapter claim-aware", () => {
+    const waiting = {
+      ...enrollment(),
+      status: "waiting_reply",
+      current_node_id: "match_reply-1",
+      updated_at: PARK,
+    } as EnrollmentRow;
+    const node = GRAFO.nodes[0] as unknown as FlowNode;
+    const result = {
+      kind: "advance",
+      next_node_id: "action-7",
+      next_eval_at: new Date("2026-09-20T17:04:00.000Z"),
+    } as const;
+
+    const prepared = prepararMaterializacaoDoFollowup({
+      enrollment: waiting,
+      node,
+      result,
+      times: { updated_at: "2026-09-20T17:03:00.000Z" },
+      inboundReply: "1",
+      events: [],
+    });
+
+    expect(prepared.step).toEqual({
+      node_id: "match_reply-1",
+      idempotency_key: "match_reply-1:3",
+      event_type: "node_advanced",
+      payload: { next_node_id: "action-7" },
+    });
+    expect(prepared.patch).toEqual({
+      steps_taken: 4,
+      claimed_until: null,
+      updated_at: "2026-09-20T17:03:00.000Z",
+      current_node_id: "action-7",
+      status: "active",
+      next_eval_at: "2026-09-20T17:04:00.000Z",
+    });
+    expect(prepared.savedReply).toBeNull();
+  });
+
+  it("prepara save_to usando a mesma regra do applyResult", () => {
+    const waiting = {
+      ...enrollment(),
+      status: "waiting_reply",
+      current_node_id: "match_reply-1",
+      updated_at: PARK,
+    } as EnrollmentRow;
+    const original = GRAFO.nodes[0] as unknown as FlowNode;
+    const node = {
+      ...original,
+      config: { ...original.config, save_to: { kind: "contact_name" } },
+    } as FlowNode;
+
+    const prepared = prepararMaterializacaoDoFollowup({
+      enrollment: waiting,
+      node,
+      result: {
+        kind: "advance",
+        next_node_id: "action-7",
+        next_eval_at: new Date("2026-09-20T17:04:00.000Z"),
+      },
+      times: { updated_at: "2026-09-20T17:03:00.000Z" },
+      inboundReply: "Ana",
+      events: [],
+    });
+
+    expect(prepared.savedReply).toEqual({
+      save_to: { kind: "contact_name" },
+      value: "Ana",
+    });
   });
 });
