@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { beforeAll, describe, expect, it } from "vitest";
 
@@ -149,7 +150,10 @@ describe("Telegram: reidratação idempotente no rollback de aplicação", () =>
         where organization_id='${org}' and event_type='channel.update_received'
           and entity_kind='webhook_event' and entity_id='${archiveId}'`).trim();
       expect(eventId).not.toBe("");
-      sql(`update public.event_log set status='${coreStatus}' where id='${eventId}'`);
+      const claimToken = coreStatus === "processing" ? `'${randomUUID()}'` : "null";
+      sql(
+        `update public.event_log set status='${coreStatus}', claim_token=${claimToken} where id='${eventId}'`,
+      );
 
       expect(() => sql(rollbackSql)).toThrow(new RegExp(diagnostic));
       expect(
@@ -212,6 +216,7 @@ describe("Telegram: reidratação idempotente no rollback de aplicação", () =>
   it("aborta quando duas linhas do arquivo colidem na mesma chave de reidratação", () => {
     const { org, session } = criaFixture("duplicate-candidates");
     sql(`
+      set session_replication_role = replica;
       insert into public.webhook_events_log (
         organization_id, channel_session_id, provider, raw_body, payload_parsed,
         valid_signature, external_id, status, event_type
@@ -220,6 +225,7 @@ describe("Telegram: reidratação idempotente no rollback de aplicação", () =>
           true, 'tg:duplicate:711:first', 'received', 'telegram.update.message'),
         ('${org}', '${session}', 'telegram', '{"update_id":711}', '{"update_id":711,"message":{"text":"second"}}',
           true, 'tg:duplicate:711:second', 'received', 'telegram.update.message');
+      set session_replication_role = origin;
     `);
 
     expect(() => sql(rollbackSql)).toThrow(/telegram_rollback_duplicate_candidates/);
@@ -227,6 +233,7 @@ describe("Telegram: reidratação idempotente no rollback de aplicação", () =>
       sql(`select count(*) from public.telegram_webhook_updates
         where organization_id='${org}' and update_id=711`),
     ).toBe("0");
+    sql(`delete from public.webhook_events_log where organization_id='${org}';`);
   });
 
   it("recusa a linha legada existente quando o status diverge do arquivo", () => {

@@ -186,14 +186,14 @@ describe("Telegram extension references use canonical channel session IDs", () =
       const sessionId = uuid();
       const legacyId = uuid();
       const botId = `${Date.now()}`;
-      const aliasForeignKeys = [
-        ["telegram_bot_bindings", "telegram_bot_bindings_session_alias_fk"],
-        ["telegram_webhook_updates", "telegram_webhook_updates_session_alias_fk"],
-        ["telegram_case_pairing_challenges", "telegram_case_pairing_challenges_session_alias_fk"],
-        ["telegram_case_operators", "telegram_case_operators_session_alias_fk"],
-        ["telegram_team_group_settings", "telegram_team_group_settings_session_alias_fk"],
-        ["telegram_case_alert_deliveries", "telegram_case_alert_deliveries_session_alias_fk"],
-        ["telegram_case_interactions", "telegram_case_interactions_session_alias_fk"],
+      const canonicalForeignKeys = [
+        ["telegram_bot_bindings", "telegram_bot_bindings_session_fk"],
+        ["telegram_webhook_updates", "telegram_webhook_updates_session_fk"],
+        ["telegram_case_pairing_challenges", "telegram_case_pairing_challenges_session_fk"],
+        ["telegram_case_operators", "telegram_case_operators_session_fk"],
+        ["telegram_team_group_settings", "telegram_team_group_settings_session_fk"],
+        ["telegram_case_alert_deliveries", "telegram_case_alert_deliveries_session_fk"],
+        ["telegram_case_interactions", "telegram_case_interactions_session_fk"],
       ] as const;
       const extensionTables = [
         "telegram_bot_bindings",
@@ -278,23 +278,29 @@ describe("Telegram extension references use canonical channel session IDs", () =
             delete from public.telegram_bot_bindings where organization_id='${cleanupOrganizationId}';
             delete from public.channel_sessions where organization_id='${cleanupOrganizationId}';
             do $cleanup$ begin
+              alter table public.telegram_bot_bindings drop constraint if exists telegram_bot_bindings_session_alias_fk;
+              alter table public.telegram_webhook_updates drop constraint if exists telegram_webhook_updates_session_alias_fk;
+              alter table public.telegram_case_pairing_challenges drop constraint if exists telegram_case_pairing_challenges_session_alias_fk;
+              alter table public.telegram_case_operators drop constraint if exists telegram_case_operators_session_alias_fk;
+              alter table public.telegram_team_group_settings drop constraint if exists telegram_team_group_settings_session_alias_fk;
+              alter table public.telegram_case_alert_deliveries drop constraint if exists telegram_case_alert_deliveries_session_alias_fk;
+              alter table public.telegram_case_interactions drop constraint if exists telegram_case_interactions_session_alias_fk;
               ${
                 setupCommitted
-                  ? aliasForeignKeys
+                  ? canonicalForeignKeys
                       .map(
                         ([table, constraint]) => `
                 if not exists (select 1 from pg_constraint where conname='${constraint}' and conrelid='public.${table}'::regclass) then
                   alter table public.${table} add constraint ${constraint}
-                    foreign key(organization_id,connection_id) references public.channel_sessions(organization_id,telegram_bot_connection_id) on delete cascade;
+                    foreign key(organization_id,connection_id) references public.channel_sessions(organization_id,id) on delete cascade;
                 end if;`,
                       )
                       .join("\n")
                   : ""
               }
-              if not exists (select 1 from pg_constraint where conname='telegram_bot_bindings_session_fk' and conrelid='public.telegram_bot_bindings'::regclass)
-                 and not exists (select 1 from pg_constraint where conname='telegram_bot_bindings_session_alias_fk' and conrelid='public.telegram_bot_bindings'::regclass) then
-                alter table public.telegram_bot_bindings add constraint telegram_bot_bindings_session_fk
-                  foreign key(organization_id,connection_id) references public.channel_sessions(organization_id,id) on delete cascade;
+              if not exists (select 1 from pg_constraint where conname='telegram_bot_surface_capabilities_binding_fk' and conrelid='public.telegram_bot_surface_capabilities'::regclass) then
+                alter table public.telegram_bot_surface_capabilities add constraint telegram_bot_surface_capabilities_binding_fk
+                  foreign key(organization_id,connection_id,surface) references public.telegram_bot_bindings(organization_id,connection_id,surface) on delete cascade;
               end if;
             end $cleanup$;
             delete from public.organizations where id='${cleanupOrganizationId}';
@@ -304,6 +310,7 @@ describe("Telegram extension references use canonical channel session IDs", () =
               sql(`select string_agg(conname, ',' order by conname) from pg_constraint
                 where conrelid in (
                   'public.telegram_bot_bindings'::regclass,
+                  'public.telegram_bot_surface_capabilities'::regclass,
                   'public.telegram_webhook_updates'::regclass,
                   'public.telegram_case_pairing_challenges'::regclass,
                   'public.telegram_case_operators'::regclass,
@@ -311,17 +318,20 @@ describe("Telegram extension references use canonical channel session IDs", () =
                   'public.telegram_case_alert_deliveries'::regclass,
                   'public.telegram_case_interactions'::regclass
                 ) and conname in (
-                  'telegram_bot_bindings_session_alias_fk',
-                  'telegram_webhook_updates_session_alias_fk',
-                  'telegram_case_pairing_challenges_session_alias_fk',
-                  'telegram_case_operators_session_alias_fk',
-                  'telegram_team_group_settings_session_alias_fk',
-                  'telegram_case_alert_deliveries_session_alias_fk',
-                  'telegram_case_interactions_session_alias_fk'
+                  'telegram_bot_bindings_session_fk',
+                  'telegram_webhook_updates_session_fk',
+                  'telegram_case_pairing_challenges_session_fk',
+                  'telegram_case_operators_session_fk',
+                  'telegram_team_group_settings_session_fk',
+                  'telegram_case_alert_deliveries_session_fk',
+                  'telegram_case_interactions_session_fk',
+                  'telegram_bot_surface_capabilities_binding_fk'
                 )`),
             ).toBe(
-              aliasForeignKeys
-                .map(([, constraint]) => constraint)
+              [
+                ...canonicalForeignKeys.map(([, constraint]) => constraint),
+                "telegram_bot_surface_capabilities_binding_fk",
+              ]
                 .sort()
                 .join(","),
             );
@@ -572,6 +582,7 @@ describe("Telegram extension references use canonical channel session IDs", () =
 
   it("aborta sem alterar linhas quando alias e ID canônico colidem numa chave única", () => {
     const suffix = `${Date.now()}${Math.floor(Math.random() * 1000)}`;
+    const botId = suffix;
     const organizationSlug = `telegram-rekey-collision-${suffix}`;
     let organizationId = "";
     let actorId = "";
@@ -609,10 +620,10 @@ describe("Telegram extension references use canonical channel session IDs", () =
       ).split("\n")[0]!;
       sql(`insert into public.telegram_bot_connections
           (id,organization_id,telegram_bot_id,display_name,token_encrypted,token_last4,status)
-        values ('${legacyId}','${organizationId}','collision-${suffix}','Collision bot',decode('deadbeef','hex'),'beef','configured');
+        values ('${legacyId}','${organizationId}','${botId}','Collision bot',decode('deadbeef','hex'),'beef','configured');
         insert into public.channel_sessions(id,organization_id,provider,telegram_bot_connection_id,telegram_bot_id,
           display_name,waha_session_name,engine,webhook_secret_encrypted,status,metadata)
-        values ('${sessionId}','${organizationId}','telegram','${legacyId}','collision-${suffix}',
+        values ('${sessionId}','${organizationId}','telegram','${legacyId}','${botId}',
           'Collision bot','telegram-collision-${suffix}',null,decode('00','hex'),'STOPPED','{"telegram":{"integration_mode":"managed"}}');
         insert into public.contacts(id,organization_id,display_name) values('${contactId}','${organizationId}','Collision contact');
         insert into public.conversations(id,organization_id,contact_id,channel_session_id,status)
@@ -629,8 +640,8 @@ describe("Telegram extension references use canonical channel session IDs", () =
         alter table public.telegram_team_group_settings drop constraint telegram_team_group_settings_session_fk;
         alter table public.telegram_case_alert_deliveries drop constraint telegram_case_alert_deliveries_session_fk;
         alter table public.telegram_case_interactions drop constraint telegram_case_interactions_session_fk;
-        alter table public.telegram_bot_bindings add constraint telegram_bot_bindings_session_alias_fk
-          foreign key(organization_id,connection_id) references public.channel_sessions(organization_id,telegram_bot_connection_id) on delete cascade;
+        -- Keep bindings unconstrained in this fixture so it can represent the
+        -- mixed alias/canonical state that the preflight must reject.
         alter table public.telegram_webhook_updates add constraint telegram_webhook_updates_session_alias_fk
           foreign key(organization_id,connection_id) references public.channel_sessions(organization_id,telegram_bot_connection_id) on delete cascade;
         alter table public.telegram_case_pairing_challenges add constraint telegram_case_pairing_challenges_session_alias_fk
@@ -670,7 +681,7 @@ describe("Telegram extension references use canonical channel session IDs", () =
         expect(row, `preflight missing ${table}`).toBeDefined();
         if (table === "telegram_bot_bindings" || table === "telegram_bot_surface_capabilities") {
           expect(row, `preflight did not detect collision in ${table}`).toMatch(
-            /\|\d+\|\d+\|0\|0\|2\|$/,
+            /\|\d+\|\d+\|0\|0\|2\|[^|]+$/,
           );
         } else {
           expect(row, `unexpected collision in ${table}`).toMatch(/\|\d+\|\d+\|0\|0\|0\|$/);
