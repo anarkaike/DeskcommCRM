@@ -90,7 +90,9 @@ describe("resolverClarificacaoTelegram", () => {
         kind: "explicit_selection",
         enrollment_ids: ["c4f84034-8ccd-42c3-a573-29799a3bbd44"],
       },
+      { kind: "explicit_selection", enrollment_ids: [candidates[0].toUpperCase()] },
       { kind: "explicit_selection", enrollment_ids: [candidates[0]], unexpected: true },
+      { kind: "ambiguous", reason: "x".repeat(241) },
     ]) {
       expect(resolverClarificacaoTelegram({ pending: pending(), interpretation, now }).kind).toBe(
         "needs_clarification",
@@ -116,6 +118,15 @@ describe("resolverClarificacaoTelegram", () => {
         now,
       }),
     ).toEqual({ kind: "stale", reason: "expired" });
+    expect(
+      resolverClarificacaoTelegram({
+        pending: pending({
+          candidate_enrollment_ids: [candidates[0].toUpperCase(), candidates[1]],
+        }),
+        interpretation: { kind: "explicit_selection", enrollment_ids: [candidates[0]] },
+        now,
+      }),
+    ).toEqual({ kind: "stale", reason: "not_pending" });
   });
 
   it("mantém M1 como origem dos efeitos e M2 apenas como recibo da seleção", () => {
@@ -172,6 +183,12 @@ describe("resolverClarificacaoTelegram", () => {
         current: { ...base.current, resolution_message_id: sourceMessageId },
       }),
     ).toEqual({ kind: "not_ready", reason: "same_message" });
+    expect(
+      criarPlanoResolucaoClarificacaoTelegram({
+        ...base,
+        current: { ...base.current, contact_id: "not-a-uuid" },
+      }),
+    ).toEqual({ kind: "not_ready", reason: "scope_mismatch" });
   });
 
   it("representa cancelamento como decisão explícita M2 sem avançar follow-ups", () => {

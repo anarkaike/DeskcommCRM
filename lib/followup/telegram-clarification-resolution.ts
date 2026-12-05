@@ -90,7 +90,8 @@ function parseInterpretation(value: unknown): ClarificationInterpretation | null
     record.kind === "ambiguous" &&
     Object.keys(record).length === 2 &&
     typeof record.reason === "string" &&
-    record.reason.trim().length > 0
+    record.reason.trim().length > 0 &&
+    record.reason.length <= 240
   ) {
     return { kind: "ambiguous", reason: record.reason };
   }
@@ -117,7 +118,7 @@ function validarClarificacaoPendente(
     !Array.isArray(pending.candidate_enrollment_ids) ||
     pending.candidate_enrollment_ids.length < 2 ||
     pending.candidate_enrollment_ids.length > 30 ||
-    pending.candidate_enrollment_ids.some((id) => !UUID.test(id)) ||
+    pending.candidate_enrollment_ids.some((id) => !UUID.test(id) || id !== id.toLowerCase()) ||
     new Set(pending.candidate_enrollment_ids).size !== pending.candidate_enrollment_ids.length
   ) {
     return "not_pending";
@@ -155,7 +156,7 @@ export function resolverClarificacaoTelegram(input: {
     return { kind: "needs_clarification", reason: "selection_not_unique" };
   }
   const candidates = new Set(input.pending.candidate_enrollment_ids);
-  if (selected.some((id) => !UUID.test(id) || !candidates.has(id))) {
+  if (selected.some((id) => !UUID.test(id) || id !== id.toLowerCase() || !candidates.has(id))) {
     return { kind: "needs_clarification", reason: "selection_outside_snapshot" };
   }
 
@@ -188,7 +189,15 @@ export function criarPlanoResolucaoClarificacaoTelegram(input: {
   const { pending, current } = input;
   if (
     !UUID.test(pending.id) ||
+    !UUID.test(pending.organization_id) ||
+    !UUID.test(pending.conversation_id) ||
+    !UUID.test(pending.channel_session_id) ||
+    !UUID.test(pending.contact_id) ||
     !UUID.test(pending.source_message_id) ||
+    !UUID.test(current.organization_id) ||
+    !UUID.test(current.conversation_id) ||
+    !UUID.test(current.channel_session_id) ||
+    !UUID.test(current.contact_id) ||
     !UUID.test(current.resolution_message_id) ||
     pending.organization_id !== current.organization_id ||
     pending.conversation_id !== current.conversation_id ||
