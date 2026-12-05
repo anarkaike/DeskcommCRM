@@ -289,6 +289,26 @@ function createOtherTelegramConversation(f: ReturnType<typeof fixture>, contactI
   return conversationId;
 }
 
+function createTelegramContactTwin(
+  f: ReturnType<typeof fixture>,
+  contactId: string,
+): { contactId: string; conversationId: string } {
+  const twinContactId = randomUUID();
+  const conversationId = randomUUID();
+  sql(`
+    update public.contacts set phone_number = '+553284793302'
+     where organization_id = '${f.organizationId}' and id = '${contactId}';
+    insert into public.contacts (id, organization_id, display_name, phone_number)
+    values ('${twinContactId}', '${f.organizationId}', 'Ficha duplicada fixture', '+5532984793302');
+    insert into public.conversations (
+      id, organization_id, contact_id, channel_session_id, channel
+    ) values (
+      '${conversationId}', '${f.organizationId}', '${twinContactId}', '${f.sessionId}', 'telegram'
+    );
+  `);
+  return { contactId: twinContactId, conversationId };
+}
+
 function applyClaimedMatchReplyDecision(
   f: ReturnType<typeof fixture>,
   token: string,
@@ -330,6 +350,59 @@ function applyClaimedMatchReplyDecision(
     '${JSON.stringify(patch)}'::jsonb,
     '${JSON.stringify(step)}'::jsonb,
     '${JSON.stringify(context)}'::jsonb,
+    '${JSON.stringify(intent)}'::jsonb
+  )::text`);
+}
+
+function applyClaimedMatchReplyBatch(
+  f: ReturnType<typeof fixture>,
+  token: string,
+  messageId: string,
+  contactId: string,
+  conversationId: string,
+  enrollmentIds: string[],
+  opts: { staleRevisionFor?: string } = {},
+): string {
+  const ids = [...enrollmentIds].sort();
+  const steps = ids.map((enrollmentId, index) => {
+    const patch = {
+      current_node_id: `after_match_reply_${index}`,
+      status: "active",
+      next_eval_at: "2026-12-05T17:00:00.000Z",
+    };
+    return {
+      enrollment_id: enrollmentId,
+      revision: opts.staleRevisionFor === enrollmentId ? 2 : 1,
+      patch,
+      step: {
+        node_id: "match_reply",
+        event_type: "inbound_woke",
+        payload: { inbound_message_id: messageId, applied_patch: patch },
+      },
+    };
+  });
+  const context = {
+    version: 1,
+    match_reply: "turn",
+    menu_gate: "not_handled",
+    human_gate: "not_pending",
+    response_eligible: "yes",
+  };
+  const intent = {
+    kind: "followup_turn",
+    idempotency_key: `telegram-response:${messageId}`,
+    payload: {
+      followup_enrollment_ids: ids,
+      inbound_message_id: messageId,
+      response_policy: "all_recognized",
+      response_resolution: "all_explicit",
+      policy_version: 1,
+    },
+  };
+  return sql(`select public.fn_telegram_match_reply_batch_decide_claimed(
+    '${f.eventId}', '${token}', '${f.organizationId}', '${f.archiveId}', '${f.sessionId}',
+    '${messageId}', '${contactId}', '${conversationId}',
+    '${JSON.stringify(steps)}'::jsonb, '${JSON.stringify(context)}'::jsonb,
     '${JSON.stringify(intent)}'::jsonb
   )::text`);
 }
@@ -413,6 +486,120 @@ function settle(f: ReturnType<typeof fixture>, token: string): string {
 }
 
 describe("Telegram P05.1: cada write core exige o claim vigente", () => {
+  it("avança o lote inteiro com uma decisão/intenção e replay estável", () => {
+    const f = fixture({ text: "a resposta reconhece os dois fluxos" });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    applyPageOrigin(
+      f,
+      f.tokenA,
+      ingested.message_id,
+      ingested.contact_id,
+      ingested.conversation_id,
+    );
+    const twin = createTelegramContactTwin(f, ingested.contact_id);
+    const sentAt = new Date(1_767_000_000 * 1000).toISOString();
+    const enrollmentIds = [
+      createFollowupEnrollment(f, twin.contactId, twin.conversationId, {
+        status: "waiting_reply",
+        nodeId: "match_reply",
+        nodeType: "match_reply",
+        updatedAt: sentAt,
+      }),
+      createFollowupEnrollment(f, ingested.contact_id, ingested.conversation_id, {
+        status: "waiting_reply",
+        nodeId: "match_reply",
+        nodeType: "match_reply",
+        updatedAt: sentAt,
+      }),
+    ].sort();
+    const decide = () =>
+      applyClaimedMatchReplyBatch(
+        f,
+        f.tokenA,
+        ingested.message_id,
+        ingested.contact_id,
+        ingested.conversation_id,
+        enrollmentIds,
+      );
+
+    expect(JSON.parse(decide())).toMatchObject({
+      status: "applied",
+      replayed: false,
+      owner: "followup",
+    });
+    expect(JSON.parse(decide())).toMatchObject({
+      status: "applied",
+      replayed: true,
+      owner: "followup",
+    });
+    expect(
+      sql(`select
+        (select count(*)::text from public.followup_enrollment_events
+          where organization_id='${f.organizationId}' and enrollment_id in ('${enrollmentIds.join("','")}')) || ':' ||
+        (select count(*)::text from public.telegram_inbound_response_decisions
+          where organization_id='${f.organizationId}' and message_id='${ingested.message_id}') || ':' ||
+        (select count(*)::text from public.event_log
+          where organization_id='${f.organizationId}' and event_type='telegram.inbound_response_intent'
+            and payload->>'message_id'='${ingested.message_id}')`),
+    ).toBe("2:1:1");
+  });
+
+  it("valida todas as revisões antes do primeiro avanço e recusa IDs nulos", () => {
+    const f = fixture({ text: "resposta do lote" });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    applyPageOrigin(
+      f,
+      f.tokenA,
+      ingested.message_id,
+      ingested.contact_id,
+      ingested.conversation_id,
+    );
+    const twin = createTelegramContactTwin(f, ingested.contact_id);
+    const sentAt = new Date(1_767_000_000 * 1000).toISOString();
+    const enrollmentIds = [
+      createFollowupEnrollment(f, twin.contactId, twin.conversationId, {
+        status: "waiting_reply",
+        nodeId: "match_reply",
+        nodeType: "match_reply",
+        updatedAt: sentAt,
+      }),
+      createFollowupEnrollment(f, ingested.contact_id, ingested.conversation_id, {
+        status: "waiting_reply",
+        nodeId: "match_reply",
+        nodeType: "match_reply",
+        updatedAt: sentAt,
+      }),
+    ].sort();
+
+    expect(() =>
+      applyClaimedMatchReplyBatch(
+        f,
+        f.tokenA,
+        ingested.message_id,
+        ingested.contact_id,
+        ingested.conversation_id,
+        enrollmentIds,
+        { staleRevisionFor: enrollmentIds[1] },
+      ),
+    ).toThrow(/telegram_match_reply_batch_enrollment_stale/);
+    expect(
+      sql(`select
+        (select count(*)::text from public.followup_enrollment_events
+          where organization_id='${f.organizationId}' and enrollment_id in ('${enrollmentIds.join("','")}')) || ':' ||
+        (select count(*)::text from public.telegram_inbound_response_decisions
+          where organization_id='${f.organizationId}' and message_id='${ingested.message_id}') || ':' ||
+        (select count(*)::text from public.event_log
+          where organization_id='${f.organizationId}' and event_type='telegram.inbound_response_intent'
+            and payload->>'message_id'='${ingested.message_id}')`),
+    ).toBe("0:0:0");
+    expect(
+      sql(`select public.fn_telegram_followup_payload_contract_ok(
+        '{"followup_enrollment_ids":[null],"inbound_message_id":"${ingested.message_id}",
+          "response_policy":"all_recognized","response_resolution":"all_explicit","policy_version":1}'::jsonb
+      )::text`),
+    ).toBe("false");
+  });
+
   it("persiste uma única decisão de owner e intent sob claim, com replay estável", () => {
     const f = fixture({ text: "resposta para a pergunta do fluxo" });
     const ingested = JSON.parse(ingest(f, f.tokenA));
