@@ -238,4 +238,3 @@ comment on function public.fn_telegram_open_followup_clarification_reserved(
 notify pgrst, 'reload schema';
 
 commit;
-
