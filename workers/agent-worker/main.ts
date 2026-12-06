@@ -86,6 +86,7 @@ if (!sentryDsn) {
 import { hostname } from "node:os";
 
 import type pg from "pg";
+import type { PoolClient } from "pg";
 
 import { createInboundTurnHandler } from "@/lib/agent-engine/agent/inbound-turn";
 import {
@@ -145,7 +146,15 @@ import {
 export interface JobHandlerContext {
   workerId: string;
 }
-export type JobHandler = (job: JobRow, pool: pg.Pool, ctx: JobHandlerContext) => Promise<void>;
+/** Efeitos que precisam ser liquidados atomicamente com `job_queue.status='done'`. */
+export interface JobHandlerResult {
+  completeInSameCommit?: (tx: PoolClient) => Promise<void>;
+}
+export type JobHandler = (
+  job: JobRow,
+  pool: pg.Pool,
+  ctx: JobHandlerContext,
+) => Promise<void | JobHandlerResult>;
 
 /** 1ª linha, truncada — PII fora de log. */
 function errMsg(err: unknown): string {
@@ -451,8 +460,14 @@ export async function startWorker(
         });
         return;
       }
-      await withServiceJob(pool, job, () => handler(job, pool, { workerId }));
-      await completeJob(pool, job.id, workerId, undefined, claimOfJob(job)?.acquired_at);
+      const handlerResult = await withServiceJob(pool, job, () => handler(job, pool, { workerId }));
+      await completeJob(
+        pool,
+        job.id,
+        workerId,
+        handlerResult?.completeInSameCommit,
+        claimOfJob(job)?.acquired_at,
+      );
       log.info("job concluído", { job_id: job.id, kind: job.kind });
       if (esperouPorSaldo(job)) {
         try {
