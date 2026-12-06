@@ -47,9 +47,15 @@ export class WahaChannelAdapter implements ChannelAdapter {
       const outcome = await sendTurnMessage(this.db, this.crmCfg, input);
       switch (outcome.kind) {
         case 'sent':
-          return { kind: 'sent', idempotencyKey: outcome.idempotencyKey, messageId: outcome.crmMessageId };
+          return {
+            kind: 'sent', idempotencyKey: outcome.idempotencyKey, messageId: outcome.crmMessageId,
+            ...(outcome.externalMessageId ? { externalMessageId: outcome.externalMessageId } : {}),
+          };
         case 'already_sent':
-          return { kind: 'already_sent', idempotencyKey: outcome.idempotencyKey, messageId: outcome.crmMessageId };
+          return {
+            kind: 'already_sent', idempotencyKey: outcome.idempotencyKey, messageId: outcome.crmMessageId,
+            ...(outcome.externalMessageId ? { externalMessageId: outcome.externalMessageId } : {}),
+          };
         case 'queued':
           return { kind: 'queued', idempotencyKey: outcome.idempotencyKey, messageId: outcome.crmMessageId };
         case 'blocked':

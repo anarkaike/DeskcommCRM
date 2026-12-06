@@ -4,12 +4,21 @@ import { ApiError } from "@/lib/api/types";
 import { OrgNaoOperanteError } from "@/lib/organizacao/operante";
 type Store=Parameters<typeof sendWithLedger>[0];
 const intent={tenantId:'org',leadId:'contact',jobId:'job',seq:1,body:'Retomar consulta'};
-function store(status='requested',message:{id:string;status:string}|null=null):Store{
+function store(status='requested',message:{id:string;status:string;external_id?:string|null}|null=null):Store{
  return {create:vi.fn(async()=>{throw {code:'23505'};}),find:vi.fn(async()=>({id:'ledger-original',status:status as 'requested',crm_message_id:message?.id??null})),rotate:vi.fn(async()=> 'new-ledger'),message:vi.fn(async()=>message),update:vi.fn(async()=>{}),setMediaPath:vi.fn(async()=>'unused-in-this-test')};
 }
 it('executor novo reconhece aceito sem chamar transporte novamente',async()=>{
  const db=store('accepted',{id:'message',status:'sent'}),send=vi.fn();
  expect(await sendWithLedger(db,intent,send)).toEqual({kind:'already_sent',idempotencyKey:'ledger-original',crmMessageId:'message'});expect(send).not.toHaveBeenCalled();
+});
+it('carrega external_id canônico do Telegram no envio e no replay aceito',async()=>{
+ const externalId='tg:bot-1:chat-1:9001';
+ const fresh=store();
+ const send=vi.fn(async()=>({id:'crm-message',status:'sent',external_id:externalId}));
+ expect(await sendWithLedger(fresh,intent,send,{returnExternalMessageId:true})).toMatchObject({kind:'sent',crmMessageId:'crm-message',externalMessageId:externalId});
+
+ const replay=store('accepted',{id:'crm-message',status:'sent',external_id:externalId});
+ expect(await sendWithLedger(replay,intent,vi.fn(),{returnExternalMessageId:true})).toMatchObject({kind:'already_sent',crmMessageId:'crm-message',externalMessageId:externalId});
 });
 it('crash depois do transporte reconcilia mensagem aceita mesmo com ledger requested',async()=>{
  const db=store('requested',{id:'message',status:'delivered'}),send=vi.fn();

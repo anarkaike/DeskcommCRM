@@ -91,4 +91,20 @@ describe("WahaChannelAdapter — o template não pode cair no caminho", () => {
     const recebido = sendTurnMessage.mock.calls[0]?.[2] as { template?: unknown };
     expect(recebido.template).toBeUndefined();
   });
+
+  it("solicita e devolve o external_id quando o consumer precisa liquidar o provider", async () => {
+    const externalMessageId = "tg:bot-1:chat-1:9001";
+    sendTurnMessage.mockResolvedValue({
+      kind: "sent",
+      idempotencyKey: "k",
+      crmMessageId: "crm-message-1",
+      externalMessageId,
+    });
+
+    const result = await adapter().send(envio({ returnExternalMessageId: true }));
+
+    const recebido = sendTurnMessage.mock.calls[0]?.[2] as { returnExternalMessageId?: boolean };
+    expect(recebido.returnExternalMessageId).toBe(true);
+    expect(result).toMatchObject({ kind: "sent", messageId: "crm-message-1", externalMessageId });
+  });
 });

@@ -7,11 +7,12 @@ import type { Queryable } from "../../queue/queue";
 
 export type SendLedgerStatus = "requested" | "accepted" | "queued" | "vetoed" | "failed";
 export type SendOutcome =
-  | { kind: "sent"; idempotencyKey: string; crmMessageId: string }
+  | { kind: "sent"; idempotencyKey: string; crmMessageId: string; externalMessageId?: string }
   | {
       kind: "already_sent" | "queued";
       idempotencyKey: string;
       crmMessageId: string | null;
+      externalMessageId?: string;
     }
   | {
       kind: "failed";
@@ -26,7 +27,12 @@ export type SendOutcome =
     }
   | { kind: "blocked"; idempotencyKey: string };
 /** A linha de `messages` que o ledger lê: o status e — só na `failed` — a natureza da recusa. */
-export type MensagemDoLedger = { id: string; status: string; metadata?: unknown };
+export type MensagemDoLedger = {
+  id: string;
+  status: string;
+  external_id?: string | null;
+  metadata?: unknown;
+};
 /**
  * A intenção de uma MENSAGEM FÍSICA no ledger.
  *
@@ -147,11 +153,21 @@ export async function sendWithLedger(
   store: LedgerStore,
   input: Intent,
   send: (key: string, messageId: string) => Promise<MensagemDoLedger>,
+  options: { returnExternalMessageId?: boolean } = {},
 ): Promise<SendOutcome> {
   const hash = bodyHash(input.body);
   const resolucao = await resolverChaveDoLedger(store, input, hash);
-  if (resolucao.kind === "already_sent")
-    return { kind: "already_sent", idempotencyKey: resolucao.key, crmMessageId: resolucao.crmMessageId };
+  if (resolucao.kind === "already_sent") {
+    const accepted = options.returnExternalMessageId && resolucao.crmMessageId
+      ? await store.message(input.tenantId, resolucao.crmMessageId)
+      : null;
+    return {
+      kind: "already_sent",
+      idempotencyKey: resolucao.key,
+      crmMessageId: resolucao.crmMessageId,
+      ...(accepted?.external_id ? { externalMessageId: accepted.external_id } : {}),
+    };
+  }
   if (resolucao.kind === "blocked") return { kind: "blocked", idempotencyKey: resolucao.key };
   if (resolucao.kind === "failed_permanent")
     return { kind: "failed", idempotencyKey: resolucao.key, crmMessageId: resolucao.crmMessageId, permanente: true };
@@ -194,7 +210,15 @@ export async function sendWithLedger(
         ? "canal recusou a mensagem em definitivo — não re-tentar o mesmo conteúdo"
         : "handler marcou a mensagem como failed",
   );
-  if (status === "accepted") return { kind: "sent", idempotencyKey: key, crmMessageId: message.id };
+  if (status === "accepted")
+    return {
+      kind: "sent",
+      idempotencyKey: key,
+      crmMessageId: message.id,
+      ...(options.returnExternalMessageId && message.external_id
+        ? { externalMessageId: message.external_id }
+        : {}),
+    };
   if (status === "failed") return { kind: "failed", idempotencyKey: key, crmMessageId: message.id, permanente };
   return { kind: "queued", idempotencyKey: key, crmMessageId: message.id };
 }
@@ -250,12 +274,12 @@ export function pgSendLedger(db: Queryable): LedgerStore {
       // Só a chave da natureza da recusa sai do `metadata` — o resto (PII de
       // contato compartilhado, botões) não tem por que atravessar o ledger.
       const { rows } = await db.query<MensagemDoLedger>(
-        "select id,status,jsonb_build_object($3::text, metadata->($3::text)) as metadata from messages where organization_id=$1 and id=$2",
+        "select id,status,external_id,jsonb_build_object($3::text, metadata->($3::text)) as metadata from messages where organization_id=$1 and id=$2",
         [org, key, CHAVE_DA_FALHA_DE_ENVIO],
       );
       if (rows[0]) return rows[0];
       const legado = await db.query<MensagemDoLedger>(
-        "select id,status,jsonb_build_object($3::text, metadata->($3::text)) as metadata from messages where organization_id=$1 and metadata->>'idempotency_key'=$2 limit 1",
+        "select id,status,external_id,jsonb_build_object($3::text, metadata->($3::text)) as metadata from messages where organization_id=$1 and metadata->>'idempotency_key'=$2 limit 1",
         [org, key, CHAVE_DA_FALHA_DE_ENVIO],
       );
       return legado.rows[0] ?? null;
@@ -281,6 +305,7 @@ function comNatureza(linha: Record<string, unknown>): MensagemDoLedger {
   return {
     id: String(linha.id),
     status: String(linha.status),
+    ...(typeof linha.external_id === "string" ? { external_id: linha.external_id } : {}),
     metadata: { [CHAVE_DA_FALHA_DE_ENVIO]: linha[CHAVE_DA_FALHA_DE_ENVIO] ?? null },
   };
 }
@@ -341,7 +366,7 @@ export function supabaseSendLedger(db: SupabaseClient): LedgerStore {
       // recebe o mesmo formato do caminho `pg`.
       const porId = await db
         .from("messages")
-        .select(`id,status,${CHAVE_DA_FALHA_DE_ENVIO}:metadata->${CHAVE_DA_FALHA_DE_ENVIO}`)
+        .select(`id,status,external_id,${CHAVE_DA_FALHA_DE_ENVIO}:metadata->${CHAVE_DA_FALHA_DE_ENVIO}`)
         .eq("organization_id", org)
         .eq("id", key)
         .maybeSingle();
@@ -349,7 +374,7 @@ export function supabaseSendLedger(db: SupabaseClient): LedgerStore {
       if (porId.data) return comNatureza(porId.data as unknown as Record<string, unknown>);
       const { data, error } = await db
         .from("messages")
-        .select(`id,status,${CHAVE_DA_FALHA_DE_ENVIO}:metadata->${CHAVE_DA_FALHA_DE_ENVIO}`)
+        .select(`id,status,external_id,${CHAVE_DA_FALHA_DE_ENVIO}:metadata->${CHAVE_DA_FALHA_DE_ENVIO}`)
         .eq("organization_id", org)
         .eq("metadata->>idempotency_key", key)
         .limit(1)

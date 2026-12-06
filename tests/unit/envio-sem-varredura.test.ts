@@ -113,6 +113,17 @@ describe("store.message busca pela PK e só cai no metadata se a PK não achar",
     expect(db.params[0]).toEqual(["org", "k", "falha_de_envio"]);
   });
 
+  it("pg: retorna o external_id persistido para reconciliar o provider", async () => {
+    const externalId = "tg:bot-1:chat-1:9001";
+    const db = fakeDb([[{ id: "k", status: "sent", external_id: externalId }]]);
+    expect(await pgSendLedger(db).message("org", "k")).toMatchObject({
+      id: "k",
+      status: "sent",
+      external_id: externalId,
+    });
+    expect(db.sqls[0]).toContain("external_id");
+  });
+
   it("pg: PK vazia → reserva pelo metadata (linha anterior à convenção)", async () => {
     const db = fakeDb([[], [{ id: "antiga", status: "queued" }]]);
     expect(await pgSendLedger(db).message("org", "k")).toEqual({ id: "antiga", status: "queued" });
@@ -121,12 +132,14 @@ describe("store.message busca pela PK e só cai no metadata se a PK não achar",
 
   it("supabase: achou pela PK → não consulta metadata", async () => {
     const filtros: Array<Array<[string, unknown]>> = [];
-    const respostas = [{ data: { id: "k", status: "sent" }, error: null }];
+    const externalId = "tg:bot-1:chat-1:9001";
+    const projecoes: string[] = [];
+    const respostas = [{ data: { id: "k", status: "sent", external_id: externalId }, error: null }];
     const from = vi.fn(() => {
       const eqs: Array<[string, unknown]> = [];
       filtros.push(eqs);
       const q = {
-        select: () => q,
+        select: (columns: string) => (projecoes.push(columns), q),
         eq: (c: string, v: unknown) => (eqs.push([c, v]), q),
         limit: () => q,
         maybeSingle: async () => respostas.shift() ?? { data: null, error: null },
@@ -137,8 +150,10 @@ describe("store.message busca pela PK e só cai no metadata se a PK não achar",
     expect(await supabaseSendLedger(sb).message("org", "k")).toEqual({
       id: "k",
       status: "sent",
+      external_id: externalId,
       metadata: { falha_de_envio: null },
     });
+    expect(projecoes[0]).toContain("external_id");
     expect(filtros).toEqual([[["organization_id", "org"], ["id", "k"]]]);
   });
 });

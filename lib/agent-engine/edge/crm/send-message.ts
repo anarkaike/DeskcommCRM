@@ -52,6 +52,8 @@ export class SendToolError extends Error {
 }
 
 export interface SendMessageInput {
+  /** Inclui o external_id persistido no resultado para settlement externo idempotente. */
+  returnExternalMessageId?: boolean;
   agentOperation?: AgentOperationContext;
   jobClaim?: JobClaim;
   tenantId: string;
@@ -387,7 +389,7 @@ export async function sendTurnMessage(
     }
 
     return message;
-  });
+  }, { returnExternalMessageId: input.returnExternalMessageId });
 }
 
 async function touchLedgerError(

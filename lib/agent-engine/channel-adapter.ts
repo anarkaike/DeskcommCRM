@@ -21,6 +21,8 @@ import type { TipoDeMidiaComLegenda } from '@/lib/messaging/media/midia-com-lege
 
 /** Uma mensagem de texto a enviar ao lead. Identidade da intenção = (jobId, seq). */
 export interface ChannelSendInput {
+  /** Solicita o ID externo persistido para settlement idempotente do provider. */
+  returnExternalMessageId?: boolean;
   agentOperation?: AgentOperationContext;
   jobClaim?: JobClaim;
   tenantId: string;
@@ -120,9 +122,9 @@ export interface ChannelSendInput {
  */
 export type ChannelSendResult =
   /** enviada agora — messageId é o id da mensagem no canal/CRM */
-  | { kind: 'sent'; idempotencyKey: string; messageId: string }
+  | { kind: 'sent'; idempotencyKey: string; messageId: string; externalMessageId?: string }
   /** replay pós-crash: já estava aceita, nada reenviado */
-  | { kind: 'already_sent'; idempotencyKey: string; messageId: string | null }
+  | { kind: 'already_sent'; idempotencyKey: string; messageId: string | null; externalMessageId?: string }
   /** canal aceitou e SEGURA (sessão fora do ar) — reagendar, nunca dropar */
   | { kind: 'queued'; idempotencyKey: string; messageId: string | null }
   /** veto PERMANENTE de negócio (opt-out/is_blocked, irrevogável — regra dura nº 2) */
