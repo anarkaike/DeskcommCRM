@@ -196,7 +196,19 @@ export const followupTurnPayloadSchema = z
       )
       .optional(),
   })
-  .passthrough();
+  .passthrough()
+  .superRefine((payload, ctx) => {
+    // A intent Telegram batch ainda não tem consumer compatível com este
+    // executor singular. Sem esta recusa, o payload sem enrollment único cairia
+    // silenciosamente no caminho legado de reentrada geral.
+    if ("followup_enrollment_ids" in payload) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "telegram_followup_batch_requires_dedicated_consumer",
+        path: ["followup_enrollment_ids"],
+      });
+    }
+  });
 
 /** Resultado de um turno dirigido por fluxo — espelha `TurnResult` de lib/followup/turn-bridge.ts
  *  (agent-engine não importa followup/* — regra dura de dependência numa direção só). */

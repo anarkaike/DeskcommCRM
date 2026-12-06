@@ -54,6 +54,21 @@ describe('followupTurnPayloadSchema: só payloads bem formados entram no runner'
       }).success,
     ).toBe(true);
   });
+
+  it('intent batch do Telegram não pode cair no followup_turn singular', () => {
+    const result = followupTurnPayloadSchema.safeParse({
+      followup_enrollment_ids: [
+        '3f1a9b7e-0000-4000-8000-000000000001',
+        '3f1a9b7e-0000-4000-8000-000000000002',
+      ],
+      inbound_message_id: '3f1a9b7e-0000-4000-8000-000000000003',
+      response_policy: 'all_recognized',
+      response_resolution: 'all_explicit',
+      policy_version: 1,
+    });
+
+    expect(result.success).toBe(false);
+  });
 });
 
 describe('buildTemporalBlock: re-entrada conta o tempo sem inventar promessa', () => {
