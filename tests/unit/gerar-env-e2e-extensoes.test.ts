@@ -29,6 +29,12 @@ exit 2
 `,
         { mode: 0o700 },
       );
+      // A chave de webhook é lida por psql. Simular o cliente mantém esta
+      // fixture isolada: sem ele o script cai no fallback `docker run`, que
+      // pode baixar imagem e exceder o timeout quando o Docker local está lento.
+      writeFileSync(path.join(destino, "bin/psql"), "#!/usr/bin/env bash\nexit 0\n", {
+        mode: 0o700,
+      });
       const chave = Buffer.alloc(32, 1).toString("base64");
       writeFileSync(
         path.join(destino, ".env.e2e"),
