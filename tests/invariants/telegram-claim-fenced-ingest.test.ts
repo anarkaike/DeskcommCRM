@@ -1350,7 +1350,13 @@ describe("Telegram P05.1: cada write core exige o claim vigente", () => {
         '${ingested.message_id}', '${ingested.contact_id}', '${ingested.conversation_id}',
         '${owner}', '${JSON.stringify(selectedContext)}'::jsonb, '${JSON.stringify(selectedIntent)}'::jsonb
       )::text`);
+    const readDecision = (claimToken = f.tokenA) =>
+      sql(`select public.fn_telegram_read_inbound_decision_claimed(
+        '${f.eventId}', '${claimToken}', '${f.organizationId}', '${f.archiveId}', '${f.sessionId}',
+        '${ingested.message_id}', '${ingested.contact_id}', '${ingested.conversation_id}'
+      )::text`);
 
+    expect(JSON.parse(readDecision())).toEqual({ status: "not_found" });
     const first = JSON.parse(decide("followup"));
     const replay = JSON.parse(decide("followup"));
     expect(first).toMatchObject({ status: "decided", owner: "followup", replayed: false });
@@ -1360,6 +1366,17 @@ describe("Telegram P05.1: cada write core exige o claim vigente", () => {
       replayed: true,
       decision_id: first.decision_id,
       intent_event_id: first.intent_event_id,
+    });
+    expect(JSON.parse(readDecision())).toMatchObject({
+      status: "found",
+      decision_id: first.decision_id,
+      owner: "followup",
+      decision_context: context,
+      intent_kind: "followup_turn",
+      intent_idempotency_key: intentKey,
+      intent_payload: intent.payload,
+      intent_event_id: first.intent_event_id,
+      intent_event_status: "pending",
     });
     expect(
       sql(`select count(*)::text from public.telegram_inbound_response_decisions
@@ -1404,6 +1421,18 @@ describe("Telegram P05.1: cada write core exige o claim vigente", () => {
       /telegram_inbound_decision_conflict/,
     );
     expect(() => decide("followup", f.tokenB)).toThrow(/event_log_claim_lost/);
+    expect(() => readDecision(f.tokenB)).toThrow(/event_log_claim_lost/);
+
+    sql(`update public.event_log set claim_token='${f.tokenB}'
+      where id='${f.eventId}' and organization_id='${f.organizationId}'
+        and status='processing' and claim_token='${f.tokenA}'`);
+    expect(() => readDecision(f.tokenA)).toThrow(/event_log_claim_lost/);
+    expect(JSON.parse(readDecision(f.tokenB))).toMatchObject({
+      status: "found",
+      decision_id: first.decision_id,
+      owner: "followup",
+      intent_event_id: first.intent_event_id,
+    });
     expect(
       sql(`select owner || ':' || intent_event_id::text
         from public.telegram_inbound_response_decisions
@@ -1595,6 +1624,12 @@ describe("Telegram P05.1: cada write core exige o claim vigente", () => {
         has_function_privilege('authenticated',
           'public.fn_telegram_match_reply_decide_claimed(uuid,uuid,uuid,uuid,uuid,uuid,uuid,uuid,uuid,bigint,jsonb,jsonb,jsonb,jsonb)',
           'EXECUTE')::text`),
+    ).toBe("true:false:false");
+    expect(
+      sql(`select
+        has_function_privilege('service_role', 'public.fn_telegram_read_inbound_decision_claimed(uuid,uuid,uuid,uuid,uuid,uuid,uuid,uuid)', 'EXECUTE')::text || ':' ||
+        has_function_privilege('anon', 'public.fn_telegram_read_inbound_decision_claimed(uuid,uuid,uuid,uuid,uuid,uuid,uuid,uuid)', 'EXECUTE')::text || ':' ||
+        has_function_privilege('authenticated', 'public.fn_telegram_read_inbound_decision_claimed(uuid,uuid,uuid,uuid,uuid,uuid,uuid,uuid)', 'EXECUTE')::text`),
     ).toBe("true:false:false");
     expect(() =>
       applyClaimedMatchReplyDecision(
