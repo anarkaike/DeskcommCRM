@@ -443,44 +443,43 @@ function applyClaimedMatchReplySequence(
   messageId: string,
   contactId: string,
   conversationId: string,
-  enrollmentId: string,
+  enrollmentIds: string | string[],
   actionNodeId = "reply_action",
   responseText = "Recebi sua resposta.",
 ): string {
-  const sequence = [
-    {
-      enrollment_id: enrollmentId,
-      revision: 1,
-      steps: [
-        {
-          patch: {
-            current_node_id: actionNodeId,
-            status: "active",
-            next_eval_at: "2026-12-01T00:00:00.000Z",
-          },
-          step: {
-            node_id: "match_reply",
-            event_type: "node_advanced",
-            idempotency_key: `m1:${messageId}`,
-            payload: { inbound_message_id: messageId },
-          },
+  const ids = (Array.isArray(enrollmentIds) ? enrollmentIds : [enrollmentIds]).sort();
+  const sequence = ids.map((enrollmentId) => ({
+    enrollment_id: enrollmentId,
+    revision: 1,
+    steps: [
+      {
+        patch: {
+          current_node_id: actionNodeId,
+          status: "active",
+          next_eval_at: "2026-12-01T00:00:00.000Z",
         },
-        {
-          patch: {
-            current_node_id: actionNodeId,
-            status: "active",
-            next_eval_at: "2026-12-01T00:00:00.000Z",
-          },
-          step: {
-            node_id: actionNodeId,
-            event_type: "turn_enqueued",
-            idempotency_key: `action:${messageId}`,
-            payload: {},
-          },
+        step: {
+          node_id: "match_reply",
+          event_type: "node_advanced",
+          idempotency_key: `m1:${messageId}:${enrollmentId}`,
+          payload: { inbound_message_id: messageId },
         },
-      ],
-    },
-  ];
+      },
+      {
+        patch: {
+          current_node_id: actionNodeId,
+          status: "active",
+          next_eval_at: "2026-12-01T00:00:00.000Z",
+        },
+        step: {
+          node_id: actionNodeId,
+          event_type: "turn_enqueued",
+          idempotency_key: `action:${messageId}:${enrollmentId}`,
+          payload: {},
+        },
+      },
+    ],
+  }));
   const context = {
     version: 1,
     match_reply: "turn",
@@ -492,24 +491,22 @@ function applyClaimedMatchReplySequence(
     kind: "followup_turn",
     idempotency_key: `telegram-response:${messageId}`,
     payload: {
-      followup_enrollment_ids: [enrollmentId],
+      followup_enrollment_ids: ids,
       inbound_message_id: messageId,
       response_policy: "all_recognized",
       response_resolution: "all_explicit",
       policy_version: 1,
       followup_batch_response: {
         kind: "single_response",
-        enrollment_ids: [enrollmentId],
-        response: { kind: "fixed_text", text: responseText },
-        source_actions: [
-          {
-            enrollment_id: enrollmentId,
-            step_index: 1,
-            label: "Resposta",
-            kind: "fixed_text",
-            content: responseText,
-          },
-        ],
+        enrollment_ids: ids,
+        response: { kind: "fixed_text", text: ids.map(() => responseText).join("\n\n") },
+        source_actions: ids.map((enrollmentId) => ({
+          enrollment_id: enrollmentId,
+          step_index: 1,
+          label: "Resposta",
+          kind: "fixed_text",
+          content: responseText,
+        })),
       },
     },
   };
@@ -3597,18 +3594,23 @@ describe("Telegram P05.1: sequência de follow-up e recibo de batch", () => {
       ingested.contact_id,
       ingested.conversation_id,
     );
-    const enrollmentId = createFollowupEnrollment(
-      f,
-      ingested.contact_id,
-      ingested.conversation_id,
-      {
+    const twin = createTelegramContactTwin(f, ingested.contact_id);
+    const enrollmentIds = [
+      createFollowupEnrollment(f, ingested.contact_id, ingested.conversation_id, {
         status: "waiting_reply",
         nodeId: "match_reply",
         nodeType: "match_reply",
         updatedAt: new Date(1_767_000_000 * 1000).toISOString(),
         graph,
-      },
-    );
+      }),
+      createFollowupEnrollment(f, twin.contactId, twin.conversationId, {
+        status: "waiting_reply",
+        nodeId: "match_reply",
+        nodeType: "match_reply",
+        updatedAt: new Date(1_767_000_000 * 1000).toISOString(),
+        graph,
+      }),
+    ].sort();
     const decide = () =>
       JSON.parse(
         applyClaimedMatchReplySequence(
@@ -3617,7 +3619,7 @@ describe("Telegram P05.1: sequência de follow-up e recibo de batch", () => {
           ingested.message_id,
           ingested.contact_id,
           ingested.conversation_id,
-          enrollmentId,
+          enrollmentIds,
         ),
       );
 
@@ -3639,7 +3641,7 @@ describe("Telegram P05.1: sequência de follow-up e recibo de batch", () => {
         ingested.message_id,
         ingested.contact_id,
         ingested.conversation_id,
-        enrollmentId,
+        enrollmentIds,
         "reply_action",
         "Texto divergente.",
       ),
@@ -3651,14 +3653,14 @@ describe("Telegram P05.1: sequência de follow-up e recibo de batch", () => {
       from public.telegram_followup_batch_receipts r
       join public.telegram_followup_batch_items i on i.receipt_id=r.id
       where r.id='${created.receipt_id}' group by r.status`),
-    ).toBe("pending:1:1");
+    ).toBe("pending:2:2");
     expect(
       sql(`select count(*) from public.followup_enrollment_events
-      where organization_id='${f.organizationId}' and enrollment_id='${enrollmentId}'`),
-    ).toBe("2");
+      where organization_id='${f.organizationId}' and enrollment_id in ('${enrollmentIds.join("','")}')`),
+    ).toBe("4");
     expect(
       sql(`select count(*) from public.fn_claim_due_followup_enrollments(10, 30)
-      where organization_id='${f.organizationId}' and id='${enrollmentId}'`),
+      where organization_id='${f.organizationId}' and id in ('${enrollmentIds.join("','")}')`),
     ).toBe("0");
   });
 
