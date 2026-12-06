@@ -1350,10 +1350,22 @@ describe("Telegram P05.1: cada write core exige o claim vigente", () => {
         '${ingested.message_id}', '${ingested.contact_id}', '${ingested.conversation_id}',
         '${owner}', '${JSON.stringify(selectedContext)}'::jsonb, '${JSON.stringify(selectedIntent)}'::jsonb
       )::text`);
-    const readDecision = (claimToken = f.tokenA) =>
+    const readDecision = (
+      claimToken = f.tokenA,
+      scope: Partial<{
+        organizationId: string;
+        archiveId: string;
+        sessionId: string;
+        messageId: string;
+        contactId: string;
+        conversationId: string;
+      }> = {},
+    ) =>
       sql(`select public.fn_telegram_read_inbound_decision_claimed(
-        '${f.eventId}', '${claimToken}', '${f.organizationId}', '${f.archiveId}', '${f.sessionId}',
-        '${ingested.message_id}', '${ingested.contact_id}', '${ingested.conversation_id}'
+        '${f.eventId}', '${claimToken}', '${scope.organizationId ?? f.organizationId}',
+        '${scope.archiveId ?? f.archiveId}', '${scope.sessionId ?? f.sessionId}',
+        '${scope.messageId ?? ingested.message_id}', '${scope.contactId ?? ingested.contact_id}',
+        '${scope.conversationId ?? ingested.conversation_id}'
       )::text`);
 
     expect(JSON.parse(readDecision())).toEqual({ status: "not_found" });
@@ -1378,6 +1390,15 @@ describe("Telegram P05.1: cada write core exige o claim vigente", () => {
       intent_event_id: first.intent_event_id,
       intent_event_status: "pending",
     });
+    expect(() => readDecision(f.tokenA, { organizationId: randomUUID() })).toThrow(
+      /event_log_claim_lost/,
+    );
+    expect(() => readDecision(f.tokenA, { archiveId: randomUUID() })).toThrow(
+      /telegram_inbound_decision_read_event_scope_mismatch/,
+    );
+    expect(() => readDecision(f.tokenA, { contactId: randomUUID() })).toThrow(
+      /telegram_inbound_decision_read_scope_mismatch/,
+    );
     expect(
       sql(`select count(*)::text from public.telegram_inbound_response_decisions
         where organization_id='${f.organizationId}' and message_id='${ingested.message_id}'`),
