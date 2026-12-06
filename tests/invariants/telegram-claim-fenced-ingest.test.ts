@@ -3051,4 +3051,91 @@ describe("Telegram P05.1: cada write core exige o claim vigente", () => {
       failure_receipts: 1,
     });
   });
+
+  it("não grava a recusa de perda com claim antigo após reclaim", () => {
+    const f = fixture({ text: "resposta para perda após reclaim" });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    const lead = createLeadFixture(f, ingested.contact_id);
+    const enrollmentId = createFollowupEnrollment(f, ingested.contact_id, ingested.conversation_id);
+    const idempotencyKey = `reactivity:${f.eventId}:${enrollmentId}:move_to_stage`;
+    sql(`update public.event_log set claim_token='${f.tokenB}', updated_at=now()
+      where id='${f.eventId}' and organization_id='${f.organizationId}'
+        and status='processing' and claim_token='${f.tokenA}'`);
+
+    expect(() =>
+      moveLeadUnderTelegramClaim(
+        f,
+        f.tokenA,
+        ingested.message_id,
+        ingested.contact_id,
+        ingested.conversation_id,
+        lead,
+        enrollmentId,
+        lead.lostStageId,
+        idempotencyKey,
+      ),
+    ).toThrow(/event_log_claim_lost/);
+    expect(
+      JSON.parse(
+        sql(`select json_build_object(
+          'stage_id', (select stage_id from public.crm_leads
+            where id='${lead.leadId}' and organization_id='${f.organizationId}'),
+          'failure_receipts', (select count(*) from public.followup_enrollment_events
+            where organization_id='${f.organizationId}' and enrollment_id='${enrollmentId}'
+              and event_type='move_to_stage_on_reply_failed')
+        )::text`),
+      ),
+    ).toEqual({ stage_id: lead.sourceStageId, failure_receipts: 0 });
+
+    expect(
+      JSON.parse(
+        moveLeadUnderTelegramClaim(
+          f,
+          f.tokenB,
+          ingested.message_id,
+          ingested.contact_id,
+          ingested.conversation_id,
+          lead,
+          enrollmentId,
+          lead.lostStageId,
+          idempotencyKey,
+        ),
+      ),
+    ).toMatchObject({ status: "rejected", reason: "lost_reason_required" });
+  });
+
+  it("preserva um motivo válido existente ao entrar na etapa de perda", () => {
+    const f = fixture({ text: "resposta para etapa de perda com motivo anterior" });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    const lead = createLeadFixture(f, ingested.contact_id);
+    const enrollmentId = createFollowupEnrollment(f, ingested.contact_id, ingested.conversation_id);
+    const idempotencyKey = `reactivity:${f.eventId}:${enrollmentId}:move_to_stage`;
+    sql(`update public.crm_leads set lost_reason='other'
+      where id='${lead.leadId}' and organization_id='${f.organizationId}'`);
+
+    const result = JSON.parse(
+      moveLeadUnderTelegramClaim(
+        f,
+        f.tokenA,
+        ingested.message_id,
+        ingested.contact_id,
+        ingested.conversation_id,
+        lead,
+        enrollmentId,
+        lead.lostStageId,
+        idempotencyKey,
+      ),
+    );
+    expect(result).toMatchObject({ status: "applied", lead_id: lead.leadId });
+    expect(
+      JSON.parse(
+        sql(`select json_build_object(
+          'stage_id', stage_id,
+          'status', status,
+          'lost_reason', lost_reason
+        )::text from public.crm_leads
+          where id='${lead.leadId}' and organization_id='${f.organizationId}'`),
+      ),
+    ).toEqual({ stage_id: lead.lostStageId, status: "lost", lost_reason: "other" });
+  });
 });
