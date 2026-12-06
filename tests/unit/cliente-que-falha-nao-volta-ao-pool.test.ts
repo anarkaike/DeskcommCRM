@@ -163,6 +163,26 @@ describe('#2506 · queue.ts (claimJobs e completeJob)', () => {
     expect(comandosDaTransacao(cliente)).toContain('commit');
     liberouSemErro(cliente);
   });
+
+  it('completeJob: liquida o efeito do handler na mesma transação antes de marcar done', async () => {
+    const cliente = clienteFalso();
+    const pool = poolFalso(cliente);
+    const settlement = vi.fn(async (tx: pg.PoolClient) => {
+      await tx.query('select settle telegram receipt');
+    });
+
+    await completeJob(pool, 'job-1', 'w1', settlement, '2026-12-06T12:00:00.000Z');
+
+    expect(settlement).toHaveBeenCalledOnce();
+    expect(settlement).toHaveBeenCalledWith(cliente);
+    expect(comandosDaTransacao(cliente)).toEqual([
+      'begin',
+      'select settle telegram receipt',
+      expect.stringContaining("update job_queue set status = 'done'"),
+      'commit',
+    ]);
+    liberouSemErro(cliente);
+  });
 });
 
 // ---------------------------------------------------------------------------
