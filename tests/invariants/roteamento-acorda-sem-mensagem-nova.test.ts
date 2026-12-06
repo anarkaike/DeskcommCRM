@@ -49,7 +49,7 @@ const DONO = "5a5a1111-0000-4000-8000-000000000001";
 const MEMBRO_DA_OUTRA_ORG = "5a5a1111-0000-4000-8000-000000000002";
 
 const pool = new Pool({
-  connectionString: `postgresql://postgres:postgres@127.0.0.1:${process.env.TEST_DB_PORT ?? 54329}/postgres`,
+  connectionString: `postgresql://postgres:postgres@127.0.0.1:${process.env.TEST_DB_PORT ?? 54329}/${process.env.TEST_DB_DATABASE ?? "postgres"}`,
   max: 5,
 });
 const query = (text: string, args: unknown[] = []) => pool.query(text, args);

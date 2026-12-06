@@ -110,7 +110,8 @@ if [ -n "$REUSE_CONTAINER" ]; then
       [ "$1" != "tests/invariants/anexo-de-lead-caminho-e-escopo.test.ts" ] &&
       [ "$1" != "tests/invariants/baseline-9622-rls.test.ts" ] &&
       [ "$1" != "tests/invariants/telegram-session-rekey.test.ts" ] &&
-      [ "$1" != "tests/invariants/telegram-rollback-rehydrate.test.ts" ];
+      [ "$1" != "tests/invariants/telegram-rollback-rehydrate.test.ts" ] &&
+      [ "$1" != "tests/invariants/roteamento-acorda-sem-mensagem-nova.test.ts" ];
   }; then
     echo "FATAL: modo reuso aceita somente um invariant isolado e explicitamente autorizado por execução." >&2
     exit 1
