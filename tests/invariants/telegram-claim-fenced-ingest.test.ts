@@ -553,6 +553,18 @@ function claimTelegramBatchDelivery(
   );
 }
 
+function enqueueTelegramBatchJob(
+  f: ReturnType<typeof fixture>,
+  intentEventId: string,
+  eventClaimToken: string,
+): Record<string, unknown> {
+  return JSON.parse(
+    sql(`select public.fn_telegram_enqueue_followup_batch_job_claimed(
+    '${intentEventId}', '${eventClaimToken}', '${f.organizationId}'
+  )::text`),
+  );
+}
+
 function moveLeadUnderTelegramClaim(
   f: ReturnType<typeof fixture>,
   token: string,
@@ -3540,6 +3552,134 @@ describe("Telegram follow-up batch delivery settlement — PostgreSQL", () => {
       },
     ],
   };
+
+  it("enfileira um único job durável só depois de o owner pai terminar", () => {
+    const f = fixture({ text: "sim" });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    applyPageOrigin(
+      f,
+      f.tokenA,
+      ingested.message_id,
+      ingested.contact_id,
+      ingested.conversation_id,
+    );
+    const enrollmentId = createFollowupEnrollment(
+      f,
+      ingested.contact_id,
+      ingested.conversation_id,
+      {
+        status: "waiting_reply",
+        nodeId: "match_reply",
+        nodeType: "match_reply",
+        updatedAt: new Date(1_767_000_000 * 1000).toISOString(),
+        graph,
+      },
+    );
+    const applied = JSON.parse(
+      applyClaimedMatchReplySequence(
+        f,
+        f.tokenA,
+        ingested.message_id,
+        ingested.contact_id,
+        ingested.conversation_id,
+        enrollmentId,
+      ),
+    );
+    const eventClaimToken = randomUUID();
+    const intentEventId = prepararClaimDaIntentBatch(f, applied.receipt_id, eventClaimToken, false);
+
+    expect(enqueueTelegramBatchJob(f, intentEventId, eventClaimToken)).toMatchObject({
+      status: "parent_waiting",
+      receipt_id: applied.receipt_id,
+    });
+    expect(
+      sql(`select count(*)::text from public.job_queue
+        where organization_id='${f.organizationId}' and source_event_id='${intentEventId}'`),
+    ).toBe("0");
+
+    sql(`update public.event_log
+      set status='done', claim_token=null, consumed_by=array['telegram-claimed-ingest']::text[], updated_at=now()
+      where id='${f.eventId}' and organization_id='${f.organizationId}' and status='processing'`);
+    const queued = enqueueTelegramBatchJob(f, intentEventId, eventClaimToken);
+    expect(queued).toMatchObject({
+      status: "enqueued",
+      receipt_id: applied.receipt_id,
+      replayed: false,
+    });
+    expect(enqueueTelegramBatchJob(f, intentEventId, eventClaimToken)).toMatchObject({
+      status: "enqueued",
+      job_id: queued.job_id,
+      replayed: true,
+    });
+    expect(
+      sql(`select count(*)::text from public.job_queue
+        where organization_id='${f.organizationId}' and source_event_id='${intentEventId}'`),
+    ).toBe("1");
+    expect(
+      JSON.parse(
+        sql(`select payload::text from public.job_queue
+          where organization_id='${f.organizationId}' and id='${queued.job_id}'`),
+      ),
+    ).toMatchObject({
+      telegram_batch_receipt_id: applied.receipt_id,
+      telegram_intent_event_id: intentEventId,
+      inbound_message_id: ingested.message_id,
+      contact_id: ingested.contact_id,
+      conversation_id: ingested.conversation_id,
+      channel_session_id: f.sessionId,
+    });
+  });
+
+  it("recusa enfileirar quando a conversa avançou desde a mensagem de entrada", () => {
+    const f = fixture({ text: "sim" });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    applyPageOrigin(
+      f,
+      f.tokenA,
+      ingested.message_id,
+      ingested.contact_id,
+      ingested.conversation_id,
+    );
+    const enrollmentId = createFollowupEnrollment(
+      f,
+      ingested.contact_id,
+      ingested.conversation_id,
+      {
+        status: "waiting_reply",
+        nodeId: "match_reply",
+        nodeType: "match_reply",
+        updatedAt: new Date(1_767_000_000 * 1000).toISOString(),
+        graph,
+      },
+    );
+    const applied = JSON.parse(
+      applyClaimedMatchReplySequence(
+        f,
+        f.tokenA,
+        ingested.message_id,
+        ingested.contact_id,
+        ingested.conversation_id,
+        enrollmentId,
+      ),
+    );
+    const eventClaimToken = randomUUID();
+    const intentEventId = prepararClaimDaIntentBatch(f, applied.receipt_id, eventClaimToken, true);
+
+    sql(`update public.conversations
+      set service_revision=service_revision+1
+      where id='${ingested.conversation_id}' and organization_id='${f.organizationId}'`);
+    expect(() => enqueueTelegramBatchJob(f, intentEventId, eventClaimToken)).toThrow(
+      /telegram_followup_batch_job_inbound_boundary_stale/,
+    );
+    expect(
+      sql(`select count(*)::text from public.job_queue
+        where organization_id='${f.organizationId}' and source_event_id='${intentEventId}'`),
+    ).toBe("0");
+    expect(
+      sql(`select status from public.telegram_followup_batch_receipts
+        where organization_id='${f.organizationId}' and id='${applied.receipt_id}'`),
+    ).toBe("pending");
+  });
 
   it("espera o owner pai e assenta action_sent + reservas atomicamente após envio confirmado", () => {
     const f = fixture({ text: "sim" });
