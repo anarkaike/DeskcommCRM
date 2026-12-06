@@ -202,6 +202,9 @@ describe("instrucaoDeBolhas", () => {
     const turno = readFileSync("lib/agent-engine/agent/inbound-turn.ts", "utf8");
     expect(turno).toMatch(/input\.singleOutboundMessage === true\s*\? instrucaoDeMensagemUnica\(\)/);
     expect(turno).toMatch(/Math\.max\(1, maxSendsPerTurn - seq\)/);
+    expect(turno).toMatch(/input\.singleOutboundMessage !== true \|\| seq < maxSendsPerTurn/);
+    expect(turno).toMatch(/if \(input\.singleOutboundMessage === true\) seq = Math\.max\(seq, 1\);[\s\S]*?const outcome = await liveChannel\(\)\.send/);
+    expect(turno.match(/(?:return )?observarDesfechoDoCanal\((?:await liveChannel\(\)\.send\(|outcome\))/g)).toHaveLength(5);
     expect(turno).not.toMatch(/Prefira várias mensagens curtas/);
   });
 });

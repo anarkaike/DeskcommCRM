@@ -2228,6 +2228,8 @@ export interface AgentTurnInput {
   singleOutboundMessage?: boolean;
   /** Retorna o external_id persistido para liquidar um envio externo idempotente. */
   returnExternalMessageId?: boolean;
+  /** Coleta resultados de envios físicos para o owner liquidar sua receipt após o turno. */
+  outboundResults?: ChannelSendResult[];
   historicoDoFollowup?: {
     jobId: string;
     registrar: (fase: "gerada" | "parcial", candidata: number) => Promise<void>;
@@ -4570,6 +4572,14 @@ async function executarTurnoDoAgente(
     deps.knobs.maxSendsPerTurn ?? DEFAULT_MAX_SENDS_PER_TURN,
     input.singleOutboundMessage === true,
   );
+  const observarDesfechoDoCanal = (outcome: ChannelSendResult): ChannelSendResult => {
+    try {
+      input.outboundResults?.push(outcome);
+    } catch {
+      runLog.warn('resultado de envio não pôde ser copiado ao owner do turno');
+    }
+    return outcome;
+  };
   // F3-11: estágio que o MODELO confirmou via update_lead_state neste turno (a máquina
   // F2-10 é a única porta). Comparado com a sugestão do classificador no fim → divergência.
   let confirmedStage: LeadStage | null = null;
@@ -5178,7 +5188,7 @@ async function executarTurnoDoAgente(
             if (await pessoaAssumiuDuranteOTurno()) return ENVIO_ABORTADO_PELA_PESSOA;
             pararDigitando(); // a mensagem sai agora; renovar depois dela mentiria
             seq += 1;
-            return liveChannel().send({
+            return observarDesfechoDoCanal(await liveChannel().send({
               tenantId,
               leadId,
               jobId: liveJob().id,
@@ -5194,7 +5204,7 @@ async function executarTurnoDoAgente(
               conversationId: input.conversationId,
               body: finalBody,
               template: { name: template_name, language, values },
-            });
+            }));
           },
         });
 
@@ -5711,7 +5721,7 @@ async function executarTurnoDoAgente(
               if (await pessoaAssumiuDuranteOTurno()) return ENVIO_ABORTADO_PELA_PESSOA;
               seq += 1;
               const seqDesteEnvio = seq;
-              return liveChannel().send({
+              return observarDesfechoDoCanal(await liveChannel().send({
                 tenantId,
                 leadId,
                 jobId: liveJob().id,
@@ -5734,7 +5744,7 @@ async function executarTurnoDoAgente(
                   upload: (audio, mimeType) =>
                     uploadDeVoz({ tenantId, conversationId: input.conversationId, jobId: liveJob().id, seq: seqDesteEnvio, audio, mimeType }),
                 },
-              });
+              }));
             })();
           };
           // #4590 — este turno RESPONDE a alguém que escreveu? É o que decide a
@@ -5940,7 +5950,7 @@ async function executarTurnoDoAgente(
               ): Promise<ChannelSendResult> => {
                 if (await pessoaAssumiuDuranteOTurno()) return ENVIO_ABORTADO_PELA_PESSOA;
                 seq += 1;
-                return liveChannel().send({
+                return observarDesfechoDoCanal(await liveChannel().send({
                   tenantId,
                   leadId,
                   jobId: liveJob().id,
@@ -5955,7 +5965,7 @@ async function executarTurnoDoAgente(
                   // Só a bolha QUE CARREGA o arquivo leva o id do material: é o
                   // metadata que faz os freios de reenvio contarem uma vez.
                   ...(media && materialApresentado ? { materialId: materialApresentado } : {}),
-                });
+                }));
               };
               // O histórico do follow-up fica fora da guarda, para ela seguir em uma linha.
               const enviar = async (
@@ -7546,7 +7556,8 @@ async function executarTurnoDoAgente(
     let clienteAvisadoDaTroca = false;
     if (
       passagemSilenciosaDaTroca === false &&
-      textoDaPassagemAoCliente(trocaQuePedeAviso) !== null
+      textoDaPassagemAoCliente(trocaQuePedeAviso) !== null &&
+      (input.singleOutboundMessage !== true || seq < maxSendsPerTurn)
     ) {
       const desfechoDoAviso = await avisarClienteDaTrocaDeAgente(
         {
@@ -7584,7 +7595,10 @@ async function executarTurnoDoAgente(
               // outros (`unavailable` → o aviso conta como não enviado).
               send: async (finalBody: string) => {
                 if (await pessoaAssumiuDuranteOTurno()) return ENVIO_ABORTADO_PELA_PESSOA;
-                return liveChannel().send({
+                // Reserva o único slot antes da chamada externa: até `unavailable`
+                // pode significar que o provider aceitou a mensagem sem devolver ack.
+                if (input.singleOutboundMessage === true) seq = Math.max(seq, 1);
+                const outcome = await liveChannel().send({
                   tenantId,
                   leadId,
                   jobId: liveJob().id,
@@ -7595,6 +7609,7 @@ async function executarTurnoDoAgente(
                   conversationId: input.conversationId,
                   body: finalBody,
                 });
+                return observarDesfechoDoCanal(outcome);
               },
             });
             return chain.status === 'vetoed' ? 'blocked' : chain.outcome.kind;
@@ -8294,7 +8309,7 @@ async function executarTurnoDoAgente(
                 if (await pessoaAssumiuDuranteOTurno()) return ENVIO_ABORTADO_PELA_PESSOA;
                 pararDigitando(); // a mensagem sai agora; renovar depois dela mentiria
                 seq += 1;
-                return liveChannel().send({
+                return observarDesfechoDoCanal(await liveChannel().send({
                   tenantId,
                   leadId,
                   jobId: liveJob().id,
@@ -8307,7 +8322,7 @@ async function executarTurnoDoAgente(
                   envioSeq: seq,
                   conversationId: input.conversationId,
                   body: finalBody,
-                });
+                }));
               },
             });
             return chain.status !== 'vetoed' && (chain.outcome.kind === 'sent' || chain.outcome.kind === 'already_sent');
