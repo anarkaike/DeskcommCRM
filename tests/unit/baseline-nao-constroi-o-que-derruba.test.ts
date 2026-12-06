@@ -123,7 +123,10 @@ function linhaDe(sql: string, pos: number): number {
 }
 
 /** O bloco `do $tag$ … $tag$` que contém a posição, se houver. Fecha no próximo `$tag$`. */
-function blocoDoEm(sql: string, pos: number): { tag: string; corpo: string; inicio: number } | null {
+function blocoDoEm(
+  sql: string,
+  pos: number,
+): { tag: string; corpo: string; inicio: number } | null {
   let achado: { tag: string; corpo: string; inicio: number } | null = null;
   for (const m of sql.matchAll(/^\s*do\s+(\$[a-z_]*\$)/gim)) {
     const inicio = m.index! + m[0].length;
@@ -131,7 +134,11 @@ function blocoDoEm(sql: string, pos: number): { tag: string; corpo: string; inic
     const tag = m[1]!;
     const fim = sql.indexOf(tag, inicio);
     if (fim !== -1 && fim < pos) continue;
-    achado = { tag: tag.toLowerCase(), corpo: sql.slice(inicio, fim === -1 ? sql.length : fim), inicio };
+    achado = {
+      tag: tag.toLowerCase(),
+      corpo: sql.slice(inicio, fim === -1 ? sql.length : fim),
+      inicio,
+    };
   }
   return achado;
 }
@@ -162,7 +169,9 @@ function faixasDeIf(corpo: string): Array<{ condicao: string; inicio: number; fi
       if (inicio !== undefined) {
         const depoisDoThen = corpo.slice(inicio).match(/\bthen\b/i);
         faixas.push({
-          condicao: depoisDoThen ? corpo.slice(inicio, inicio + depoisDoThen.index!).toLowerCase() : "",
+          condicao: depoisDoThen
+            ? corpo.slice(inicio, inicio + depoisDoThen.index!).toLowerCase()
+            : "",
           inicio,
           fim: m.index! + m[0].length,
         });
@@ -178,14 +187,22 @@ function guardaEm(sql: string, pos: number, nomeProprio: string): Guarda {
   const bloco = blocoDoEm(sql, pos);
   if (!bloco) return "nenhuma";
   const posNoCorpo = pos - bloco.inicio;
-  const cercando = faixasDeIf(bloco.corpo).filter((f) => f.inicio < posNoCorpo && posNoCorpo < f.fim);
+  const cercando = faixasDeIf(bloco.corpo).filter(
+    (f) => f.inicio < posNoCorpo && posNoCorpo < f.fim,
+  );
   if (cercando.length === 0) {
     return /exception\s+when\s+duplicate_object/i.test(bloco.corpo) ? "existencia" : "nenhuma";
   }
-  return cercando.every((f) => f.condicao.includes(nomeProprio.toLowerCase())) ? "existencia" : "condicao";
+  return cercando.every((f) => f.condicao.includes(nomeProprio.toLowerCase()))
+    ? "existencia"
+    : "condicao";
 }
 
-function ocorrencias(sql: string, rx: RegExp, chave: (m: RegExpMatchArray) => [string, string]): Ocorrencia[] {
+function ocorrencias(
+  sql: string,
+  rx: RegExp,
+  chave: (m: RegExpMatchArray) => [string, string],
+): Ocorrencia[] {
   return [...sql.matchAll(rx)].map((m) => {
     const [k, nomeProprio] = chave(m);
     return { chave: k.toLowerCase(), nomeProprio: nomeProprio.toLowerCase(), pos: m.index! };
@@ -196,7 +213,12 @@ function ocorrencias(sql: string, rx: RegExp, chave: (m: RegExpMatchArray) => [s
  * Pares cria→derruba cujo objeto NÃO sobrevive ao arquivo. Uma recriação da
  * mesma chave depois do último drop é REDEFINIÇÃO e fica fora desta regra.
  */
-function pares(sql: string, drops: Ocorrencia[], criacoes: Ocorrencia[], recriacoes: Ocorrencia[]): Par[] {
+function pares(
+  sql: string,
+  drops: Ocorrencia[],
+  criacoes: Ocorrencia[],
+  recriacoes: Ocorrencia[],
+): Par[] {
   const ultimoDrop = new Map<string, number>();
   for (const d of [...drops].sort((a, b) => a.pos - b.pos)) ultimoDrop.set(d.chave, d.pos);
   const achados: Par[] = [];
@@ -218,19 +240,31 @@ const nome = (m: RegExpMatchArray): [string, string] => [m[1]!, m[1]!];
 const nomeNaTabela = (m: RegExpMatchArray): [string, string] => [`${m[1]} on ${m[2]}`, m[1]!];
 
 function criacoesDeIndice(sql: string): Ocorrencia[] {
-  return ocorrencias(sql, /create (?:unique )?index (?:concurrently )?(?:if not exists )?"?([a-z0-9_]+)"?(?=\s|$)/gi, nome);
+  return ocorrencias(
+    sql,
+    /create (?:unique )?index (?:concurrently )?(?:if not exists )?"?([a-z0-9_]+)"?(?=\s|$)/gi,
+    nome,
+  );
 }
 
 function paresDeIndice(sql: string): Par[] {
   const criacoes = criacoesDeIndice(sql);
-  const drops = ocorrencias(sql, /drop index (?:concurrently )?(?:if exists )?(?:"?public"?\.)?"?([a-z0-9_]+)"?/gi, nome);
+  const drops = ocorrencias(
+    sql,
+    /drop index (?:concurrently )?(?:if exists )?(?:"?public"?\.)?"?([a-z0-9_]+)"?/gi,
+    nome,
+  );
   return pares(sql, drops, criacoes, criacoes);
 }
 
 /** Só as que constroem índice: é o índice que custa lock e que falha por duplicata. */
 function paresDeConstraint(sql: string): Par[] {
   const drops = ocorrencias(sql, /drop constraint (?:if exists )?"?([a-z0-9_]+)"?/gi, nome);
-  const criacoes = ocorrencias(sql, /add constraint\s+"?([a-z0-9_]+)"?\s+(?:unique|primary key|exclude)\b/gi, nome);
+  const criacoes = ocorrencias(
+    sql,
+    /add constraint\s+"?([a-z0-9_]+)"?\s+(?:unique|primary key|exclude)\b/gi,
+    nome,
+  );
   const recriacoes = [
     ...ocorrencias(sql, /add constraint\s+"?([a-z0-9_]+)"?(?=\s)/gi, nome),
     ...criacoesDeIndice(sql),
@@ -247,7 +281,8 @@ const ALVO_DE_POLICY = String.raw`"?([a-z0-9_]+)"?\s+on\s+(?:"?[a-z0-9_]+"?\s*\.
 /** `foreach t in array[...] loop … format('… policy x_%s_y on public.%I …')`, expandido por tabela. */
 function policiesEmLaco(sql: string, verbo: "create" | "drop"): Ocorrencia[] {
   const achadas: Ocorrencia[] = [];
-  const laco = /foreach\s+\w+\s+in\s+array\s+(?:array\s*)?\[([^\]]*)\]\s*loop([\s\S]*?)end\s+loop/gi;
+  const laco =
+    /foreach\s+\w+\s+in\s+array\s+(?:array\s*)?\[([^\]]*)\]\s*loop([\s\S]*?)end\s+loop/gi;
   const comando =
     verbo === "create"
       ? /create policy\s+([a-z0-9_]*)%s([a-z0-9_]*)\s+on\s+public\.%I/gi
@@ -258,7 +293,11 @@ function policiesEmLaco(sql: string, verbo: "create" | "drop"): Ocorrencia[] {
     for (const f of m[2]!.matchAll(comando)) {
       for (const t of tabelas) {
         const nomeDaPolicy = `${f[1]}${t}${f[2]}`;
-        achadas.push({ chave: `${nomeDaPolicy} on ${t}`, nomeProprio: nomeDaPolicy, pos: inicioDoCorpo + f.index! });
+        achadas.push({
+          chave: `${nomeDaPolicy} on ${t}`,
+          nomeProprio: nomeDaPolicy,
+          pos: inicioDoCorpo + f.index!,
+        });
       }
     }
   }
@@ -289,7 +328,8 @@ function policiesEmLaco(sql: string, verbo: "create" | "drop"): Ocorrencia[] {
  */
 function policiesEmLacoDeCatalogo(sql: string, verbo: "create" | "drop"): Ocorrencia[] {
   const achadas: Ocorrencia[] = [];
-  const laco = /\bfor\s+(\w+)\s+in\s+(?=[\s\S]{0,2000}?\bselect\b)([\s\S]*?)\bloop\b([\s\S]*?)end\s+loop/gi;
+  const laco =
+    /\bfor\s+(\w+)\s+in\s+(?=[\s\S]{0,2000}?\bselect\b)([\s\S]*?)\bloop\b([\s\S]*?)end\s+loop/gi;
   // O `%s` no NOME é opcional, ao contrário da forma de array. Medido no arquivo
   // real: a varredura da 0325 usa `tenant_isolation_%s_all` (nome derivado da
   // tabela), e a das travas de suporte (0274) usa `support_write_insert` — nome
@@ -317,7 +357,11 @@ function policiesEmLacoDeCatalogo(sql: string, verbo: "create" | "drop"): Ocorre
 
 function criacoesDePolicy(sql: string): Ocorrencia[] {
   return [
-    ...ocorrencias(sql, new RegExp(String.raw`create policy\s+` + ALVO_DE_POLICY, "gi"), nomeNaTabela),
+    ...ocorrencias(
+      sql,
+      new RegExp(String.raw`create policy\s+` + ALVO_DE_POLICY, "gi"),
+      nomeNaTabela,
+    ),
     ...policiesEmLaco(sql, "create"),
     ...policiesEmLacoDeCatalogo(sql, "create"),
   ];
@@ -326,7 +370,11 @@ function criacoesDePolicy(sql: string): Ocorrencia[] {
 function paresDePolicy(sql: string): Par[] {
   const criacoes = criacoesDePolicy(sql);
   const drops = [
-    ...ocorrencias(sql, new RegExp(String.raw`drop policy\s+(?:if exists\s+)?` + ALVO_DE_POLICY, "gi"), nomeNaTabela),
+    ...ocorrencias(
+      sql,
+      new RegExp(String.raw`drop policy\s+(?:if exists\s+)?` + ALVO_DE_POLICY, "gi"),
+      nomeNaTabela,
+    ),
     ...policiesEmLaco(sql, "drop"),
     ...policiesEmLacoDeCatalogo(sql, "drop"),
   ];
@@ -418,7 +466,10 @@ function concessoesTransitorias(sql: string): ConcessaoTransitoria[] {
     const alvo = /\bon\s+([\s\S]*?)\s+(?:to|from)\s+([\s\S]*)$/i.exec(texto.replace(/;\s*$/, ""));
     if (!alvo) continue;
     const objeto = objetoCanonico(alvo[1]!);
-    for (const papel of alvo[2]!.toLowerCase().split(",").map((x) => x.replace(/"/g, "").trim())) {
+    for (const papel of alvo[2]!
+      .toLowerCase()
+      .split(",")
+      .map((x) => x.replace(/"/g, "").trim())) {
       if (papel !== "anon" && papel !== "public" && papel !== "service_role") continue;
       const chave = `${objeto} :: ${papel}`;
       historico.set(chave, [
@@ -514,7 +565,11 @@ function textoDaPolicy(sql: string, pos: number): string {
  */
 function redefinicoesIntermediarias(sql: string): string[] {
   const porChave = new Map<string, Ocorrencia[]>();
-  for (const c of ocorrencias(sql, new RegExp(String.raw`create policy\s+` + ALVO_DE_POLICY, "gi"), nomeNaTabela)) {
+  for (const c of ocorrencias(
+    sql,
+    new RegExp(String.raw`create policy\s+` + ALVO_DE_POLICY, "gi"),
+    nomeNaTabela,
+  )) {
     porChave.set(c.chave, [...(porChave.get(c.chave) ?? []), c]);
   }
   const achadas: string[] = [];
@@ -524,7 +579,9 @@ function redefinicoesIntermediarias(sql: string): string[] {
     for (const c of lista.slice(0, -1)) {
       if (guardaEm(sql, c.pos, c.nomeProprio) !== "nenhuma") continue;
       if (textoDaPolicy(sql, c.pos) !== textoDaPolicy(sql, final.pos)) {
-        achadas.push(`${chave}: linha ${linhaDe(sql, c.pos)} difere da final na linha ${linhaDe(sql, final.pos)}`);
+        achadas.push(
+          `${chave}: linha ${linhaDe(sql, c.pos)} difere da final na linha ${linhaDe(sql, final.pos)}`,
+        );
       }
     }
   }
@@ -678,12 +735,18 @@ describe("o instrumento, contra formas conhecidas", () => {
   });
 
   it("constraint: a régua enxerga UNIQUE, PRIMARY KEY e EXCLUDE, com drop com ou sem if exists", () => {
-    expect(nomes(paresDeConstraint(SINTETICO))).toEqual(expect.arrayContaining(["velha_ex", "velha_pk", "velha_uk"]));
+    expect(nomes(paresDeConstraint(SINTETICO))).toEqual(
+      expect.arrayContaining(["velha_ex", "velha_pk", "velha_uk"]),
+    );
   });
 
   it("guarda de existência não é condição: nem a do dump, nem exception when duplicate_object", () => {
-    expect(paresDeConstraint(SINTETICO).find((p) => p.nome === "velha_uk")?.guarda).toBe("existencia");
-    expect(paresDePolicy(SINTETICO).find((p) => p.nome === "pol_duplicate_object on t")?.guarda).toBe("existencia");
+    expect(paresDeConstraint(SINTETICO).find((p) => p.nome === "velha_uk")?.guarda).toBe(
+      "existencia",
+    );
+    expect(
+      paresDePolicy(SINTETICO).find((p) => p.nome === "pol_duplicate_object on t")?.guarda,
+    ).toBe("existencia");
   });
 
   it("constraint: voltar como índice único do mesmo nome é redefinição, e drop + add também", () => {
@@ -703,11 +766,15 @@ describe("o instrumento, contra formas conhecidas", () => {
   });
 
   it("do sem if nenhum não é condicional", () => {
-    expect(paresDePolicy(SINTETICO).find((p) => p.nome === "pol_sem_if on t")?.guarda).toBe("nenhuma");
+    expect(paresDePolicy(SINTETICO).find((p) => p.nome === "pol_sem_if on t")?.guarda).toBe(
+      "nenhuma",
+    );
   });
 
   it("só o if que CONTÉM a criação isenta — um if ao lado, no mesmo do, não", () => {
-    expect(paresDePolicy(SINTETICO).find((p) => p.nome === "pol_fora_do_if on t")?.guarda).toBe("nenhuma");
+    expect(paresDePolicy(SINTETICO).find((p) => p.nome === "pol_fora_do_if on t")?.guarda).toBe(
+      "nenhuma",
+    );
   });
 
   it("laço foreach … format('… %s … public.%I') é expandido por tabela", () => {
@@ -717,7 +784,9 @@ describe("o instrumento, contra formas conhecidas", () => {
   });
 
   it("redefinição intermediária: acusa a que difere da final e poupa a idêntica", () => {
-    expect(redefinicoesIntermediarias(SINTETICO)).toEqual([expect.stringMatching(/^sel_larga on t: /)]);
+    expect(redefinicoesIntermediarias(SINTETICO)).toEqual([
+      expect.stringMatching(/^sel_larga on t: /),
+    ]);
   });
 
   it("trigger: casa nome E tabela, poupa o par drop+create e classifica a guarda", () => {
@@ -754,7 +823,10 @@ describe("o instrumento, contra formas conhecidas", () => {
 
 describe("baseline.sql não reconstrói o que ele mesmo derruba ou substitui", () => {
   it("o instrumento está vivo no arquivo real: acha pares, laços e redefinições", () => {
-    expect(paresDeIndice(SQL).length, "nenhum par cria→derruba encontrado — o parser mudou?").toBeGreaterThan(0);
+    expect(
+      paresDeIndice(SQL).length,
+      "nenhum par cria→derruba encontrado — o parser mudou?",
+    ).toBeGreaterThan(0);
     // ⚠️ ESTE CONTROLE JÁ DISPAROU DE VERDADE, e a história explica o formato de
     // agora. Ele exigia `policiesEmLaco(create) > 10`, contando SÓ a forma
     // `foreach t in array[...]`. A migration 0325 trocou o laço de 30 tabelas
@@ -767,8 +839,12 @@ describe("baseline.sql não reconstrói o que ele mesmo derruba ou substitui", (
     // motivo errado: o parser aprendeu a forma nova (`policiesEmLacoDeCatalogo`).
     // A soma é que se cobra, porque QUAL das duas formas o arquivo usa é decisão
     // de quem escreve SQL, e trocar uma pela outra não pode reprovar o PR.
-    const emLaco = policiesEmLaco(SQL, "create").length + policiesEmLacoDeCatalogo(SQL, "create").length;
-    expect(emLaco, "nenhum laço de policy encontrado, nas DUAS formas — o parser mudou?").toBeGreaterThan(0);
+    const emLaco =
+      policiesEmLaco(SQL, "create").length + policiesEmLacoDeCatalogo(SQL, "create").length;
+    expect(
+      emLaco,
+      "nenhum laço de policy encontrado, nas DUAS formas — o parser mudou?",
+    ).toBeGreaterThan(0);
     // A LIGAÇÃO, e não só a função: sem ela o caso das policies do arquivo real
     // passa por omissão (foi o que a sabotagem que desligou a expansão mostrou —
     // `policiesEmLaco` sozinha continuava verde). A âncora saiu de uma tabela
@@ -856,7 +932,8 @@ describe("baseline.sql não reconstrói o que ele mesmo derruba ou substitui", (
     const posicoes = [...SQL.matchAll(/\b(grant|revoke)\b/gi)].map((m) => m.index!);
     expect(posicoes.length).toBeGreaterThan(100);
     const amostra = posicoes.filter((_, i) => i % Math.ceil(posicoes.length / 60) === 0);
-    for (const pos of [0, ...amostra, SQL.length]) expect(linhaDe(SQL, pos), `posição ${pos}`).toBe(devagar(pos));
+    for (const pos of [0, ...amostra, SQL.length])
+      expect(linhaDe(SQL, pos), `posição ${pos}`).toBe(devagar(pos));
   });
 
   it("nenhuma policy é reinstalada numa versão intermediária diferente da final", () => {
@@ -872,10 +949,17 @@ describe("baseline.sql não reconstrói o que ele mesmo derruba ou substitui", (
     // caso acima. O que torna a criação inofensiva é o predicado ser o inverso do
     // guard do drop da 0259 — os dois nunca agem sobre o mesmo banco.
     const par = paresDeIndice(SQL).find((p) => p.nome === "ai_models_provider_model_unique");
-    expect(par, "a criação da 0127 sumiu — confira se a unicidade ainda tem fallback").toBeDefined();
+    expect(
+      par,
+      "a criação da 0127 sumiu — confira se a unicidade ainda tem fallback",
+    ).toBeDefined();
     expect(par!.guarda).toBe("condicao");
     const linhas = SQL.split("\n");
-    const janela = linhas.slice(Math.max(0, par!.linhaDaCriacao - 8), par!.linhaDaCriacao).join("\n");
-    expect(janela).toMatch(/if not exists \(\s*select 1 from pg_constraint\s+where conname = 'ai_models_unique'/);
+    const janela = linhas
+      .slice(Math.max(0, par!.linhaDaCriacao - 8), par!.linhaDaCriacao)
+      .join("\n");
+    expect(janela).toMatch(
+      /if not exists \(\s*select 1 from pg_constraint\s+where conname = 'ai_models_unique'/,
+    );
   });
 });

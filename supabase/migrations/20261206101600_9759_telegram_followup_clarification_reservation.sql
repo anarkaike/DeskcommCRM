@@ -215,6 +215,8 @@ end
 $clarification_settlement_constraint$;
 
 alter table public.telegram_followup_clarifications
+  drop constraint if exists telegram_followup_clarifications_resolution_state_check;
+alter table public.telegram_followup_clarifications
   add constraint telegram_followup_clarifications_resolution_state_check
   check (
     (status = 'pending' and resolution_message_id is null and resolved_enrollment_ids is null)

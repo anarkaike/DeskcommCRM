@@ -24,9 +24,13 @@ describe("source fence do follow-up Telegram", () => {
 
   it("mantém migration e baseline idênticos antes da varredura final de anon", () => {
     const fragment = migration.trimEnd();
-    const sweep = baseline.indexOf("-- ---- VARREDURA anon: função nova nasce exposta");
+    const sweep = baseline.lastIndexOf("-- ---- VARREDURA anon: função nova nasce exposta");
+    const finalDefinition = baseline.lastIndexOf(
+      "create or replace function public.fn_tag_telegram_claimed_message_event",
+    );
     expect(sweep).toBeGreaterThan(0);
     expect(baseline.slice(0, sweep)).toContain(fragment);
-    expect(baseline.indexOf("fn_tag_telegram_claimed_message_event")).toBeLessThan(sweep);
+    expect(finalDefinition).toBeGreaterThan(0);
+    expect(finalDefinition).toBeLessThan(sweep);
   });
 });

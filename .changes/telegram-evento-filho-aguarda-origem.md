@@ -1,1 +1,7 @@
-Eventos `message.received` marcados pelo ingresso Telegram não executam consumers genéricos depois que o owner claim-aware conclui o evento pai: o filho é absorvido como concluído, com seus consumers registrados como consumidos. Pai pendente ou leitura temporariamente indisponível adia o filho; pai concluído sem recibo do owner, morto, ausente ou com marcador inválido gera encerramento visível. Mensagens sem marcador e outros canais mantêm o fluxo atual.
+---
+impacto: nada_mudou
+secao: alterado
+titulo: A base registra a origem dos eventos filhos de mensagens Telegram
+---
+
+A base de dados passa a registrar a relação entre a mensagem recebida pelo Telegram e o evento derivado dela quando há um claim válido. Isso prepara a integração para reconhecer a origem desse evento durante a futura ativação do processamento claim-aware. Esta entrega, isoladamente, não muda o fluxo de atendimento nem ativa um novo consumer.

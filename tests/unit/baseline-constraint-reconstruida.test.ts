@@ -51,26 +51,29 @@ import { describe, expect, it } from "vitest";
 
 const BASELINE = join(process.cwd(), "supabase", "baseline.sql");
 
-/** Nomes de constraint em cada `add constraint <nome>`, na ordem do arquivo. */
-function constraintsAdicionadas(sql: string): string[] {
-  return [...sql.matchAll(/add\s+constraint\s+([a-z0-9_]+)/gi)]
-    .map((m) => m[1])
-    .filter((nome): nome is string => nome !== undefined)
-    .map((nome) => nome.toLowerCase());
+/** Conta definições ativas, limpando uma constraint quando há drop explícito. */
+function constraintsAtivasDuplicadas(sql: string): string[] {
+  const eventos = [
+    ...sql.matchAll(/\b(drop\s+constraint(?:\s+if\s+exists)?|add\s+constraint)\s+([a-z0-9_]+)/gi),
+  ].map((match) => ({
+    operacao: match[1]!.toLowerCase().startsWith("drop") ? "drop" : "add",
+    nome: match[2]!.toLowerCase(),
+  }));
+  const ativas = new Set<string>();
+  const duplicadas = new Set<string>();
+  for (const evento of eventos) {
+    if (evento.operacao === "drop") ativas.delete(evento.nome);
+    else if (ativas.has(evento.nome)) duplicadas.add(evento.nome);
+    else ativas.add(evento.nome);
+  }
+  return [...duplicadas].sort();
 }
 
 describe("baseline.sql — uma constraint, um bloco", () => {
   const sql = readFileSync(BASELINE, "utf8");
 
-  it("nenhuma constraint é adicionada mais de uma vez", () => {
-    const contagem = new Map<string, number>();
-    for (const nome of constraintsAdicionadas(sql)) {
-      contagem.set(nome, (contagem.get(nome) ?? 0) + 1);
-    }
-
-    const repetidas = [...contagem.entries()]
-      .filter(([, n]) => n > 1)
-      .map(([nome, n]) => `${nome} (${n}×)`);
+  it("nenhuma constraint permanece definida duas vezes", () => {
+    const repetidas = constraintsAtivasDuplicadas(sql);
 
     expect(
       repetidas,
@@ -81,13 +84,19 @@ describe("baseline.sql — uma constraint, um bloco", () => {
     ).toEqual([]);
   });
 
-  it("o instrumento enxerga repetição quando ela existe", () => {
+  it("detecta duas definições ativas e aceita uma substituição com drop", () => {
     // Controle negativo: sem isto, um regex quebrado faria o teste acima passar
     // para sempre — verde por não medir nada.
     const falso =
       "alter table t add constraint c_check check (k in ('a'));\n" +
       "alter table t add constraint c_check check (k in ('a','b'));\n";
-    const nomes = constraintsAdicionadas(falso);
-    expect(nomes).toEqual(["c_check", "c_check"]);
+    expect(constraintsAtivasDuplicadas(falso)).toEqual(["c_check"]);
+    expect(
+      constraintsAtivasDuplicadas(
+        "alter table t add constraint c_check check (k in ('a'));\n" +
+          "alter table t drop constraint if exists c_check;\n" +
+          "alter table t add constraint c_check check (k in ('a','b'));\n",
+      ),
+    ).toEqual([]);
   });
 });

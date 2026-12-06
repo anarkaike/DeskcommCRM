@@ -1650,6 +1650,7 @@ export const DICIONARIO: Traducoes = {
   "Sem telefone.": { es: "Sin teléfono." },
   "Telefone repetido na planilha.": { es: "Teléfono repetido en la planilla." },
   "Já é contato do CRM.": { es: "Ya es un contacto del CRM." },
+  "Já está numa campanha.": { es: "Ya está en una campaña." },
   "Excluído a pedido do titular (LGPD).": { es: "Excluido a pedido del titular (LGPD)." },
   "Conferir a lista antes de importar": { es: "Revisar la lista antes de importar" },
   "entram": { es: "entran" },
@@ -8638,6 +8639,29 @@ export const DICIONARIO: Traducoes = {
   "Intervalo mínimo entre mensagens do mesmo número, mais uma variação aleatória — ritmo cravado parece robô para o WhatsApp.": {
     es: "Intervalo mínimo entre mensajes del mismo número, más una variación aleatoria. Un ritmo siempre igual hace que WhatsApp lo detecte como un robot.",
   },
+  "Trava de repetição (proteção do número)": {
+    es: "Bloqueo de repetición (protección del número)",
+  },
+  "Quando o mesmo texto sai várias vezes por este número, a resposta seguinte fica segurada no Inbox com o aviso “Resposta segurada pela proteção do número”. Estes são os números que decidem isso.": {
+    es: "Cuando el mismo texto sale varias veces por este número, la respuesta siguiente queda retenida en el Inbox con el aviso “Respuesta retenida por la protección del número”. Estos son los números que lo deciden.",
+  },
+  "Quantas mensagens recentes do número entram na comparação": {
+    es: "Cuántos mensajes recientes del número entran en la comparación",
+  },
+  "Semelhança": { es: "Similitud" },
+  "A partir de quanto duas mensagens contam como a mesma": {
+    es: "A partir de cuánto dos mensajes cuentan como el mismo",
+  },
+  "Cópias": { es: "Copias" },
+  "Quantas repetições seguram a próxima mensagem": {
+    es: "Cuántas repeticiones retienen el siguiente mensaje",
+  },
+  "Janela é quantas mensagens recentes do número entram na comparação; semelhança é a partir de quanto duas mensagens contam como a mesma, de 0,5 a 1 (1 = só texto idêntico); cópias é quantas repetições dentro da janela seguram a próxima. Mensagens curtas e links de pagamento não entram na conta.": {
+    es: "Ventana es cuántos mensajes recientes del número entran en la comparación; similitud es a partir de cuánto dos mensajes cuentan como el mismo, de 0,5 a 1 (1 = solo texto idéntico); copias es cuántas repeticiones dentro de la ventana retienen el siguiente. Los mensajes cortos y los enlaces de pago no entran en la cuenta.",
+  },
+  "Afrouxar estes limites — mais cópias, janela menor ou semelhança mais alta — aumenta o risco de bloqueio do WhatsApp. O caminho seguro é variar o texto no prompt do agente.": {
+    es: "Aflojar estos límites — más copias, ventana menor o similitud más alta — aumenta el riesgo de bloqueo de WhatsApp. El camino seguro es variar el texto en el prompt del agente.",
+  },
   "Atraso humano antes da primeira resposta (ms)": {
     es: "Retraso humano antes de la primera respuesta (ms)",
   },
@@ -11633,6 +11657,15 @@ export const DICIONARIO: Traducoes = {
   // ─── Contacts: lista, ficha, timeline, LGPD ───
   "Erro ao carregar contato.": { es: "Error al cargar el contacto." },
   "Contato anonimizado (LGPD)": { es: "Contacto anonimizado (LGPD)" },
+  // Foto de perfil do contato colocada pela equipe (migration 9663).
+  "Foto do contato": { es: "Foto del contacto" },
+  "Enviada pela equipe": { es: "Enviada por el equipo" },
+  "Enviar imagem": { es: "Subir imagen" },
+  "A imagem precisa ter até 2 MB.": { es: "La imagen debe tener hasta 2 MB." },
+  "Imagem do contato atualizada.": { es: "Imagen del contacto actualizada." },
+  "Imagem removida. O contato volta a usar a foto do WhatsApp.": {
+    es: "Imagen quitada. El contacto vuelve a usar la foto de WhatsApp.",
+  },
   "edição bloqueada.": { es: "edición bloqueada." },
   "Visão geral": { es: "Resumen" },
   "Última atividade": { es: "Última actividad" },
@@ -11862,6 +11895,23 @@ export const DICIONARIO: Traducoes = {
   "linha(s) com problema": { es: "fila(s) con problema" },
   "Não foi possível importar o arquivo.": { es: "No se pudo importar el archivo." },
   "Importar contatos de planilha": { es: "Importar contactos de una hoja de cálculo" },
+  // #5649 — a planilha sobe dentro da tela Nova campanha e vira a lista da campanha.
+  "Lista de fora? Suba a planilha aqui": { es: "¿Lista de fuera? Sube la planilla aquí" },
+  "O CSV entra pela mesma importação de Contatos — mesma validação, telefone normalizado, sem repetir quem já existe — e estes contatos passam a ser a lista desta campanha.": {
+    es: "El CSV entra por la misma importación de Contactos — misma validación, teléfono normalizado, sin repetir a quien ya existe — y estos contactos pasan a ser la lista de esta campaña.",
+  },
+  "Carregar planilha CSV": { es: "Cargar planilla CSV" },
+  "Etiqueta desta lista:": { es: "Etiqueta de esta lista:" },
+  "contatos desta planilha entraram nesta lista": {
+    es: "contactos de esta planilla entraron en esta lista",
+  },
+  "já existiam no CRM e não entraram por esta lista": {
+    es: "ya existían en el CRM y no entraron por esta lista",
+  },
+  "Todos os contatos desta planilha entram com a etiqueta": {
+    es: "Todos los contactos de esta planilla entran con la etiqueta",
+  },
+  " — é por ela que a campanha acha esta lista.": { es: " — es por ella que la campaña encuentra esta lista." },
   "Envie um arquivo .csv com cabeçalho — colunas reconhecidas: nome, telefone, email, cpf, nascimento, tags. Excel: use “Salvar como” → “CSV UTF-8”. Máximo de 500 linhas por arquivo.": {
     es: "Envía un archivo .csv con encabezado — columnas reconocidas: nombre, teléfono, email, cpf, nacimiento, tags. Excel: usa “Guardar como” → “CSV UTF-8”. Máximo 500 líneas por archivo.",
   },
@@ -13336,6 +13386,20 @@ export const DICIONARIO: Traducoes = {
   "Por canal": { es: "Por canal" },
   "Sem atividade no período.": { es: "Sin actividad en el período." },
   "Erro ao carregar os canais.": { es: "Error al cargar los canales." },
+  // #5627 — cartão "Contatos novos" no Desempenho, com a linha sem anúncio.
+  "Contatos novos": { es: "Contactos nuevos" },
+  "Sem anúncio": { es: "Sin anuncio" },
+  "Nenhum contato novo no período.": { es: "Ningún contacto nuevo en el período." },
+  "Erro ao carregar os contatos novos.": { es: "Error al cargar los contactos nuevos." },
+  "Janela de {dias} dias: o relatório de contatos novos cobre no máximo {maximo} dias.": {
+    es: "Ventana de {dias} días: el informe de contactos nuevos cubre como máximo {maximo} días.",
+  },
+  "O período tem {total} contatos novos; este relatório lê no máximo {limite} contatos. Escolha um período menor.": {
+    es: "El período tiene {total} contactos nuevos; este informe lee como máximo {limite} contactos. Elige un período más corto.",
+  },
+  "O período tem mais contatos novos do que este relatório consegue medir; leia no máximo {limite} contatos. Escolha um período menor.": {
+    es: "El período tiene más contactos nuevos de los que este informe puede medir; lee como máximo {limite} contactos. Elige un período más corto.",
+  },
   "Janela de {dias} dias: o relatório por canal cobre no máximo {maximo} dias.": {
     es: "Ventana de {dias} días: el informe por canal cubre como máximo {maximo} días.",
   },
@@ -17504,6 +17568,9 @@ export const DICIONARIO: Traducoes = {
     es: "Revisa la etiqueta, el nombre nuevo y el color.",
   },
   "Cor da etiqueta": { es: "Color de la etiqueta" },
+  // #5469: a cor do rótulo do CANAL (número), não da etiqueta — mesmo seletor,
+  // vocabulário próprio.
+  "Cor do número no rótulo do canal": { es: "Color del número en la etiqueta del canal" },
   "nas listas e nos filtros:": { es: "en las listas y en los filtros:" },
   "Sem cor": { es: "Sin color" },
   "Prévia:": { es: "Vista previa:" },
@@ -20694,6 +20761,17 @@ export const DICIONARIO: Traducoes = {
   "Levar a lista": { es: "Llevar la lista" },
   "Lista levada para uma campanha nova:": { es: "Lista llevada a una campaña nueva:" },
   "empresas. Escolha a conexão e o agente nela.": { es: "empresas. Elige la conexión y el agente en ella." },
+  // #4359, item 2: adicionar empresas a uma campanha pausada.
+  "Adicionar empresas": { es: "Agregar empresas" },
+  "Adicionar à campanha": { es: "Agregar a la campaña" },
+  "As empresas da planilha entram nesta campanha, com a mesma triagem de uma campanha nova. Quem já é contato, quem pediu para não ser abordado e linhas repetidas ficam de fora.":
+    {
+      es: "Las empresas de la planilla entran en esta campaña, con la misma selección de una campaña nueva. Quien ya es contacto, quien pidió no ser contactado y las líneas repetidas quedan fuera.",
+    },
+  "empresas entraram nesta campanha.": { es: "empresas entraron en esta campaña." },
+  "ficaram de fora.": { es: "quedaron fuera." },
+  "Retome a campanha para que elas entrem na fila.": { es: "Reanuda la campaña para que entren en la cola." },
+  "Não foi possível adicionar as empresas.": { es: "No se pudo agregar las empresas." },
   "Prévia de outra abordagem: a campanha mudou a fonte. Abra Ver detalhes e gere outra.": { es: "Vista previa de otro enfoque: la campaña cambió la fuente. Abre Ver detalles y genera otra." },
   "A voz assina as mensagens; o vocabulário traduz o nicho para a dor dele. Vale para todas as campanhas.": { es: "La voz firma los mensajes; el vocabulario traduce el nicho a su dolor. Vale para todas las campañas." },
   "Detalhes da empresa": { es: "Detalles de la empresa" },

@@ -158,7 +158,7 @@ begin
      and w.raw_body is not null
    for share;
   if not found then
-    raise exception 'telegram_campaign_reply_archive_not_processed' using errcode = '40001';
+    raise exception 'telegram_campaign_reply_archive_not_processed' using errcode = 'PT409';
   end if;
 
   if jsonb_typeof(v_archive_body) is distinct from 'object'

@@ -410,9 +410,6 @@ $$;
 revoke all on function public.fn_telegram_open_followup_clarification_claimed(
   uuid, uuid, uuid, uuid, uuid, uuid, uuid, uuid, uuid[], text, bigint, jsonb
 ) from public, anon, authenticated, service_role;
-grant execute on function public.fn_telegram_open_followup_clarification_claimed(
-  uuid, uuid, uuid, uuid, uuid, uuid, uuid, uuid, uuid[], text, bigint, jsonb
-) to service_role;
 
 comment on function public.fn_telegram_open_followup_clarification_claimed(
   uuid, uuid, uuid, uuid, uuid, uuid, uuid, uuid, uuid[], text, bigint, jsonb
