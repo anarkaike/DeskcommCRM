@@ -33,6 +33,8 @@ export interface TelegramInboundReplyEvidence extends TelegramInboundMessageRefe
 /** Snapshot do candidate com a trilha real para materialização pura posterior. */
 export interface TelegramExactInboundMatchReplyCandidate extends ExactInboundMatchReplyCandidate {
   events: EnrollmentEventRef[];
+  /** Snapshot da versão publicada usada para avaliar a continuação do grafo. */
+  nodes: FlowNode[];
 }
 
 export interface MatchReplyTelegramSnapshotSource {
@@ -299,6 +301,7 @@ export function createSupabaseMatchReplyTelegramSnapshotSource(
       return {
         enrollment,
         node: node as Extract<FlowNode, { type: "match_reply" }>,
+        nodes: graph.nodes as FlowNode[],
         edges: graph.edges as FlowEdge[],
         lead,
         events,

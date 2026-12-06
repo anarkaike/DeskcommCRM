@@ -52,7 +52,14 @@ function fonte(rows: EnrollmentRow[], pageSize: number): MatchReplyTelegramSnaps
       return rows.filter((row) => !afterId || row.id > afterId).slice(0, limit);
     },
     async loadSnapshot(row) {
-      return { enrollment: row, node: {} as never, edges: [], lead: {}, events: [] } as never;
+      return {
+        enrollment: row,
+        node: {} as never,
+        nodes: [],
+        edges: [],
+        lead: {},
+        events: [],
+      } as never;
     },
   };
 }
@@ -87,7 +94,14 @@ describe("carregarSnapshotsMatchReplyTelegram", () => {
     vi.spyOn(source, "loadSnapshot").mockImplementation(async (row) =>
       row.id === "b"
         ? null
-        : ({ enrollment: row, node: {} as never, edges: [], lead: {}, events: [] } as never),
+        : ({
+            enrollment: row,
+            node: {} as never,
+            nodes: [],
+            edges: [],
+            lead: {},
+            events: [],
+          } as never),
     );
 
     const resultado = await carregarSnapshotsMatchReplyTelegram(source, {
@@ -336,6 +350,23 @@ describe("carregarSnapshotsMatchReplyTelegram", () => {
           grace_timeout_ms: 60_000,
         },
       } as Extract<FlowNode, { type: "match_reply" }>,
+      nodes: [
+        {
+          id: "node-1",
+          type: "match_reply",
+          config: {
+            branches: [{ id: "branch-yes", op: "eq", label: "Sim", pattern: "sim" }],
+            grace_timeout_ms: 60_000,
+          },
+        } as FlowNode,
+        {
+          id: "next-node",
+          type: "end",
+          label: "Fim",
+          position: { x: 0, y: 0 },
+          config: { outcome: "exhausted" },
+        } as FlowNode,
+      ],
       edges: [
         {
           id: "edge-yes",
