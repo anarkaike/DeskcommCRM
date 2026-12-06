@@ -471,7 +471,7 @@ function openFollowupClarification(
 ): string {
   const ids = [...candidateEnrollmentIds].sort();
   const sqlIds = ids.map((id) => `'${id}'::uuid`).join(", ");
-  return sql(`select public.fn_telegram_open_followup_clarification_claimed(
+  return sql(`select public.fn_telegram_open_followup_clarification_reserved(
     '${f.eventId}', '${token}', '${f.organizationId}', '${f.archiveId}', '${f.sessionId}',
     '${messageId}', '${contactId}', '${conversationId}', array[${sqlIds}],
     '${question.replaceAll("'", "''")}', 1, '${JSON.stringify(decisionContext)}'::jsonb
@@ -1008,6 +1008,198 @@ describe("Telegram P05.1: cada write core exige o claim vigente", () => {
     ).toBe("clarification_pending:true");
   });
 
+  it("expõe apenas a abertura reservada e mantém a função core inacessível ao service_role", () => {
+    expect(
+      sql(`select
+        has_function_privilege('service_role',
+          'public.fn_telegram_open_followup_clarification_claimed(uuid,uuid,uuid,uuid,uuid,uuid,uuid,uuid,uuid[],text,bigint,jsonb)', 'execute')::text
+        || ':' ||
+        has_function_privilege('service_role',
+          'public.fn_telegram_open_followup_clarification_reserved(uuid,uuid,uuid,uuid,uuid,uuid,uuid,uuid,uuid[],text,bigint,jsonb)', 'execute')::text
+        || ':' ||
+        has_function_privilege('service_role',
+          'public.fn_telegram_guard_clarification_candidate_lease()', 'execute')::text`),
+    ).toBe("false:true:false");
+  });
+
+  it("reserva candidatos pendentes e selecionados do cron até o settlement", () => {
+    const f = fixture({ text: "sim, os dois" });
+    sql(`select public.fn_definir_politica_followup_telegram(
+      '${f.organizationId}', 'clarify_ambiguous'
+    )`);
+    const m1 = JSON.parse(ingest(f, f.tokenA));
+    applyPageOrigin(f, f.tokenA, m1.message_id, m1.contact_id, m1.conversation_id);
+    const twin = createTelegramContactTwin(f, m1.contact_id);
+    const sentAt = new Date(1_767_000_000 * 1000).toISOString();
+    const ids = [
+      createFollowupEnrollment(f, m1.contact_id, m1.conversation_id, {
+        status: "waiting_reply",
+        nodeId: "match_reply",
+        nodeType: "match_reply",
+        updatedAt: sentAt,
+      }),
+      createFollowupEnrollment(f, twin.contactId, twin.conversationId, {
+        status: "waiting_reply",
+        nodeId: "match_reply",
+        nodeType: "match_reply",
+        updatedAt: sentAt,
+      }),
+    ].sort();
+    const opened = JSON.parse(
+      openFollowupClarification(
+        f,
+        f.tokenA,
+        m1.message_id,
+        m1.contact_id,
+        m1.conversation_id,
+        ids,
+        "Você quis dizer A ou B?",
+      ),
+    ) as { clarification_id: string };
+    const sqlIds = ids.map((id) => `'${id}'::uuid`).join(", ");
+
+    expect(
+      sql(`select count(*) from public.fn_claim_due_followup_enrollments(100, 60)
+        where id in (${sqlIds})`),
+    ).toBe("0");
+
+    const m2 = secondTelegramInbound(f, 16, "A");
+    expect(
+      JSON.parse(
+        resolveFollowupClarification(m2, m2.fixture.tokenA, opened.clarification_id, [ids[0]]),
+      ),
+    ).toMatchObject({ status: "resolved" });
+    expect(
+      sql(`select count(*) from public.fn_claim_due_followup_enrollments(100, 60)
+        where id in (${sqlIds})`),
+    ).toBe("0");
+  });
+
+  it("recusa abrir esclarecimento sobre enrollment com lease ativo e expira o pendente vencido", () => {
+    const f = fixture({ text: "sim, os dois" });
+    sql(`select public.fn_definir_politica_followup_telegram(
+      '${f.organizationId}', 'clarify_ambiguous'
+    )`);
+    const m1 = JSON.parse(ingest(f, f.tokenA));
+    applyPageOrigin(f, f.tokenA, m1.message_id, m1.contact_id, m1.conversation_id);
+    const twin = createTelegramContactTwin(f, m1.contact_id);
+    const sentAt = new Date(1_767_000_000 * 1000).toISOString();
+    const ids = [
+      createFollowupEnrollment(f, m1.contact_id, m1.conversation_id, {
+        status: "waiting_reply",
+        nodeId: "match_reply",
+        nodeType: "match_reply",
+        updatedAt: sentAt,
+      }),
+      createFollowupEnrollment(f, twin.contactId, twin.conversationId, {
+        status: "waiting_reply",
+        nodeId: "match_reply",
+        nodeType: "match_reply",
+        updatedAt: sentAt,
+      }),
+    ].sort();
+    const sqlIds = ids.map((id) => `'${id}'::uuid`).join(", ");
+    sql(`update public.followup_enrollments
+      set claimed_until=now()+interval '5 minutes'
+      where organization_id='${f.organizationId}' and id='${ids[0]}'`);
+    expect(() =>
+      openFollowupClarification(
+        f,
+        f.tokenA,
+        m1.message_id,
+        m1.contact_id,
+        m1.conversation_id,
+        ids,
+        "Você quis dizer A ou B?",
+      ),
+    ).toThrow(/candidate_claimed/);
+    expect(
+      sql(`select count(*) from public.telegram_followup_clarifications
+        where organization_id='${f.organizationId}'`),
+    ).toBe("0");
+
+    sql(`update public.followup_enrollments set claimed_until=null
+      where organization_id='${f.organizationId}' and id in (${sqlIds})`);
+    const opened = JSON.parse(
+      openFollowupClarification(
+        f,
+        f.tokenA,
+        m1.message_id,
+        m1.contact_id,
+        m1.conversation_id,
+        ids,
+        "Você quis dizer A ou B?",
+      ),
+    ) as { clarification_id: string };
+    sql(`update public.telegram_followup_clarifications
+      set created_at=now()-interval '2 days', expires_at=now()-interval '1 second'
+      where id='${opened.clarification_id}'`);
+
+    const m2 = secondTelegramInbound(f, 17, "ainda pensando");
+    const reopened = JSON.parse(
+      openFollowupClarification(
+        m2.fixture,
+        m2.fixture.tokenA,
+        m2.ingested.message_id,
+        m2.ingested.contact_id,
+        m2.ingested.conversation_id,
+        ids,
+        "Você quis dizer A ou B?",
+      ),
+    ) as { status: string };
+    expect(reopened.status).toBe("opened");
+    expect(
+      sql(`select string_agg(status, ',' order by created_at)
+        from public.telegram_followup_clarifications
+        where organization_id='${f.organizationId}'`),
+    ).toBe("expired,pending");
+  });
+
+  it("devolve ao cron candidatos quando a pergunta pendente venceu", () => {
+    const f = fixture({ text: "sim, os dois" });
+    sql(`select public.fn_definir_politica_followup_telegram(
+      '${f.organizationId}', 'clarify_ambiguous'
+    )`);
+    const m1 = JSON.parse(ingest(f, f.tokenA));
+    applyPageOrigin(f, f.tokenA, m1.message_id, m1.contact_id, m1.conversation_id);
+    const twin = createTelegramContactTwin(f, m1.contact_id);
+    const sentAt = new Date(1_767_000_000 * 1000).toISOString();
+    const ids = [
+      createFollowupEnrollment(f, m1.contact_id, m1.conversation_id, {
+        status: "waiting_reply",
+        nodeId: "match_reply",
+        nodeType: "match_reply",
+        updatedAt: sentAt,
+      }),
+      createFollowupEnrollment(f, twin.contactId, twin.conversationId, {
+        status: "waiting_reply",
+        nodeId: "match_reply",
+        nodeType: "match_reply",
+        updatedAt: sentAt,
+      }),
+    ].sort();
+    const opened = JSON.parse(
+      openFollowupClarification(
+        f,
+        f.tokenA,
+        m1.message_id,
+        m1.contact_id,
+        m1.conversation_id,
+        ids,
+        "Você quis dizer A ou B?",
+      ),
+    ) as { clarification_id: string };
+    sql(`update public.telegram_followup_clarifications
+      set created_at=now()-interval '2 days', expires_at=now()-interval '1 second'
+      where id='${opened.clarification_id}'`);
+    const sqlIds = ids.map((id) => `'${id}'::uuid`).join(", ");
+
+    expect(
+      sql(`select count(*) from public.fn_claim_due_followup_enrollments(100, 60)
+        where id in (${sqlIds})`),
+    ).toBe("2");
+  });
+
   it("resolve M2 sob claim mantendo M1 como fonte, com subconjunto e replay estável", () => {
     const f = fixture({ text: "sim, os dois", telegramMessageId: 15 });
     sql(`select public.fn_definir_politica_followup_telegram(
@@ -1140,6 +1332,11 @@ describe("Telegram P05.1: cada write core exige o claim vigente", () => {
       from public.telegram_followup_clarifications c join public.event_log e on e.id=c.intent_event_id
       where c.id='${opened.clarification_id}'`),
     ).toBe("cancelled:true:true:cancelled:clarification_pending");
+    const sqlIds = ids.map((id) => `'${id}'::uuid`).join(", ");
+    expect(
+      sql(`select count(*) from public.fn_claim_due_followup_enrollments(100, 60)
+        where id in (${sqlIds})`),
+    ).toBe("2");
   });
 
   it("persiste respostas salvas por enrollment na mesma transação sem duplicá-las na trilha", () => {
