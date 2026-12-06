@@ -234,20 +234,23 @@ function createFollowupEnrollment(
     nodeType?: "match_reply";
     saveTo?: { kind: "contact_name" } | { kind: "lead_custom"; key: string };
     updatedAt?: string;
+    graph?: { nodes: unknown[]; edges: unknown[] };
   } = {},
 ): string {
   const versionId = randomUUID();
   const pointerId = randomUUID();
   const enrollmentId = randomUUID();
   const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
-  const graph = opts.nodeType
-    ? {
-        nodes: [
-          { id: opts.nodeId ?? "waiting", type: opts.nodeType, config: { save_to: opts.saveTo } },
-        ],
-        edges: [],
-      }
-    : {};
+  const graph =
+    opts.graph ??
+    (opts.nodeType
+      ? {
+          nodes: [
+            { id: opts.nodeId ?? "waiting", type: opts.nodeType, config: { save_to: opts.saveTo } },
+          ],
+          edges: [],
+        }
+      : {});
   sql(`
     insert into public.followup_flow_versions (id, organization_id, graph)
     values ('${versionId}', '${f.organizationId}', '${JSON.stringify(graph)}'::jsonb);
@@ -430,6 +433,90 @@ function applyClaimedMatchReplyBatch(
     '${f.eventId}', '${token}', '${f.organizationId}', '${f.archiveId}', '${f.sessionId}',
     '${messageId}', '${contactId}', '${conversationId}',
     '${JSON.stringify(steps)}'::jsonb, '${JSON.stringify(context)}'::jsonb,
+    '${JSON.stringify(intent)}'::jsonb
+  )::text`);
+}
+
+function applyClaimedMatchReplySequence(
+  f: ReturnType<typeof fixture>,
+  token: string,
+  messageId: string,
+  contactId: string,
+  conversationId: string,
+  enrollmentId: string,
+  actionNodeId = "reply_action",
+  responseText = "Recebi sua resposta.",
+): string {
+  const sequence = [
+    {
+      enrollment_id: enrollmentId,
+      revision: 1,
+      steps: [
+        {
+          patch: {
+            current_node_id: actionNodeId,
+            status: "active",
+            next_eval_at: "2026-12-01T00:00:00.000Z",
+          },
+          step: {
+            node_id: "match_reply",
+            event_type: "node_advanced",
+            idempotency_key: `m1:${messageId}`,
+            payload: { inbound_message_id: messageId },
+          },
+        },
+        {
+          patch: {
+            current_node_id: actionNodeId,
+            status: "active",
+            next_eval_at: "2026-12-01T00:00:00.000Z",
+          },
+          step: {
+            node_id: actionNodeId,
+            event_type: "turn_enqueued",
+            idempotency_key: `action:${messageId}`,
+            payload: {},
+          },
+        },
+      ],
+    },
+  ];
+  const context = {
+    version: 1,
+    match_reply: "turn",
+    menu_gate: "not_handled",
+    human_gate: "not_pending",
+    response_eligible: "yes",
+  };
+  const intent = {
+    kind: "followup_turn",
+    idempotency_key: `telegram-response:${messageId}`,
+    payload: {
+      followup_enrollment_ids: [enrollmentId],
+      inbound_message_id: messageId,
+      response_policy: "all_recognized",
+      response_resolution: "all_explicit",
+      policy_version: 1,
+      followup_batch_response: {
+        kind: "single_response",
+        enrollment_ids: [enrollmentId],
+        response: { kind: "fixed_text", text: responseText },
+        source_actions: [
+          {
+            enrollment_id: enrollmentId,
+            step_index: 1,
+            label: "Resposta",
+            kind: "fixed_text",
+            content: responseText,
+          },
+        ],
+      },
+    },
+  };
+  return sql(`select public.fn_telegram_match_reply_batch_sequence_claimed(
+    '${f.eventId}', '${token}', '${f.organizationId}', '${f.archiveId}', '${f.sessionId}',
+    '${messageId}', '${contactId}', '${conversationId}',
+    '${JSON.stringify(sequence)}'::jsonb, '${JSON.stringify(context)}'::jsonb,
     '${JSON.stringify(intent)}'::jsonb
   )::text`);
 }
@@ -3475,5 +3562,174 @@ describe("Telegram P05.1: precedência de owner na decisão sob claim", () => {
           where organization_id='${f.organizationId}' and message_id='${ingested.message_id}'`),
       ),
     ).toEqual({ owner: "followup", context });
+  });
+});
+
+describe("Telegram P05.1: sequência de follow-up e recibo de batch", () => {
+  const graph = {
+    nodes: [
+      { id: "match_reply", type: "match_reply", label: "Resposta", config: {} },
+      {
+        id: "reply_action",
+        type: "action",
+        label: "Enviar resposta",
+        config: { mode: "text", body: "Recebi sua resposta." },
+      },
+    ],
+    edges: [
+      {
+        id: "match-to-action",
+        source: "match_reply",
+        target: "reply_action",
+        priority: 0,
+        condition: { type: "always" },
+      },
+    ],
+  };
+
+  it("aplica a sequência em ordem, reserva contra cron e devolve replay estável", () => {
+    const f = fixture({ text: "sim" });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    applyPageOrigin(
+      f,
+      f.tokenA,
+      ingested.message_id,
+      ingested.contact_id,
+      ingested.conversation_id,
+    );
+    const enrollmentId = createFollowupEnrollment(
+      f,
+      ingested.contact_id,
+      ingested.conversation_id,
+      {
+        status: "waiting_reply",
+        nodeId: "match_reply",
+        nodeType: "match_reply",
+        updatedAt: new Date(1_767_000_000 * 1000).toISOString(),
+        graph,
+      },
+    );
+    const decide = () =>
+      JSON.parse(
+        applyClaimedMatchReplySequence(
+          f,
+          f.tokenA,
+          ingested.message_id,
+          ingested.contact_id,
+          ingested.conversation_id,
+          enrollmentId,
+        ),
+      );
+
+    const created = decide();
+    expect(created).toMatchObject({
+      status: "applied",
+      replayed: false,
+      delivery_status: "pending",
+    });
+    expect(decide()).toMatchObject({
+      status: "applied",
+      replayed: true,
+      receipt_id: created.receipt_id,
+    });
+    expect(() =>
+      applyClaimedMatchReplySequence(
+        f,
+        f.tokenA,
+        ingested.message_id,
+        ingested.contact_id,
+        ingested.conversation_id,
+        enrollmentId,
+        "reply_action",
+        "Texto divergente.",
+      ),
+    ).toThrow(
+      /telegram_inbound_decision_conflict|telegram_followup_batch_sequence_replay_conflict/,
+    );
+    expect(
+      sql(`select r.status || ':' || count(i.receipt_id)::text || ':' || count(*) filter (where i.released_at is null)::text
+      from public.telegram_followup_batch_receipts r
+      join public.telegram_followup_batch_items i on i.receipt_id=r.id
+      where r.id='${created.receipt_id}' group by r.status`),
+    ).toBe("pending:1:1");
+    expect(
+      sql(`select count(*) from public.followup_enrollment_events
+      where organization_id='${f.organizationId}' and enrollment_id='${enrollmentId}'`),
+    ).toBe("2");
+    expect(
+      sql(`select count(*) from public.fn_claim_due_followup_enrollments(10, 30)
+      where organization_id='${f.organizationId}' and id='${enrollmentId}'`),
+    ).toBe("0");
+  });
+
+  it("rejeita passo que não pertence a uma aresta do grafo e desfaz a decisão inteira", () => {
+    const f = fixture({ text: "sim" });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    applyPageOrigin(
+      f,
+      f.tokenA,
+      ingested.message_id,
+      ingested.contact_id,
+      ingested.conversation_id,
+    );
+    const enrollmentId = createFollowupEnrollment(
+      f,
+      ingested.contact_id,
+      ingested.conversation_id,
+      {
+        status: "waiting_reply",
+        nodeId: "match_reply",
+        nodeType: "match_reply",
+        updatedAt: new Date(1_767_000_000 * 1000).toISOString(),
+        graph,
+      },
+    );
+
+    expect(() =>
+      applyClaimedMatchReplySequence(
+        f,
+        f.tokenA,
+        ingested.message_id,
+        ingested.contact_id,
+        ingested.conversation_id,
+        enrollmentId,
+        "orphan_action",
+      ),
+    ).toThrow(/telegram_followup_batch_sequence_edge_invalid/);
+    expect(
+      sql(`select
+      (select count(*) from public.telegram_inbound_response_decisions where organization_id='${f.organizationId}' and message_id='${ingested.message_id}') || ':' ||
+      (select count(*) from public.telegram_followup_batch_receipts where organization_id='${f.organizationId}' and source_event_id='${f.eventId}') || ':' ||
+      (select current_node_id from public.followup_enrollments where organization_id='${f.organizationId}' and id='${enrollmentId}')`),
+    ).toBe(`0:0:match_reply`);
+  });
+
+  it("nega acesso direto ao recibo e ao executor SQL para roles de cliente", () => {
+    expect(
+      sql(`select
+      has_table_privilege('anon','public.telegram_followup_batch_receipts','select')::text || ':' ||
+      has_table_privilege('authenticated','public.telegram_followup_batch_items','select')::text || ':' ||
+      has_function_privilege('anon','public.fn_telegram_match_reply_batch_sequence_claimed(uuid,uuid,uuid,uuid,uuid,uuid,uuid,uuid,jsonb,jsonb,jsonb)','execute')::text || ':' ||
+      has_function_privilege('service_role','public.fn_telegram_match_reply_batch_sequence_claimed(uuid,uuid,uuid,uuid,uuid,uuid,uuid,uuid,jsonb,jsonb,jsonb)','execute')::text`),
+    ).toBe("false:false:false:true");
+    expect(
+      sql(`select public.fn_telegram_followup_payload_contract_ok(
+        jsonb_build_object(
+          'followup_enrollment_ids', jsonb_build_array('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'),
+          'inbound_message_id', 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+          'response_policy', 'all_recognized', 'response_resolution', 'all_explicit',
+          'policy_version', 1,
+          'followup_batch_response', jsonb_build_object(
+            'kind', 'single_response',
+            'enrollment_ids', jsonb_build_array('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'),
+            'response', jsonb_build_object('kind', 'fixed_text', 'text', 'ok'),
+            'source_actions', jsonb_build_array(
+              jsonb_build_object('enrollment_id','aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','step_index',1,'label','A','kind','fixed_text','content','ok'),
+              jsonb_build_object('enrollment_id','aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','step_index',1,'label','A','kind','fixed_text','content','ok')
+            )
+          )
+        )
+      )::text`),
+    ).toBe("false");
   });
 });
