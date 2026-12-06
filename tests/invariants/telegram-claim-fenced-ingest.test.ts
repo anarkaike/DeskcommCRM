@@ -3003,4 +3003,52 @@ describe("Telegram P05.1: cada write core exige o claim vigente", () => {
           and event_type='move_to_stage_on_reply_failed'`),
     ).toBe("1");
   });
+
+  it("registra como recusa terminal a etapa de perda sem motivo, sem retry do evento", () => {
+    const f = fixture({ text: "resposta para etapa de perda sem motivo" });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    const lead = createLeadFixture(f, ingested.contact_id);
+    const enrollmentId = createFollowupEnrollment(f, ingested.contact_id, ingested.conversation_id);
+    const idempotencyKey = `reactivity:${f.eventId}:${enrollmentId}:move_to_stage`;
+
+    const apply = () =>
+      JSON.parse(
+        moveLeadUnderTelegramClaim(
+          f,
+          f.tokenA,
+          ingested.message_id,
+          ingested.contact_id,
+          ingested.conversation_id,
+          lead,
+          enrollmentId,
+          lead.lostStageId,
+          idempotencyKey,
+        ),
+      );
+
+    expect(apply()).toMatchObject({ status: "rejected", reason: "lost_reason_required" });
+    expect(apply()).toMatchObject({ status: "rejected", reason: "lost_reason_required" });
+    expect(
+      JSON.parse(
+        sql(`select json_build_object(
+          'stage_id', (select stage_id from public.crm_leads
+            where id='${lead.leadId}' and organization_id='${f.organizationId}'),
+          'lead_status', (select status from public.crm_leads
+            where id='${lead.leadId}' and organization_id='${f.organizationId}'),
+          'success_receipts', (select count(*) from public.followup_enrollment_events
+            where organization_id='${f.organizationId}' and enrollment_id='${enrollmentId}'
+              and event_type='move_to_stage_on_reply'),
+          'failure_receipts', (select count(*) from public.followup_enrollment_events
+            where organization_id='${f.organizationId}' and enrollment_id='${enrollmentId}'
+              and event_type='move_to_stage_on_reply_failed'
+              and payload ->> 'motivo' = 'lost_reason_required')
+        )::text`),
+      ),
+    ).toEqual({
+      stage_id: lead.sourceStageId,
+      lead_status: "open",
+      success_receipts: 0,
+      failure_receipts: 1,
+    });
+  });
 });

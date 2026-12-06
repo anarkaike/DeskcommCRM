@@ -5,6 +5,10 @@ const migration = readFileSync(
   "supabase/migrations/20261205224718_9755_telegram_claim_fenced_followup_stage_move.sql",
   "utf8",
 );
+const migration9756 = readFileSync(
+  "supabase/migrations/20261206012200_9756_telegram_followup_loss_stage_rejection_receipt.sql",
+  "utf8",
+);
 const baseline = readFileSync("supabase/baseline.sql", "utf8");
 const handler = readFileSync("app/api/v1/leads/_handler.ts", "utf8");
 const reactivity = readFileSync("lib/followup/reactivity.ts", "utf8");
@@ -103,5 +107,27 @@ describe("9755 — writer transacional compartilhado de etapa", () => {
     expect(sweep).toBeGreaterThan(0);
     expect(baseline.indexOf(migration.trim())).toBeGreaterThanOrEqual(0);
     expect(baseline.indexOf(migration.trim())).toBeLessThan(sweep);
+  });
+});
+
+describe("9756 — recusa claim-aware da etapa de perda sem motivo", () => {
+  it("mantém a migration forward-only e espelhada antes da varredura anon", () => {
+    expect(migration9756).not.toMatch(/^begin;\s*$/m);
+    expect(migration9756).not.toMatch(/^commit;\s*$/m);
+    expect(migration9756).toContain("notify pgrst, 'reload schema';");
+    const sweep = baseline.indexOf("-- ---- VARREDURA anon: função nova nasce exposta");
+    expect(baseline.indexOf(migration9756.trim())).toBeGreaterThanOrEqual(0);
+    expect(baseline.indexOf(migration9756.trim())).toBeLessThan(sweep);
+  });
+
+  it("grava recusa terminal e replay sem lançar erro retryable", () => {
+    expect(migration9756).toContain("'motivo', 'lost_reason_required'");
+    expect(migration9756).toContain("p_idempotency_key || ':falha'");
+    expect(migration9756).toContain(
+      "jsonb_build_object('status', 'rejected', 'reason', 'lost_reason_required')",
+    );
+    expect(migration9756).not.toContain(
+      "raise exception 'lost_reason_required' using errcode = '23514'",
+    );
   });
 });
