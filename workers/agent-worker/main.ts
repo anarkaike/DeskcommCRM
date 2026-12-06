@@ -149,6 +149,8 @@ export interface JobHandlerContext {
 /** Efeitos que precisam ser liquidados atomicamente com `job_queue.status='done'`. */
 export interface JobHandlerResult {
   completeInSameCommit?: (tx: PoolClient) => Promise<void>;
+  /** O handler já fez requeue claim-fenced em uma transação própria. */
+  queueDisposition?: "requeued";
 }
 export type JobHandler = (
   job: JobRow,
@@ -461,6 +463,13 @@ export async function startWorker(
         return;
       }
       const handlerResult = await withServiceJob(pool, job, () => handler(job, pool, { workerId }));
+      if (handlerResult?.queueDisposition === "requeued") {
+        if (handlerResult.completeInSameCommit) {
+          throw new Error("job handler returned conflicting completion and requeue dispositions");
+        }
+        log.info("job reagendado pelo handler com fencing", { job_id: job.id, kind: job.kind });
+        return;
+      }
       await completeJob(
         pool,
         job.id,
