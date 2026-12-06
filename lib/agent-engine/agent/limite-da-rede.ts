@@ -244,7 +244,9 @@ export function configDoAgenteNaRede<T extends { splitMessages: boolean }>(
 export function tetosDeEnvioDoTurno(
   politica: PoliticaDaRede | null,
   padrao: number,
+  singleOutboundMessage = false,
 ): { maxSendsPerTurn: number; maxTextosPorTurno: number } {
+  if (singleOutboundMessage) return { maxSendsPerTurn: 1, maxTextosPorTurno: 1 };
   if (politica === null) return { maxSendsPerTurn: padrao, maxTextosPorTurno: padrao };
   return { maxSendsPerTurn: 1 + politica.fotosPorTurnoDaIa, maxTextosPorTurno: 1 };
 }

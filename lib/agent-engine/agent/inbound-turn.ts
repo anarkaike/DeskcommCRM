@@ -302,7 +302,7 @@ import { isStatusSendable } from '../../channels/meta/template-binding';
 import { capabilitiesOf } from '@/lib/channels/capabilities';
 import { renderTemplateBody } from '@/lib/channels/meta/render-template';
 import { esperarComoHumano, manterDigitando } from './atraso-humano';
-import { instrucaoDeBolhas, OK_KINDS, sendInBubbles, splitForSend } from './split-message';
+import { instrucaoDeBolhas, instrucaoDeMensagemUnica, OK_KINDS, sendInBubbles, splitForSend } from './split-message';
 import { semConteudoVisivel } from './conteudo-visivel';
 import { formatarParaWhatsApp } from './formato-whatsapp';
 import type { DisclosureMode } from '../guardrails/disclosure/template';
@@ -2224,6 +2224,10 @@ const ERRO_HANDOFF_APOS_VETO_COMERCIAL =
  * no SUFIXO — depois do prefixo cacheável, sem invalidar o cache F2-17).
  */
 export interface AgentTurnInput {
+  /** Limita esta execução a uma mensagem física; destinado ao consumer batch ONE VOICE. */
+  singleOutboundMessage?: boolean;
+  /** Retorna o external_id persistido para liquidar um envio externo idempotente. */
+  returnExternalMessageId?: boolean;
   historicoDoFollowup?: {
     jobId: string;
     registrar: (fase: "gerada" | "parcial", candidata: number) => Promise<void>;
@@ -4564,6 +4568,7 @@ async function executarTurnoDoAgente(
   const { maxSendsPerTurn, maxTextosPorTurno } = tetosDeEnvioDoTurno(
     politicaDoCanal,
     deps.knobs.maxSendsPerTurn ?? DEFAULT_MAX_SENDS_PER_TURN,
+    input.singleOutboundMessage === true,
   );
   // F3-11: estágio que o MODELO confirmou via update_lead_state neste turno (a máquina
   // F2-10 é a única porta). Comparado com a sugestão do classificador no fim → divergência.
@@ -5179,6 +5184,7 @@ async function executarTurnoDoAgente(
               jobId: liveJob().id,
               jobClaim: claimOfJob(liveJob()),
               agentOperation,
+              ...(input.returnExternalMessageId === true ? { returnExternalMessageId: true } : {}),
               seq,
               // Uma mensagem física só: ela é o envio inteiro. Marcar mantém o
               // `send_ledger` coerente no turno em que também houve um
@@ -5711,6 +5717,7 @@ async function executarTurnoDoAgente(
                 jobId: liveJob().id,
                 jobClaim: claimOfJob(liveJob()),
                 agentOperation,
+                ...(input.returnExternalMessageId === true ? { returnExternalMessageId: true } : {}),
                 seq: seqDesteEnvio,
                 envioSeq: envioSeqDoEnvio,
                 conversationId: input.conversationId,
@@ -5939,6 +5946,7 @@ async function executarTurnoDoAgente(
                   jobId: liveJob().id,
                   jobClaim: claimOfJob(liveJob()),
                   agentOperation,
+                  ...(input.returnExternalMessageId === true ? { returnExternalMessageId: true } : {}),
                   seq,
                   envioSeq: seqDoEnvio,
                   conversationId: input.conversationId,
@@ -7582,6 +7590,7 @@ async function executarTurnoDoAgente(
                   jobId: liveJob().id,
                   jobClaim: claimOfJob(liveJob()),
                   agentOperation,
+                  ...(input.returnExternalMessageId === true ? { returnExternalMessageId: true } : {}),
                   seq: SEQ_DA_PASSAGEM_AO_CLIENTE,
                   conversationId: input.conversationId,
                   body: finalBody,
@@ -7627,7 +7636,10 @@ async function executarTurnoDoAgente(
     // Sufixos por-lead (situacionais, voláteis — depois do prefixo cacheável F2-17): corpos de
     // skill casadas (F3-09) + hint do classificador (F3-11) + instrução de split (F4-xx, quando
     // split_messages está on — Onda 4). Vazios são omitidos.
-    const splitHint = instrucaoDeBolhas(agentConfig?.splitMessages ?? false);
+    const splitHint =
+      input.singleOutboundMessage === true
+        ? instrucaoDeMensagemUnica()
+        : instrucaoDeBolhas(agentConfig?.splitMessages ?? false);
     // Spec 15: o `case_id` real do caso 'awaiting_lead' desta conversa, se houver — sem
     // isso o modelo nunca consegue chamar provide_case_update quando o lead simplesmente
     // responde (o caminho comum; case_reply_turn só cobre a AÇÃO do humano). Sufixo
@@ -8288,6 +8300,7 @@ async function executarTurnoDoAgente(
                   jobId: liveJob().id,
                   jobClaim: claimOfJob(liveJob()),
                   agentOperation,
+                  ...(input.returnExternalMessageId === true ? { returnExternalMessageId: true } : {}),
                   seq,
                   // Uma mensagem física só: ela é o envio inteiro (ver o irmão
                   // acima, no envio de template) — #4370, migration 9407.

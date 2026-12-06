@@ -145,6 +145,8 @@ describe("o turno da IA numa rede com limite próprio", () => {
   it("os tetos: um texto e até 2 fotos (3 no total); fora da rede, o padrão para os dois", () => {
     expect(tetosDeEnvioDoTurno(politica, 5)).toEqual({ maxSendsPerTurn: 3, maxTextosPorTurno: 1 });
     expect(tetosDeEnvioDoTurno(null, 5)).toEqual({ maxSendsPerTurn: 5, maxTextosPorTurno: 5 });
+    expect(tetosDeEnvioDoTurno(politica, 5, true)).toEqual({ maxSendsPerTurn: 1, maxTextosPorTurno: 1 });
+    expect(tetosDeEnvioDoTurno(null, 5, true)).toEqual({ maxSendsPerTurn: 1, maxTextosPorTurno: 1 });
   });
 });
 

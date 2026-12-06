@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 
 import { readFileSync } from "node:fs";
 
-import { instrucaoDeBolhas, splitIntoBubbles } from "@/lib/agent-engine/agent/split-message";
+import { instrucaoDeBolhas, instrucaoDeMensagemUnica, splitForSend, splitIntoBubbles } from "@/lib/agent-engine/agent/split-message";
 
 describe("splitIntoBubbles", () => {
   it("texto curto vira uma bolha só (trim)", () => {
@@ -193,9 +193,23 @@ describe("instrucaoDeBolhas", () => {
     ]);
   });
 
+  it("limite de uma mensagem junta os parágrafos sem perder conteúdo", () => {
+    const resposta = "Primeira ideia.\n\nSegunda ideia longa.";
+    expect(splitForSend(resposta, true, 600, 1)).toEqual([resposta]);
+  });
+
   it("o turno usa esta instrução, e não um texto próprio", () => {
     const turno = readFileSync("lib/agent-engine/agent/inbound-turn.ts", "utf8");
-    expect(turno).toMatch(/instrucaoDeBolhas\(agentConfig\?\.splitMessages/);
+    expect(turno).toMatch(/input\.singleOutboundMessage === true\s*\? instrucaoDeMensagemUnica\(\)/);
+    expect(turno).toMatch(/Math\.max\(1, maxSendsPerTurn - seq\)/);
     expect(turno).not.toMatch(/Prefira várias mensagens curtas/);
+  });
+});
+
+describe("instrucaoDeMensagemUnica", () => {
+  it("consolida orientações e proíbe envio adicional neste turno", () => {
+    expect(instrucaoDeMensagemUnica()).toMatch(/no máximo uma mensagem física/);
+    expect(instrucaoDeMensagemUnica()).toMatch(/todas as orientações recebidas/);
+    expect(instrucaoDeMensagemUnica()).toMatch(/Não faça envio adicional/);
   });
 });

@@ -253,6 +253,11 @@ export function instrucaoDeBolhas(ligado: boolean): string {
     : "";
 }
 
+/** Orientação usada quando uma decisão composta só pode produzir uma mensagem física. */
+export function instrucaoDeMensagemUnica(): string {
+  return "Emita no máximo uma mensagem física neste turno. Consolide a resposta e todas as orientações recebidas no texto dessa única mensagem; se não puder responder com segurança em uma só, encerre sem enviar. Não faça envio adicional.";
+}
+
 /**
  * A decisão de fatiamento do `sendInBubbles`, exposta separadamente (issue #654).
  *
