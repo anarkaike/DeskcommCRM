@@ -7,7 +7,7 @@ import {
 const selected = ["enrollment-a", "enrollment-b"];
 
 describe("planejarRespostaBatchTelegram", () => {
-  it("prepara uma única resposta com todos os textos e orientações em ordem estável", () => {
+  it("pede esclarecimento quando ações fixas e orientações IA exigem modos diferentes", () => {
     const actions: TelegramBatchResponseAction[] = [
       {
         enrollment_id: "enrollment-b",
@@ -31,12 +31,10 @@ describe("planejarRespostaBatchTelegram", () => {
     });
 
     expect(plan).toEqual({
-      kind: "single_response",
+      kind: "needs_clarification",
       enrollment_ids: selected,
-      prompt_hints: [
-        "Follow-up “Orçamento”: preserve este conteúdo configurado na resposta única, sem omiti-lo: O orçamento vence na sexta-feira.",
-        "Follow-up “Prazo”: incorpore esta orientação à resposta única: Explique o prazo informado no histórico.",
-      ],
+      candidate_labels: ["Orçamento", "Prazo"],
+      reasons: ["fixed_text_and_ai_guidance_require_different_delivery_modes"],
       source_actions: [
         {
           enrollment_id: "enrollment-a",
@@ -53,6 +51,50 @@ describe("planejarRespostaBatchTelegram", () => {
           content: "Explique o prazo informado no histórico.",
         },
       ],
+    });
+  });
+
+  it("agrega textos fixos preservando cada conteúdo exatamente", () => {
+    const texts = [" Confirme o pedido. ", "Prazo: sexta-feira.\nObrigado!"];
+    const plan = planejarRespostaBatchTelegram({
+      selected_enrollment_ids: selected,
+      actions: texts.map((text, index) => ({
+        enrollment_id: selected[index]!,
+        step_index: 1,
+        label: `Etapa ${index + 1}`,
+        kind: "fixed_text" as const,
+        text,
+      })),
+    });
+
+    expect(plan).toMatchObject({
+      kind: "single_response",
+      enrollment_ids: selected,
+      response: { kind: "fixed_text", text: `${texts[0]}\n\n${texts[1]}` },
+    });
+  });
+
+  it("agrega orientações apenas quando todas as saídas são para IA", () => {
+    const plan = planejarRespostaBatchTelegram({
+      selected_enrollment_ids: selected,
+      actions: selected.map((enrollment_id, index) => ({
+        enrollment_id,
+        step_index: index,
+        label: `Etapa ${index + 1}`,
+        kind: "ai_guidance" as const,
+        instruction: `Orientação ${index + 1}`,
+      })),
+    });
+
+    expect(plan).toMatchObject({
+      kind: "single_response",
+      response: {
+        kind: "ai_guidance",
+        prompt_hints: [
+          "Follow-up “Etapa 1”: incorpore esta orientação à resposta única: Orientação 1",
+          "Follow-up “Etapa 2”: incorpore esta orientação à resposta única: Orientação 2",
+        ],
+      },
     });
   });
 
@@ -210,7 +252,10 @@ describe("planejarRespostaBatchTelegram", () => {
       ],
     });
 
-    expect(plan.kind).toBe("single_response");
+    expect(plan).toMatchObject({
+      kind: "single_response",
+      response: { kind: "fixed_text", text: "Recebi sua confirmação." },
+    });
     expect(plan.source_actions).toEqual([
       {
         enrollment_id: selected[0],

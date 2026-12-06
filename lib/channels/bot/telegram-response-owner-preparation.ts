@@ -113,6 +113,7 @@ export async function prepararOwnerDaEntradaTelegram(
     },
     followups,
     followup_reply: followupReply,
+    followup_clock: clock,
   });
 }
 

@@ -12,6 +12,7 @@ import {
 import {
   comporOwnerDaEntradaTelegram,
   prepararPassosFollowupDaEntradaTelegram,
+  prepararSequenciasFollowupDaEntradaTelegram,
 } from "@/lib/channels/bot/telegram-response-owner";
 import { makeDb } from "@/tests/helpers/stages-db-double";
 
@@ -63,16 +64,64 @@ function batch(
     status: "waiting_reply",
     started_at: new Date(Date.parse("2026-12-05T12:00:00.000Z") + index * 1000).toISOString(),
     current_node_id: "node-1",
+    updated_at: "2026-12-05T12:00:00.000Z",
+    pointer_id: "pointer-1",
+    version_id: "version-1",
+    conversation_id: IDS.conversation,
+    next_eval_at: null,
+    claimed_until: null,
+    attempts: 0,
+    max_attempts: 3,
+    last_error: null,
+    steps_taken: 0,
+    outcome: null,
+    cancel_reason: null,
+    completed_at: null,
+  }));
+  const nodes = enrollments.map(() => ({
+    id: "node-1",
+    type: "match_reply",
+    label: "Resposta",
+    position: { x: 0, y: 0 },
+    config: {
+      branches: [{ id: "yes", label: "Sim", pattern: "sim", op: "eq" }],
+      grace_timeout_ms: 900_000,
+    },
   }));
   return {
     allowed_contact_ids: [IDS.contact, IDS.twin],
     enrollments: enrollments as never,
     non_match_reply_enrollment_ids: [],
-    candidates: enrollments.map((enrollment) => ({
+    candidates: enrollments.map((enrollment, index) => ({
       enrollment,
-      node: { id: "node-1", type: "match_reply" },
-      edges: [],
-      lead: {},
+      node: nodes[index],
+      nodes: [
+        nodes[index],
+        {
+          id: "action-1",
+          type: "action",
+          label: "Mensagem",
+          position: { x: 0, y: 0 },
+          config: { mode: "text", body: "Recebi sua resposta." },
+        },
+      ],
+      edges: [
+        {
+          id: "reply-action",
+          source: "node-1",
+          target: "action-1",
+          condition: { type: "branch", branch_id: "yes" },
+          priority: 0,
+        },
+      ],
+      lead: {
+        lead_stage: "new",
+        tags: [],
+        steps_taken: 0,
+        last_outcome: null,
+        custom_fields: {},
+      },
+      events: [],
     })) as never,
     inbound,
     evaluations: rows.map(({ id, contactId, evaluation }) => ({
@@ -170,6 +219,19 @@ function avaliacaoTurn(id: string) {
   };
 }
 
+function definirProximoNo(
+  followups: MatchReplyTelegramEvaluatedBatch,
+  node: Record<string, unknown>,
+) {
+  for (const candidate of followups.candidates as unknown as Array<{
+    nodes: unknown[];
+    edges: Array<{ target: string }>;
+  }>) {
+    candidate.nodes[1] = node;
+    candidate.edges[0]!.target = String(node.id);
+  }
+}
+
 describe("comporOwnerDaEntradaTelegram", () => {
   it("mantém todos os match_reply elegíveis quando a política pede todos", () => {
     const followups = batch([
@@ -197,19 +259,16 @@ describe("comporOwnerDaEntradaTelegram", () => {
     ]);
     const candidates = followups.candidates as unknown as Array<{
       enrollment: { revision?: number; steps_taken: number };
-      node: unknown;
+      node: { config: Record<string, unknown> };
       events: Array<Record<string, unknown>>;
     }>;
     for (const [index, candidate] of candidates.entries()) {
       candidate.enrollment.revision = index + 3;
       candidate.enrollment.steps_taken = index + 1;
-      candidate.node = {
-        id: "node-1",
-        type: "match_reply",
-        config: {
-          save_to: { kind: "lead_custom", key: "resposta_{{volta}}" },
-          if_exists: "overwrite",
-        },
+      candidate.node.config = {
+        ...candidate.node.config,
+        save_to: { kind: "lead_custom", key: "resposta_{{volta}}" },
+        if_exists: "overwrite",
       };
       candidate.events = [
         {
@@ -259,16 +318,16 @@ describe("comporOwnerDaEntradaTelegram", () => {
       { id: "enrollment-b", contactId: IDS.twin, evaluation: avaliacaoTurn("b") },
     ]);
     for (const candidate of followups.candidates as unknown as Array<{
-      node: unknown;
+      node: { config: Record<string, unknown> };
       enrollment: { revision: number; steps_taken: number };
       events: Array<Record<string, unknown>>;
     }>) {
       candidate.enrollment.revision = 1;
       candidate.enrollment.steps_taken = 0;
-      candidate.node = {
-        id: "node-1",
-        type: "match_reply",
-        config: { save_to: { kind: "contact_name" }, if_exists: "overwrite" },
+      candidate.node.config = {
+        ...candidate.node.config,
+        save_to: { kind: "contact_name" },
+        if_exists: "overwrite",
       };
       candidate.events = [];
     }
@@ -277,7 +336,6 @@ describe("comporOwnerDaEntradaTelegram", () => {
     );
     const command = prepararComandoMatchReplyBatch({
       plan,
-      updated_at: "2026-12-05T13:00:00.000Z",
       resolution: "all_explicit",
       decision_context: {
         version: "1",
@@ -296,14 +354,53 @@ describe("comporOwnerDaEntradaTelegram", () => {
       p_steps: [
         {
           enrollment_id: "enrollment-a",
-          step: {
-            event_type: "inbound_woke",
-            payload: { inbound_message_id: IDS.message },
-          },
+          revision: 1,
+          steps: [
+            {
+              patch: { current_node_id: "action-1", status: "active", steps_taken: 1 },
+              step: {
+                node_id: "node-1",
+                idempotency_key: "node-1:0",
+                event_type: "node_advanced",
+                payload: { next_node_id: "action-1" },
+              },
+              saved_reply: { save_to: { kind: "contact_name" }, value: "Sim" },
+            },
+            {
+              patch: { current_node_id: "action-1", status: "active", steps_taken: 2 },
+              step: {
+                node_id: "action-1",
+                idempotency_key: "action-1:1",
+                event_type: "turn_enqueued",
+                payload: { purpose: "send_message", wake_status: "active" },
+              },
+            },
+          ],
         },
         {
           enrollment_id: "enrollment-b",
-          saved_reply: { save_to: { kind: "contact_name" }, value: "Sim" },
+          revision: 1,
+          steps: [
+            {
+              patch: { current_node_id: "action-1", status: "active", steps_taken: 1 },
+              step: {
+                node_id: "node-1",
+                idempotency_key: "node-1:0",
+                event_type: "node_advanced",
+                payload: { next_node_id: "action-1" },
+              },
+              saved_reply: { save_to: { kind: "contact_name" }, value: "Sim" },
+            },
+            {
+              patch: { current_node_id: "action-1", status: "active", steps_taken: 2 },
+              step: {
+                node_id: "action-1",
+                idempotency_key: "action-1:1",
+                event_type: "turn_enqueued",
+                payload: { purpose: "send_message", wake_status: "active" },
+              },
+            },
+          ],
         },
       ],
       p_intent: {
@@ -313,6 +410,27 @@ describe("comporOwnerDaEntradaTelegram", () => {
           response_policy: "all_recognized",
           response_resolution: "all_explicit",
           policy_version: 3,
+          followup_batch_response: {
+            kind: "single_response",
+            enrollment_ids: ["enrollment-a", "enrollment-b"],
+            response: { kind: "fixed_text", text: "Recebi sua resposta.\n\nRecebi sua resposta." },
+            source_actions: [
+              {
+                enrollment_id: "enrollment-a",
+                step_index: 1,
+                label: "Mensagem",
+                kind: "fixed_text",
+                content: "Recebi sua resposta.",
+              },
+              {
+                enrollment_id: "enrollment-b",
+                step_index: 1,
+                label: "Mensagem",
+                kind: "fixed_text",
+                content: "Recebi sua resposta.",
+              },
+            ],
+          },
         },
       },
       p_decision_context: {
@@ -321,7 +439,10 @@ describe("comporOwnerDaEntradaTelegram", () => {
         human_gate: "owns",
       },
     });
-    expect(command.p_steps[0]?.step).toHaveProperty("payload.applied_patch");
+    expect(plan.followup_continuations[0]?.steps.map((step) => step.node.type)).toEqual([
+      "match_reply",
+      "action",
+    ]);
   });
 
   it("recusa resolução incompatível e não serializa owners diferentes de follow-up", () => {
@@ -334,7 +455,6 @@ describe("comporOwnerDaEntradaTelegram", () => {
     );
     const args = {
       plan,
-      updated_at: "2026-12-05T13:00:00.000Z",
       resolution: "subset_explicit" as const,
       decision_context: {
         version: "1" as const,
@@ -362,6 +482,38 @@ describe("comporOwnerDaEntradaTelegram", () => {
     ).toThrow("telegram_match_reply_batch_owner_required");
   });
 
+  it("recusa serializar M1 quando a sequência exige esclarecimento", () => {
+    const followups = batch([
+      { id: "enrollment-a", contactId: IDS.contact, evaluation: avaliacaoTurn("a") },
+    ]);
+    definirProximoNo(followups, {
+      id: "action-1",
+      type: "action",
+      label: "Enviar modelo",
+      position: { x: 0, y: 0 },
+      config: { mode: "template", template_id: "template-id" },
+    });
+    const plan = comporOwnerDaEntradaTelegram(entrada({ followups }));
+
+    expect(plan.followup_batch_response?.kind).toBe("needs_clarification");
+    expect(() => prepararSequenciasFollowupDaEntradaTelegram(plan)).toThrow(
+      "telegram_response_owner_followup_batch_needs_clarification",
+    );
+    expect(() =>
+      prepararComandoMatchReplyBatch({
+        plan,
+        resolution: "all_explicit",
+        decision_context: {
+          version: "1",
+          match_reply: "turn",
+          menu_gate: "not_handled",
+          human_gate: "not_pending",
+          response_eligible: "yes",
+        },
+      }),
+    ).toThrow("telegram_response_owner_followup_batch_needs_clarification");
+  });
+
   it("pede esclarecimento sem avançar quando a política padrão encontra várias candidatas", () => {
     const followups = batch([
       { id: "enrollment-a", contactId: IDS.contact, evaluation: avaliacaoTurn("a") },
@@ -372,6 +524,8 @@ describe("comporOwnerDaEntradaTelegram", () => {
       kind: "followup_clarification",
       candidate_enrollment_ids: ["enrollment-a", "enrollment-b"],
     });
+    expect(plan.followup_continuations).toEqual([]);
+    expect(plan.followup_batch_response).toBeNull();
     expect(prepararPassosFollowupDaEntradaTelegram(plan, "2026-12-05T13:00:00.000Z")).toEqual([]);
   });
 
@@ -471,7 +625,6 @@ describe("comporOwnerDaEntradaTelegram", () => {
     ]);
     for (const [index, candidate] of followups.candidates.entries()) {
       Object.assign(candidate.enrollment, { revision: index + 1, steps_taken: 0 });
-      Object.assign(candidate.node, { config: {} });
       Object.assign(candidate, { events: [] });
     }
     const plan = comporOwnerDaEntradaTelegram(
@@ -489,6 +642,113 @@ describe("comporOwnerDaEntradaTelegram", () => {
     ]);
     const plan = comporOwnerDaEntradaTelegram(entrada({ followups }));
     expect(plan.owner).toEqual({ kind: "followup_batch", enrollment_ids: ["enrollment-a"] });
+    expect(plan.followup_continuations).toHaveLength(1);
+    expect(plan.followup_continuations[0]?.action).toMatchObject({
+      enrollment_id: "enrollment-a",
+      kind: "fixed_text",
+      text: "Recebi sua resposta.",
+    });
+    expect(plan.followup_batch_response).toMatchObject({
+      kind: "single_response",
+      enrollment_ids: ["enrollment-a"],
+      response: { kind: "fixed_text", text: "Recebi sua resposta." },
+      source_actions: [{ kind: "fixed_text", content: "Recebi sua resposta." }],
+    });
+  });
+
+  it("inclui orientação de IA no plano de resposta a partir do grafo selecionado", () => {
+    const followups = batch([
+      { id: "enrollment-a", contactId: IDS.contact, evaluation: avaliacaoTurn("a") },
+    ]);
+    definirProximoNo(followups, {
+      id: "action-1",
+      type: "action",
+      label: "Responder com contexto",
+      position: { x: 0, y: 0 },
+      config: { mode: "ai_message", prompt_hint: "Agradeça e confirme o recebimento." },
+    });
+
+    const plan = comporOwnerDaEntradaTelegram(entrada({ followups }));
+    expect(plan.followup_continuations[0]?.action).toMatchObject({
+      kind: "ai_guidance",
+      instruction: "Agradeça e confirme o recebimento.",
+    });
+    expect(plan.followup_batch_response).toMatchObject({
+      kind: "single_response",
+      response: {
+        kind: "ai_guidance",
+        prompt_hints: [expect.stringContaining("Agradeça e confirme o recebimento.")],
+      },
+    });
+  });
+
+  it.each([
+    [
+      "espera",
+      {
+        id: "wait-1",
+        type: "wait",
+        label: "Aguardar",
+        position: { x: 0, y: 0 },
+        config: { mode: "fixed", duration_ms: 300_000 },
+      },
+    ],
+    [
+      "fim",
+      {
+        id: "end-1",
+        type: "end",
+        label: "Fim",
+        position: { x: 0, y: 0 },
+        config: { outcome: "exhausted" },
+      },
+    ],
+  ])("planeja sem outbound quando a continuação termina em %s", (_label, node) => {
+    const followups = batch([
+      { id: "enrollment-a", contactId: IDS.contact, evaluation: avaliacaoTurn("a") },
+    ]);
+    definirProximoNo(followups, node as Record<string, unknown>);
+
+    const plan = comporOwnerDaEntradaTelegram(entrada({ followups }));
+    expect(plan.followup_continuations[0]?.action.kind).toBe("no_outbound");
+    expect(plan.followup_batch_response).toMatchObject({
+      kind: "no_outbound",
+      enrollment_ids: ["enrollment-a"],
+    });
+  });
+
+  it("marca ação incompatível para esclarecimento sem reduzir o lote selecionado", () => {
+    const followups = batch([
+      { id: "enrollment-a", contactId: IDS.contact, evaluation: avaliacaoTurn("a") },
+      { id: "enrollment-b", contactId: IDS.twin, evaluation: avaliacaoTurn("b") },
+    ]);
+    definirProximoNo(followups, {
+      id: "action-1",
+      type: "action",
+      label: "Enviar modelo",
+      position: { x: 0, y: 0 },
+      config: { mode: "template", template_id: "template-id" },
+    });
+
+    const plan = comporOwnerDaEntradaTelegram(
+      entrada({ followups, followup_reply: { policy: "all_recognized", version: 3 } }),
+    );
+    expect(plan.followup_continuations).toHaveLength(2);
+    expect(plan.followup_batch_response).toMatchObject({
+      kind: "needs_clarification",
+      enrollment_ids: ["enrollment-a", "enrollment-b"],
+    });
+  });
+
+  it("falha fechado se faltar o candidate de uma enrollment selecionada", () => {
+    const followups = batch([
+      { id: "enrollment-a", contactId: IDS.contact, evaluation: avaliacaoTurn("a") },
+    ]);
+    followups.candidates = [];
+
+    expect(() => comporOwnerDaEntradaTelegram(entrada({ followups }))).toThrow(
+      "telegram_response_owner_candidate_classification_incomplete",
+    );
   });
 
   it("falha fechado se faltar revision para o CAS futuro", () => {

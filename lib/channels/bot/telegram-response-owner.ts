@@ -13,6 +13,14 @@ import { lerPassoPreparadoDoMenu, type PreparacaoDoMenu } from "@/lib/atendiment
 import type { PassoDoMenu } from "@/lib/atendimento/menu/decisao";
 import type { MatchReplyTelegramEvaluatedBatch } from "@/lib/followup/telegram-match-reply-loader";
 import {
+  avaliarContinuacaoFollowupTelegram,
+  type TelegramFollowupContinuationEvaluation,
+} from "@/lib/followup/telegram-followup-continuation";
+import {
+  planejarRespostaBatchTelegram,
+  type TelegramBatchResponsePlan,
+} from "@/lib/followup/telegram-batch-response-plan";
+import {
   DEFAULT_TELEGRAM_FOLLOWUP_RESPONSE_POLICY,
   type VersionedTelegramFollowupResponsePolicy,
 } from "@/lib/followup/telegram-response-policy";
@@ -62,6 +70,10 @@ export interface TelegramResponseOwnerPlan {
   followup_reply: VersionedTelegramFollowupResponsePolicy;
   /** Snapshot separado e congelado para o aplicador fenced em lote. */
   followups: MatchReplyTelegramEvaluatedBatch;
+  /** Só preenchido quando o owner seleciona um `followup_batch`. */
+  followup_continuations: TelegramFollowupContinuationEvaluation[];
+  /** Plano de resposta calculado exatamente sobre as continuações selecionadas. */
+  followup_batch_response: TelegramBatchResponsePlan | null;
 }
 
 export interface TelegramPreparedFollowupStep {
@@ -70,6 +82,18 @@ export interface TelegramPreparedFollowupStep {
   contact_id: string;
   revision: number;
   materialization: MaterializacaoDoFollowup;
+}
+
+export interface TelegramPreparedFollowupSequenceStep {
+  patch: MaterializacaoDoFollowup["patch"];
+  step: MaterializacaoDoFollowup["step"];
+  saved_reply?: NonNullable<MaterializacaoDoFollowup["savedReply"]>;
+}
+
+export interface TelegramPreparedFollowupSequence {
+  enrollment_id: string;
+  revision: number;
+  steps: TelegramPreparedFollowupSequenceStep[];
 }
 
 export interface TelegramPreparedClarificationCandidate {
@@ -95,6 +119,8 @@ export interface TelegramResponseOwnerInput {
   followups: MatchReplyTelegramEvaluatedBatch;
   /** Preferência lida para a mesma organização, antes da composição read-only. */
   followup_reply?: VersionedTelegramFollowupResponsePolicy;
+  /** Um único instante estável compartilhado com a avaliação do inbound. */
+  followup_clock?: () => Date;
 }
 
 function validarEscopo(input: TelegramResponseOwnerInput): void {
@@ -339,11 +365,87 @@ export function comporOwnerDaEntradaTelegram(
     }
   }
 
+  const followupContinuations: TelegramFollowupContinuationEvaluation[] = [];
+  let followupBatchResponse: TelegramBatchResponsePlan | null = null;
+  if (owner.kind === "followup_batch") {
+    const candidateById = new Map(
+      input.followups.candidates.map((candidate) => [candidate.enrollment.id, candidate]),
+    );
+    if (candidateById.size !== input.followups.candidates.length) {
+      throw new Error("telegram_response_owner_continuation_candidate_duplicate");
+    }
+    const selectedCandidates = owner.enrollment_ids.map((id) => {
+      const candidate = candidateById.get(id);
+      if (!candidate) {
+        throw new Error("telegram_response_owner_continuation_candidate_missing");
+      }
+      return candidate;
+    });
+    const evaluationById = new Map(
+      input.followups.evaluations.map((item) => [item.enrollment_id, item]),
+    );
+    if (evaluationById.size !== input.followups.evaluations.length) {
+      throw new Error("telegram_response_owner_continuation_evaluation_duplicate");
+    }
+    const deterministicTime = Date.parse(input.followups.inbound.sent_at);
+    if (!Number.isFinite(deterministicTime)) {
+      throw new Error("telegram_response_owner_continuation_clock_invalid");
+    }
+    const clock = input.followup_clock ?? (() => new Date(deterministicTime));
+    const evaluationTime = clock();
+    if (!Number.isFinite(evaluationTime.getTime())) {
+      throw new Error("telegram_response_owner_continuation_clock_invalid");
+    }
+    const stableClock = () => new Date(evaluationTime.getTime());
+    for (const candidate of selectedCandidates) {
+      const id = candidate.enrollment.id;
+      const inboundEvaluation = evaluationById.get(id);
+      if (
+        !inboundEvaluation ||
+        inboundEvaluation.contact_id !== candidate.enrollment.contact_id ||
+        !inboundEvaluation.evaluation.eligible ||
+        inboundEvaluation.evaluation.message_id !== input.scope.message_id ||
+        inboundEvaluation.evaluation.sent_at !== input.followups.inbound.sent_at ||
+        inboundEvaluation.evaluation.match_reply !== "turn" ||
+        inboundEvaluation.evaluation.result.kind !== "advance"
+      ) {
+        throw new Error("telegram_response_owner_continuation_identity_invalid");
+      }
+      const evaluation = avaliarContinuacaoFollowupTelegram({
+        candidate,
+        allowed_contact_ids: input.followups.allowed_contact_ids,
+        inbound: input.followups.inbound,
+        clock: stableClock,
+      });
+      if (
+        !evaluation.eligible ||
+        evaluation.inbound_message_id !== input.scope.message_id ||
+        evaluation.action.enrollment_id !== id
+      ) {
+        throw new Error("telegram_response_owner_continuation_snapshot_invalid");
+      }
+      followupContinuations.push(evaluation);
+    }
+    const responsePlan = planejarRespostaBatchTelegram({
+      selected_enrollment_ids: owner.enrollment_ids,
+      actions: followupContinuations.map((evaluation) => evaluation.action),
+    });
+    if (
+      responsePlan.enrollment_ids.length !== owner.enrollment_ids.length ||
+      responsePlan.enrollment_ids.some((id, index) => id !== owner.enrollment_ids[index])
+    ) {
+      throw new Error("telegram_response_owner_continuation_coverage_invalid");
+    }
+    followupBatchResponse = responsePlan;
+  }
+
   const snapshot = {
     scope: input.scope,
     owner,
     followup_reply: followupReply,
     followups: input.followups,
+    followup_continuations: followupContinuations,
+    followup_batch_response: followupBatchResponse,
   } as TelegramResponseOwnerPlan;
   const plan = clonarEcongelarProfundamente(snapshot);
   snapshotsPrivadosDosPlanos.set(plan, clonarEcongelarProfundamente(snapshot));
@@ -450,6 +552,96 @@ export function prepararPassosFollowupDaEntradaTelegram(
         events: candidate.events,
       }),
     };
+  });
+}
+
+/**
+ * Prepara a sequência canônica completa de cada enrollment selecionada.
+ * Não materializa M1 quando o lote ainda precisa de esclarecimento: o M1 só
+ * pode ser persistido junto com uma resposta única já representável.
+ */
+export function prepararSequenciasFollowupDaEntradaTelegram(
+  plan: TelegramResponseOwnerPlan,
+): TelegramPreparedFollowupSequence[] {
+  const trustedPlan = snapshotsPrivadosDosPlanos.get(plan);
+  if (!trustedPlan) throw new Error("telegram_response_owner_plan_not_composed");
+  if (trustedPlan.owner.kind !== "followup_batch") {
+    throw new Error("telegram_response_owner_followup_batch_required");
+  }
+  const responsePlan = trustedPlan.followup_batch_response;
+  if (!responsePlan || responsePlan.kind === "needs_clarification") {
+    throw new Error("telegram_response_owner_followup_batch_needs_clarification");
+  }
+
+  const enrollmentIds = trustedPlan.owner.enrollment_ids;
+  if (
+    enrollmentIds.length === 0 ||
+    new Set(enrollmentIds).size !== enrollmentIds.length ||
+    responsePlan.enrollment_ids.length !== enrollmentIds.length ||
+    responsePlan.enrollment_ids.some((id, index) => id !== enrollmentIds[index])
+  ) {
+    throw new Error("telegram_response_owner_followup_sequence_coverage_invalid");
+  }
+
+  const continuations = new Map(
+    trustedPlan.followup_continuations.map((evaluation) => [
+      evaluation.action.enrollment_id,
+      evaluation,
+    ]),
+  );
+  const candidates = new Map(
+    trustedPlan.followups.candidates.map((candidate) => [candidate.enrollment.id, candidate]),
+  );
+  if (
+    continuations.size !== trustedPlan.followup_continuations.length ||
+    candidates.size !== trustedPlan.followups.candidates.length ||
+    continuations.size !== enrollmentIds.length
+  ) {
+    throw new Error("telegram_response_owner_followup_sequence_duplicate_or_incomplete");
+  }
+
+  return enrollmentIds.map((enrollmentId) => {
+    const evaluation = continuations.get(enrollmentId);
+    const candidate = candidates.get(enrollmentId);
+    const revision = candidate?.enrollment.revision;
+    if (
+      !evaluation ||
+      !candidate ||
+      !evaluation.eligible ||
+      evaluation.action.kind === "incompatible" ||
+      !Number.isSafeInteger(revision) ||
+      (revision ?? -1) < 0 ||
+      evaluation.steps.length === 0 ||
+      evaluation.steps[0]?.node.type !== "match_reply" ||
+      evaluation.steps[0].node.id !== candidate.node.id ||
+      evaluation.steps[0].node.id !== candidate.enrollment.current_node_id
+    ) {
+      throw new Error("telegram_response_owner_followup_sequence_invalid");
+    }
+
+    const seenStepIds = new Set<string>();
+    const steps = evaluation.steps.map((continuationStep) => {
+      const materialization = continuationStep.materialization;
+      const stepId = materialization?.step.idempotency_key;
+      if (
+        !materialization ||
+        materialization.step.node_id !== continuationStep.node.id ||
+        !stepId ||
+        seenStepIds.has(stepId)
+      ) {
+        throw new Error("telegram_response_owner_followup_sequence_step_invalid");
+      }
+      seenStepIds.add(stepId);
+      return {
+        patch: structuredClone(materialization.patch),
+        step: structuredClone(materialization.step),
+        ...(materialization.savedReply
+          ? { saved_reply: structuredClone(materialization.savedReply) }
+          : {}),
+      };
+    });
+
+    return { enrollment_id: enrollmentId, revision: revision!, steps };
   });
 }
 

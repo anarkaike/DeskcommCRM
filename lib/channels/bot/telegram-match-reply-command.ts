@@ -1,9 +1,11 @@
 import {
   prepararCandidatosClarificacaoDaEntradaTelegram,
-  prepararPassosFollowupDaEntradaTelegram,
+  prepararSequenciasFollowupDaEntradaTelegram,
+  type TelegramPreparedFollowupSequence,
   type TelegramResponseOwnerPlan,
 } from "./telegram-response-owner";
 import { formatarPerguntaClarificacaoTelegram } from "@/lib/followup/telegram-clarification-resolution";
+import type { TelegramBatchResponsePlan } from "@/lib/followup/telegram-batch-response-plan";
 
 export interface TelegramClarificationDecisionContext {
   version: "1";
@@ -48,7 +50,7 @@ export interface TelegramMatchReplyBatchRpcCommand {
   p_message_id: string;
   p_contact_id: string;
   p_conversation_id: string;
-  p_steps: Array<Record<string, unknown>>;
+  p_steps: TelegramPreparedFollowupSequence[];
   p_decision_context: TelegramMatchReplyDecisionContext;
   p_intent: {
     kind: "followup_turn";
@@ -59,6 +61,7 @@ export interface TelegramMatchReplyBatchRpcCommand {
       response_policy: TelegramResponseOwnerPlan["followup_reply"]["policy"];
       response_resolution: TelegramMatchReplyResolution;
       policy_version: number;
+      followup_batch_response: TelegramBatchResponsePlan;
     };
   };
 }
@@ -71,13 +74,16 @@ export interface TelegramMatchReplyBatchRpcCommand {
  */
 export function prepararComandoMatchReplyBatch(input: {
   plan: TelegramResponseOwnerPlan;
-  updated_at: string;
   resolution: TelegramMatchReplyResolution;
   decision_context: TelegramMatchReplyDecisionContext;
 }): TelegramMatchReplyBatchRpcCommand {
   const { plan } = input;
   if (plan.owner.kind !== "followup_batch") {
     throw new Error("telegram_match_reply_batch_owner_required");
+  }
+  const batchResponse = plan.followup_batch_response;
+  if (!batchResponse || batchResponse.kind === "needs_clarification") {
+    throw new Error("telegram_response_owner_followup_batch_needs_clarification");
   }
   if (
     (input.resolution === "subset_explicit" &&
@@ -88,13 +94,13 @@ export function prepararComandoMatchReplyBatch(input: {
     throw new Error("telegram_match_reply_batch_resolution_policy_mismatch");
   }
 
-  const steps = prepararPassosFollowupDaEntradaTelegram(plan, input.updated_at);
+  const steps = prepararSequenciasFollowupDaEntradaTelegram(plan);
   if (steps.length === 0 || steps.length !== plan.owner.enrollment_ids.length) {
     throw new Error("telegram_match_reply_batch_steps_incomplete");
   }
   const enrollmentIds = steps.map((item) => item.enrollment_id);
   if (
-    enrollmentIds.some((id, index) => id !== [...plan.owner.enrollment_ids].sort()[index]) ||
+    enrollmentIds.some((id, index) => id !== plan.owner.enrollment_ids[index]) ||
     new Set(enrollmentIds).size !== enrollmentIds.length
   ) {
     throw new Error("telegram_match_reply_batch_steps_mismatch");
@@ -109,20 +115,7 @@ export function prepararComandoMatchReplyBatch(input: {
     p_message_id: plan.scope.message_id,
     p_contact_id: plan.scope.contact_id,
     p_conversation_id: plan.scope.conversation_id,
-    p_steps: steps.map(({ enrollment_id, revision, materialization }) => ({
-      enrollment_id,
-      revision,
-      patch: materialization.patch,
-      step: {
-        node_id: materialization.step.node_id,
-        event_type: "inbound_woke",
-        payload: {
-          inbound_message_id: plan.scope.message_id,
-          applied_patch: materialization.patch,
-        },
-      },
-      ...(materialization.savedReply ? { saved_reply: materialization.savedReply } : {}),
-    })),
+    p_steps: steps,
     p_decision_context: input.decision_context,
     p_intent: {
       kind: "followup_turn",
@@ -133,6 +126,7 @@ export function prepararComandoMatchReplyBatch(input: {
         response_policy: plan.followup_reply.policy,
         response_resolution: input.resolution,
         policy_version: plan.followup_reply.version,
+        followup_batch_response: batchResponse,
       },
     },
   };

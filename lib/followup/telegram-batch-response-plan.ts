@@ -41,8 +41,7 @@ export type TelegramBatchResponsePlan =
   | {
       kind: "single_response";
       enrollment_ids: string[];
-      /** Strings prontos para `buildFlowStepOpeningMessage(..., promptHint[])`. */
-      prompt_hints: string[];
+      response: TelegramBatchSingleResponse;
       source_actions: TelegramBatchResponseSourceAction[];
     }
   | {
@@ -57,6 +56,9 @@ export type TelegramBatchResponsePlan =
       reasons: string[];
       source_actions: TelegramBatchResponseSourceAction[];
     };
+
+export type TelegramBatchSingleResponse =
+  { kind: "fixed_text"; text: string } | { kind: "ai_guidance"; prompt_hints: string[] };
 
 export type TelegramBatchResponseSourceAction =
   | {
@@ -162,13 +164,13 @@ function rotulosDosCandidatos(
 }
 
 /**
- * Produz um único conjunto de orientações para a resposta conjunta.
+ * Produz uma resposta fixa determinística ou um conjunto de orientações para IA.
  *
- * `fixed_text` e `ai_guidance` podem ser tratados pela mesma geração, mantendo
- * cada conteúdo e seu vínculo com a inscrição/etapa. Templates não renderizados,
- * mídia, envio externo ou qualquer saída que exija outra forma de entrega devem
- * chegar como `incompatible`; nenhum conteúdo desse lote é avançado até haver
- * esclarecimento explícito.
+ * `fixed_text` e `ai_guidance` não se misturam: texto fixo precisa ser enviado
+ * byte a byte e não pode depender de uma geração que o reescreva. Templates não
+ * renderizados, mídia, envio externo ou qualquer saída que exija outra forma de
+ * entrega devem chegar como `incompatible`; nenhum conteúdo desse lote é
+ * avançado até haver esclarecimento explícito.
  */
 export function planejarRespostaBatchTelegram(input: {
   selected_enrollment_ids: readonly string[];
@@ -220,24 +222,42 @@ export function planejarRespostaBatchTelegram(input: {
     return { kind: "no_outbound", enrollment_ids: enrollmentIds, source_actions: sourceActions };
   }
 
-  const outboundSources = sourceActions.filter(
-    (
-      action,
-    ): action is Extract<
-      TelegramBatchResponseSourceAction,
-      { kind: "fixed_text" | "ai_guidance" }
-    > => action.kind === "fixed_text" || action.kind === "ai_guidance",
+  const fixedTextActions = outbound.filter(
+    (action): action is Extract<TelegramBatchResponseAction, { kind: "fixed_text" }> =>
+      action.kind === "fixed_text",
   );
-  const promptHints = outboundSources.map((action) =>
-    action.kind === "fixed_text"
-      ? `Follow-up “${action.label}”: preserve este conteúdo configurado na resposta única, sem omiti-lo: ${action.content}`
-      : `Follow-up “${action.label}”: incorpore esta orientação à resposta única: ${action.content}`,
+  const aiGuidanceActions = outbound.filter(
+    (action): action is Extract<TelegramBatchResponseAction, { kind: "ai_guidance" }> =>
+      action.kind === "ai_guidance",
   );
+  if (fixedTextActions.length > 0 && aiGuidanceActions.length > 0) {
+    return {
+      kind: "needs_clarification",
+      enrollment_ids: enrollmentIds,
+      candidate_labels: rotulosDosCandidatos(enrollmentIds, actions),
+      reasons: ["fixed_text_and_ai_guidance_require_different_delivery_modes"],
+      source_actions: sourceActions,
+    };
+  }
+
+  const response: TelegramBatchSingleResponse =
+    fixedTextActions.length > 0
+      ? {
+          kind: "fixed_text",
+          text: fixedTextActions.map((action) => action.text).join("\n\n"),
+        }
+      : {
+          kind: "ai_guidance",
+          prompt_hints: aiGuidanceActions.map(
+            (action) =>
+              `Follow-up “${action.label}”: incorpore esta orientação à resposta única: ${action.instruction}`,
+          ),
+        };
 
   return {
     kind: "single_response",
     enrollment_ids: enrollmentIds,
-    prompt_hints: promptHints,
+    response,
     source_actions: sourceActions,
   };
 }
