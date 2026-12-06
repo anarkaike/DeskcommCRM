@@ -436,6 +436,28 @@ describe("menu de atendimento sem IA na entrada (#4594)", () => {
     expect(despachouIA(registro)).toBe(true);
   });
 
+  it("distingue falha ao ler o módulo de um módulo confirmado como desligado", async () => {
+    moduloLigadoComMemo.mockRejectedValue(new Error("database unavailable"));
+    const registro = db();
+
+    const resultado = await prepararAtendimentoDoMenu(
+      registro.client as unknown as SupabaseClient,
+      {
+        organizationId: ORG_ID,
+        conversationId: CONVERSA,
+        contactId: CONTATO,
+        messageId: "msg-menu-gate-falhou",
+        texto: "bom dia",
+      },
+      { agora: AGORA },
+    );
+
+    expect(resultado).toEqual({
+      ok: false,
+      resultado: { tratado: false, motivo: "erro_de_leitura" },
+    });
+  });
+
   it("⭐ primeira mensagem recebe o menu, estado fica aguardando e NENHUMA IA é despachada", async () => {
     const registro = db();
 

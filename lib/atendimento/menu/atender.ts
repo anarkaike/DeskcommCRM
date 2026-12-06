@@ -409,7 +409,7 @@ export async function prepararAtendimentoDoMenu(
       organization_id: entrada.organizationId,
       detail: erroCurto(erro),
     });
-    instalado = false;
+    return { ok: false, resultado: { tratado: false, motivo: "erro_de_leitura" } };
   }
   if (!instalado) return { ok: false, resultado: { tratado: false, motivo: "modulo_desligado" } };
 
