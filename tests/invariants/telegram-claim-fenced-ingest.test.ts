@@ -593,6 +593,22 @@ function claimTelegramBatchDeliveryForJob(
   );
 }
 
+function deferTelegramBatchDeliveryForJob(
+  f: ReturnType<typeof fixture>,
+  jobId: string,
+  claim: { workerId: string; acquiredAt: string },
+  deliveryToken: string | null,
+  reason: string,
+): Record<string, unknown> {
+  return JSON.parse(
+    sql(`select public.fn_telegram_defer_followup_batch_delivery_for_job(
+      '${jobId}', '${claim.workerId}', '${claim.acquiredAt}', '${f.organizationId}',
+      ${deliveryToken ? `'${deliveryToken}'::uuid` : "null"},
+      clock_timestamp() + interval '2 minutes', '${reason}'
+    )::text`),
+  );
+}
+
 function setupClaimedTelegramBatchJob() {
   const f = fixture({ text: "sim" });
   const ingested = JSON.parse(ingest(f, f.tokenA));
@@ -3903,6 +3919,76 @@ describe("Telegram follow-up batch delivery settlement — PostgreSQL", () => {
 });
 
 describe("Telegram P05.1: fencing da claim atual do job de lote", () => {
+  it("reprograma enquanto o evento pai ainda aguarda e depois reclama sem duplicar receipt", () => {
+    const scenario = setupClaimedTelegramBatchJob();
+    sql(`update public.event_log set status='processing', claim_token='${randomUUID()}'
+      where id='${scenario.f.eventId}' and organization_id='${scenario.f.organizationId}'`);
+    const firstClaim = claimTelegramBatchJob(scenario.f, scenario.jobId);
+    expect(
+      deferTelegramBatchDeliveryForJob(
+        scenario.f,
+        scenario.jobId,
+        firstClaim,
+        null,
+        "telegram_parent_waiting",
+      ),
+    ).toMatchObject({ status: "requeued", receipt_id: scenario.applied.receipt_id });
+    expect(
+      sql(`select status || ':' || attempts::text from public.telegram_followup_batch_receipts
+        where id='${scenario.applied.receipt_id}' and organization_id='${scenario.f.organizationId}'`),
+    ).toBe("pending:0");
+    expect(
+      sql(`select status || ':' || (locked_by is null)::text from public.job_queue
+        where id='${scenario.jobId}' and organization_id='${scenario.f.organizationId}'`),
+    ).toBe("pending:true");
+
+    sql(`update public.event_log set status='done', claim_token=null,
+        consumed_by=array['telegram-claimed-ingest']::text[]
+      where id='${scenario.f.eventId}' and organization_id='${scenario.f.organizationId}'`);
+    const nextClaim = claimTelegramBatchJob(scenario.f, scenario.jobId);
+    expect(claimTelegramBatchDeliveryForJob(scenario.f, scenario.jobId, nextClaim)).toMatchObject({
+      status: "claimed",
+      receipt_id: scenario.applied.receipt_id,
+    });
+  });
+
+  it("devolve token só para adiamento pré-envio e rejeita a claim anterior", () => {
+    const scenario = setupClaimedTelegramBatchJob();
+    const firstClaim = claimTelegramBatchJob(scenario.f, scenario.jobId);
+    const delivery = claimTelegramBatchDeliveryForJob(scenario.f, scenario.jobId, firstClaim);
+    expect(
+      deferTelegramBatchDeliveryForJob(
+        scenario.f,
+        scenario.jobId,
+        firstClaim,
+        String(delivery.delivery_claim_token),
+        "telegram_before_send_deferred",
+      ),
+    ).toMatchObject({ status: "requeued", receipt_id: scenario.applied.receipt_id });
+    expect(
+      sql(`select status || ':' || attempts::text from public.telegram_followup_batch_receipts
+        where id='${scenario.applied.receipt_id}' and organization_id='${scenario.f.organizationId}'`),
+    ).toBe("pending:0");
+    expect(
+      sql(`select status || ':' || attempts::text || ':' || (locked_by is null)::text
+        from public.job_queue where id='${scenario.jobId}' and organization_id='${scenario.f.organizationId}'`),
+    ).toBe("pending:0:true");
+    const nextClaim = claimTelegramBatchJob(scenario.f, scenario.jobId);
+    expect(() =>
+      deferTelegramBatchDeliveryForJob(
+        scenario.f,
+        scenario.jobId,
+        firstClaim,
+        String(delivery.delivery_claim_token),
+        "telegram_before_send_deferred",
+      ),
+    ).toThrow(/telegram_followup_batch_job_claim_lost/);
+    expect(claimTelegramBatchDeliveryForJob(scenario.f, scenario.jobId, nextClaim)).toMatchObject({
+      status: "claimed",
+      receipt_id: scenario.applied.receipt_id,
+    });
+  });
+
   it("exige worker e locked_at atuais antes de claim, settle ou replay", () => {
     const scenario = setupClaimedTelegramBatchJob();
     const claim = claimTelegramBatchJob(scenario.f, scenario.jobId);
