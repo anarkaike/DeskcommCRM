@@ -9,8 +9,8 @@ export type TelegramMatchReplyResolution =
 export interface TelegramMatchReplyDecisionContext {
   version: "1";
   match_reply: "turn";
-  menu_gate: "not_handled";
-  human_gate: "not_pending";
+  menu_gate: "handled" | "not_handled";
+  human_gate: "owns" | "not_pending";
   response_eligible: "yes";
 }
 

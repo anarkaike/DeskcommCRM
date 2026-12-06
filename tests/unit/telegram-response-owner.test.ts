@@ -279,8 +279,8 @@ describe("comporOwnerDaEntradaTelegram", () => {
       decision_context: {
         version: "1",
         match_reply: "turn",
-        menu_gate: "not_handled",
-        human_gate: "not_pending",
+        menu_gate: "handled",
+        human_gate: "owns",
         response_eligible: "yes",
       },
     });
@@ -311,6 +311,11 @@ describe("comporOwnerDaEntradaTelegram", () => {
           response_resolution: "all_explicit",
           policy_version: 3,
         },
+      },
+      p_decision_context: {
+        match_reply: "turn",
+        menu_gate: "handled",
+        human_gate: "owns",
       },
     });
     expect(command.p_steps[0]?.step).toHaveProperty("payload.applied_patch");

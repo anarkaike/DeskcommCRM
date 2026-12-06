@@ -10,6 +10,10 @@ const followupPayloadMigration = readFileSync(
   "utf8",
 );
 const baseline = readFileSync("supabase/baseline.sql", "utf8");
+const ownerPrecedenceMigration = readFileSync(
+  "supabase/migrations/20261206014415_9757_telegram_followup_owner_precedence.sql",
+  "utf8",
+);
 const rpcStart = migration.indexOf(
   "create or replace function public.fn_telegram_match_reply_decide_claimed",
 );
@@ -19,6 +23,22 @@ const rpcEnd = migration.indexOf(
 const rpc = migration.slice(rpcStart, rpcEnd);
 
 describe("Telegram fenced match_reply decision persistence RPC", () => {
+  it("mantém owner follow-up antes dos gates de humano/menu no SQL e no baseline", () => {
+    expect(baseline).toContain(ownerPrecedenceMigration.trim());
+    const match = ownerPrecedenceMigration.indexOf("p_decision_context ->> 'match_reply' = 'turn'");
+    const human = ownerPrecedenceMigration.indexOf("p_decision_context ->> 'human_gate' = 'owns'");
+    const menu = ownerPrecedenceMigration.indexOf("p_decision_context ->> 'menu_gate' = 'handled'");
+    expect(match).toBeGreaterThan(-1);
+    expect(match).toBeLessThan(human);
+    expect(human).toBeLessThan(menu);
+    expect(ownerPrecedenceMigration).toContain(
+      "p_decision_context ->> 'menu_gate' is distinct from 'handled'",
+    );
+    expect(ownerPrecedenceMigration).toContain(
+      "p_decision_context ->> 'human_gate' is distinct from 'owns'",
+    );
+  });
+
   it("keeps the migration and baseline byte-for-byte in sync", () => {
     expect(baseline).toContain(migration.trim());
     expect(baseline).toContain(followupPayloadMigration.trim());

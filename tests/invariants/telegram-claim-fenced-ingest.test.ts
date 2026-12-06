@@ -371,6 +371,13 @@ function applyClaimedMatchReplyBatch(
   enrollmentIds: string[],
   opts: {
     staleRevisionFor?: string;
+    decisionContext?: {
+      version: number;
+      match_reply: string;
+      menu_gate: string;
+      human_gate: string;
+      response_eligible: string;
+    };
     savedRepliesByEnrollment?: Record<
       string,
       {
@@ -401,7 +408,7 @@ function applyClaimedMatchReplyBatch(
       },
     };
   });
-  const context = {
+  const context = opts.decisionContext ?? {
     version: 1,
     match_reply: "turn",
     menu_gate: "not_handled",
@@ -3137,5 +3144,83 @@ describe("Telegram P05.1: cada write core exige o claim vigente", () => {
           where id='${lead.leadId}' and organization_id='${f.organizationId}'`),
       ),
     ).toEqual({ stage_id: lead.lostStageId, status: "lost", lost_reason: "other" });
+  });
+});
+
+describe("Telegram P05.1: precedência de owner na decisão sob claim", () => {
+  it("mantém follow-up antes dos gates de humano e menu, como no pipeline compartilhado", () => {
+    const f = fixture({ text: "resposta reconhecida pelo follow-up" });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    const context = {
+      version: 1,
+      match_reply: "turn",
+      menu_gate: "handled",
+      human_gate: "owns",
+      response_eligible: "yes",
+    };
+    const intent = {
+      kind: "followup_turn",
+      idempotency_key: `telegram-response:${ingested.message_id}`,
+      payload: {
+        followup_enrollment_id: randomUUID(),
+        inbound_message_id: ingested.message_id,
+      },
+    };
+    const result = JSON.parse(
+      sql(`select public.fn_telegram_decide_inbound_claimed(
+        '${f.eventId}', '${f.tokenA}', '${f.organizationId}', '${f.archiveId}', '${f.sessionId}',
+        '${ingested.message_id}', '${ingested.contact_id}', '${ingested.conversation_id}',
+        'followup', '${JSON.stringify(context)}'::jsonb, '${JSON.stringify(intent)}'::jsonb
+      )::text`),
+    );
+
+    expect(result).toMatchObject({ status: "decided", owner: "followup", replayed: false });
+  });
+
+  it("aplica o lote de follow-ups mesmo quando humano e menu têm gates ativos", () => {
+    const f = fixture({ text: "resposta do lote reconhecido" });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    applyPageOrigin(
+      f,
+      f.tokenA,
+      ingested.message_id,
+      ingested.contact_id,
+      ingested.conversation_id,
+    );
+    const enrollmentIds = [
+      createFollowupEnrollment(f, ingested.contact_id, ingested.conversation_id, {
+        status: "waiting_reply",
+        nodeId: "match_reply",
+        nodeType: "match_reply",
+        updatedAt: new Date(1_767_000_000 * 1000).toISOString(),
+      }),
+    ];
+    const context = {
+      version: 1,
+      match_reply: "turn",
+      menu_gate: "handled",
+      human_gate: "owns",
+      response_eligible: "yes",
+    };
+
+    const result = JSON.parse(
+      applyClaimedMatchReplyBatch(
+        f,
+        f.tokenA,
+        ingested.message_id,
+        ingested.contact_id,
+        ingested.conversation_id,
+        enrollmentIds,
+        { decisionContext: context },
+      ),
+    );
+    expect(result).toMatchObject({ status: "applied", owner: "followup", replayed: false });
+    expect(
+      JSON.parse(
+        sql(`select json_build_object('owner', owner, 'context', decision_context)::text
+          from public.telegram_inbound_response_decisions
+          where organization_id='${f.organizationId}' and message_id='${ingested.message_id}'`),
+      ),
+    ).toEqual({ owner: "followup", context });
   });
 });
