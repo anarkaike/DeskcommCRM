@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import {
   criarPlanoResolucaoClarificacaoTelegram,
+  formatarPerguntaClarificacaoTelegram,
+  interpretarRespostaNumericaClarificacaoTelegram,
   resolverClarificacaoTelegram,
 } from "@/lib/followup/telegram-clarification-resolution";
 
@@ -25,6 +27,131 @@ function pending(overrides: Record<string, unknown> = {}) {
 const now = new Date("2026-12-05T12:00:00.000Z");
 const sourceMessageId = "10a136c8-70e7-4649-b1e5-4497a9b4ab3a";
 const resolutionMessageId = "20a136c8-70e7-4649-b1e5-4497a9b4ab3a";
+
+describe("formatarPerguntaClarificacaoTelegram", () => {
+  it("apresenta opções numeradas na mesma ordem que M2 interpreta", () => {
+    expect(
+      formatarPerguntaClarificacaoTelegram([
+        { enrollment_id: candidates[0], label: "Endereço" },
+        { enrollment_id: candidates[1], label: "Prazo de entrega" },
+        { enrollment_id: candidates[2], label: null },
+      ]),
+    ).toBe(
+      [
+        "Para eu responder corretamente, quais destes assuntos você quer confirmar agora?",
+        "1. Endereço",
+        "2. Prazo de entrega",
+        "3. Assunto 3",
+        'Responda com os números (por exemplo, "1 e 2"), "todas" ou "cancelar".',
+      ].join("\n"),
+    );
+  });
+
+  it("recusa snapshots duplicados e limpa controles de texto dos rótulos", () => {
+    const question = formatarPerguntaClarificacaoTelegram([
+      { enrollment_id: candidates[0], label: "Endereço\n2. outro assunto" },
+      { enrollment_id: candidates[1], label: "Prazo" },
+    ]);
+    expect(question).toContain("1. Endereço 2. outro assunto");
+    expect(() =>
+      formatarPerguntaClarificacaoTelegram([
+        { enrollment_id: candidates[0], label: "A" },
+        { enrollment_id: candidates[0], label: "B" },
+      ]),
+    ).toThrow("telegram_clarification_candidate_snapshot_invalid");
+    expect(() =>
+      formatarPerguntaClarificacaoTelegram([
+        { enrollment_id: candidates[1], label: "B" },
+        { enrollment_id: candidates[0], label: "A" },
+      ]),
+    ).toThrow("telegram_clarification_candidate_snapshot_invalid");
+    expect(() =>
+      formatarPerguntaClarificacaoTelegram([
+        { enrollment_id: candidates[0], label: 42 as unknown as string },
+        { enrollment_id: candidates[1], label: "B" },
+      ]),
+    ).toThrow("telegram_clarification_candidate_snapshot_invalid");
+  });
+});
+
+describe("interpretarRespostaNumericaClarificacaoTelegram", () => {
+  it("converte escolhas explícitas por número, todos ou cancelar usando a ordem do snapshot", () => {
+    expect(
+      interpretarRespostaNumericaClarificacaoTelegram({
+        text: "1 e 3",
+        candidate_enrollment_ids: candidates,
+      }),
+    ).toEqual({ kind: "explicit_selection", enrollment_ids: [candidates[0], candidates[2]] });
+    expect(
+      interpretarRespostaNumericaClarificacaoTelegram({
+        text: "Opções 2, 1",
+        candidate_enrollment_ids: candidates,
+      }),
+    ).toEqual({ kind: "explicit_selection", enrollment_ids: [candidates[1], candidates[0]] });
+    expect(
+      interpretarRespostaNumericaClarificacaoTelegram({
+        text: "Todas as opções",
+        candidate_enrollment_ids: candidates,
+      }),
+    ).toEqual({ kind: "explicit_selection", enrollment_ids: [...candidates] });
+    expect(
+      resolverClarificacaoTelegram({
+        pending: pending(),
+        interpretation: interpretarRespostaNumericaClarificacaoTelegram({
+          text: "Opções 3 e 1",
+          candidate_enrollment_ids: candidates,
+        }),
+        now,
+      }),
+    ).toEqual({
+      kind: "resolved",
+      enrollment_ids: [candidates[0], candidates[2]],
+      response_resolution: "clarification_answer",
+      policy_version: 7,
+    });
+    expect(
+      interpretarRespostaNumericaClarificacaoTelegram({
+        text: "cancelar",
+        candidate_enrollment_ids: candidates,
+      }),
+    ).toEqual({ kind: "cancel" });
+  });
+
+  it("não adivinha escolha por texto livre, índices inválidos ou snapshot malformado", () => {
+    for (const text of ["as duas", "a de endereço", "1 e 4", "0", "1 ou 2", ""]) {
+      expect(
+        interpretarRespostaNumericaClarificacaoTelegram({
+          text,
+          candidate_enrollment_ids: candidates,
+        }),
+      ).toMatchObject({ kind: "ambiguous" });
+    }
+    expect(
+      interpretarRespostaNumericaClarificacaoTelegram({
+        text: "1",
+        candidate_enrollment_ids: [candidates[0], candidates[0]],
+      }),
+    ).toMatchObject({ kind: "ambiguous" });
+    expect(
+      interpretarRespostaNumericaClarificacaoTelegram({
+        text: "1",
+        candidate_enrollment_ids: [candidates[1], candidates[0]],
+      }),
+    ).toMatchObject({ kind: "ambiguous", reason: "invalid_candidate_snapshot" });
+    expect(
+      interpretarRespostaNumericaClarificacaoTelegram({
+        text: "1".repeat(4097),
+        candidate_enrollment_ids: candidates,
+      }),
+    ).toMatchObject({ kind: "ambiguous", reason: "selection_text_invalid" });
+    expect(
+      interpretarRespostaNumericaClarificacaoTelegram({
+        text: null as unknown as string,
+        candidate_enrollment_ids: candidates,
+      }),
+    ).toMatchObject({ kind: "ambiguous", reason: "selection_text_invalid" });
+  });
+});
 
 function resolutionPending(overrides: Record<string, unknown> = {}) {
   return pending({

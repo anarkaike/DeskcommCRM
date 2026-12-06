@@ -7,6 +7,13 @@ type ClarificationInterpretation =
   | { kind: "ambiguous"; reason: string }
   | { kind: "cancel" };
 
+export type TelegramClarificationTextInterpretation = ClarificationInterpretation;
+
+export interface TelegramClarificationCandidateLabel {
+  enrollment_id: string;
+  label: string | null;
+}
+
 export type TelegramFollowupClarificationResolution =
   | {
       kind: "resolved";
@@ -104,6 +111,110 @@ function parseInterpretation(value: unknown): ClarificationInterpretation | null
     return { kind: "explicit_selection", enrollment_ids: record.enrollment_ids as string[] };
   }
   return null;
+}
+
+function candidateIdsValid(ids: readonly unknown[]): boolean {
+  if (!Array.isArray(ids) || ids.length < 2 || ids.length > 30) return false;
+  return ids.every((id, index) => {
+    if (typeof id !== "string" || !UUID.test(id) || id !== id.toLowerCase()) return false;
+    const previous = index > 0 ? ids[index - 1] : null;
+    return index === 0 || (typeof previous === "string" && previous < id);
+  });
+}
+
+/** Gera a lista numerada cuja ordem o parser M2 usa como contrato. */
+export function formatarPerguntaClarificacaoTelegram(
+  candidates: readonly TelegramClarificationCandidateLabel[],
+): string {
+  if (
+    !candidateIdsValid(candidates.map((candidate) => candidate?.enrollment_id)) ||
+    candidates.some(
+      (candidate) =>
+        !candidate ||
+        !UUID.test(candidate.enrollment_id) ||
+        candidate.enrollment_id !== candidate.enrollment_id.toLowerCase() ||
+        (candidate.label !== null && typeof candidate.label !== "string"),
+    ) ||
+    new Set(candidates.map((candidate) => candidate.enrollment_id)).size !== candidates.length
+  ) {
+    throw new Error("telegram_clarification_candidate_snapshot_invalid");
+  }
+
+  const items = candidates.map((candidate, index) => {
+    const label = (candidate.label ?? "")
+      .replace(/[\u0000-\u001f\u007f]/gu, " ")
+      .replace(/\s+/gu, " ")
+      .trim()
+      .slice(0, 100);
+    return `${index + 1}. ${label || `Assunto ${index + 1}`}`;
+  });
+
+  return [
+    "Para eu responder corretamente, quais destes assuntos você quer confirmar agora?",
+    ...items,
+    'Responda com os números (por exemplo, "1 e 2"), "todas" ou "cancelar".',
+  ].join("\n");
+}
+
+/**
+ * Interpreta somente respostas numéricas inequívocas à lista apresentada ao
+ * cliente. Texto livre não é mapeado por aproximação: volta como ambíguo para
+ * que o runtime mantenha M1 pendente e peça uma escolha clara.
+ */
+export function interpretarRespostaNumericaClarificacaoTelegram(input: {
+  text: string;
+  candidate_enrollment_ids: readonly string[];
+}): TelegramClarificationTextInterpretation {
+  const candidates = input.candidate_enrollment_ids;
+  if (typeof input.text !== "string" || input.text.length > 4096) {
+    return { kind: "ambiguous", reason: "selection_text_invalid" };
+  }
+  if (!candidateIdsValid(candidates)) {
+    return { kind: "ambiguous", reason: "invalid_candidate_snapshot" };
+  }
+
+  const normalized = input.text
+    .normalize("NFD")
+    .replace(/\p{Diacritic}/gu, "")
+    .toLocaleLowerCase("pt-BR")
+    .trim()
+    .replace(/[.!?]+$/u, "")
+    .trim();
+
+  if (["cancelar", "cancela", "deixa pra la", "deixa para la"].includes(normalized)) {
+    return { kind: "cancel" };
+  }
+  if (
+    [
+      "todos",
+      "todas",
+      "tudo",
+      "todos os itens",
+      "todas as opcoes",
+      "todas as alternativas",
+      "todos eles",
+      "todas elas",
+    ].includes(normalized)
+  ) {
+    return { kind: "explicit_selection", enrollment_ids: [...candidates] };
+  }
+
+  const numericSelection = normalized.replace(/^(?:opcoes?|assuntos?|fluxos?|itens?)\s+/u, "");
+  if (!/^\d+(?:\s*(?:,|;|\be\b|&)\s*\d+)*$/u.test(numericSelection)) {
+    return { kind: "ambiguous", reason: "selection_not_explicit" };
+  }
+
+  const indexes = numericSelection.match(/\d+/gu)?.map(Number) ?? [];
+  if (
+    indexes.length === 0 ||
+    indexes.some((index) => !Number.isSafeInteger(index) || index < 1 || index > candidates.length)
+  ) {
+    return { kind: "ambiguous", reason: "selection_out_of_range" };
+  }
+  return {
+    kind: "explicit_selection",
+    enrollment_ids: indexes.map((index) => candidates[index - 1]!),
+  };
 }
 
 function validarClarificacaoPendente(
