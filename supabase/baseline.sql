@@ -111546,7 +111546,7 @@ notify pgrst, 'reload schema';
 commit;
 
 
--- Espelho integral de migration 20261206160000_9760_telegram_followup_batch_sequence_receipt.sql.
+-- Espelho integral de migration 20261206170000_9760_telegram_followup_batch_sequence_receipt.sql.
 -- Cria funções; permanece antes da VARREDURA anon final.
 -- manifest: Persists ordered Telegram follow-up batch steps and reservations atomically with the response intent, while keeping the follow-up cron away until settlement.
 
