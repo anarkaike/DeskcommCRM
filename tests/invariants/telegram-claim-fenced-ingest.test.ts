@@ -565,6 +565,81 @@ function enqueueTelegramBatchJob(
   );
 }
 
+function claimTelegramBatchJob(
+  f: ReturnType<typeof fixture>,
+  jobId: string,
+  workerId = `telegram-test-${randomUUID()}`,
+): { workerId: string; acquiredAt: string } {
+  const acquiredAt = sql(`with claimed as (
+    update public.job_queue
+       set status='running', locked_by='${workerId}', locked_at=clock_timestamp()
+     where id='${jobId}' and organization_id='${f.organizationId}'
+       and kind='followup_turn' and status='pending'
+    returning locked_at
+  ) select locked_at::text from claimed`).trim();
+  if (!acquiredAt) throw new Error("telegram_batch_job_claim_fixture_missing");
+  return { workerId, acquiredAt };
+}
+
+function claimTelegramBatchDeliveryForJob(
+  f: ReturnType<typeof fixture>,
+  jobId: string,
+  claim: { workerId: string; acquiredAt: string },
+): Record<string, unknown> {
+  return JSON.parse(
+    sql(`select public.fn_telegram_claim_followup_batch_delivery_for_job(
+      '${jobId}', '${claim.workerId}', '${claim.acquiredAt}', '${f.organizationId}', 90
+    )::text`),
+  );
+}
+
+function setupClaimedTelegramBatchJob() {
+  const f = fixture({ text: "sim" });
+  const ingested = JSON.parse(ingest(f, f.tokenA));
+  applyPageOrigin(f, f.tokenA, ingested.message_id, ingested.contact_id, ingested.conversation_id);
+  const enrollmentId = createFollowupEnrollment(f, ingested.contact_id, ingested.conversation_id, {
+    status: "waiting_reply",
+    nodeId: "match_reply",
+    nodeType: "match_reply",
+    updatedAt: new Date(1_767_000_000 * 1000).toISOString(),
+    graph: {
+      nodes: [
+        { id: "match_reply", type: "match_reply", label: "Resposta", config: {} },
+        {
+          id: "reply_action",
+          type: "action",
+          label: "Enviar resposta",
+          config: { mode: "text", body: "Recebi sua resposta." },
+        },
+      ],
+      edges: [
+        {
+          id: "match-to-action",
+          source: "match_reply",
+          target: "reply_action",
+          priority: 0,
+          condition: { type: "always" },
+        },
+      ],
+    },
+  });
+  const applied = JSON.parse(
+    applyClaimedMatchReplySequence(
+      f,
+      f.tokenA,
+      ingested.message_id,
+      ingested.contact_id,
+      ingested.conversation_id,
+      enrollmentId,
+    ),
+  );
+  const eventClaimToken = randomUUID();
+  const intentEventId = prepararClaimDaIntentBatch(f, applied.receipt_id, eventClaimToken, true);
+  const queued = enqueueTelegramBatchJob(f, intentEventId, eventClaimToken);
+  if (queued.status !== "enqueued") throw new Error("telegram_batch_job_fixture_not_enqueued");
+  return { f, applied, enrollmentId, jobId: String(queued.job_id) };
+}
+
 function moveLeadUnderTelegramClaim(
   f: ReturnType<typeof fixture>,
   token: string,
@@ -3824,6 +3899,91 @@ describe("Telegram follow-up batch delivery settlement — PostgreSQL", () => {
       join public.followup_enrollment_events e on e.enrollment_id=i.enrollment_id and e.organization_id=i.organization_id
       where r.id='${applied.receipt_id}' group by r.status, r.attempts`),
     ).toBe("settled:0:1:1");
+  });
+});
+
+describe("Telegram P05.1: fencing da claim atual do job de lote", () => {
+  it("exige worker e locked_at atuais antes de claim, settle ou replay", () => {
+    const scenario = setupClaimedTelegramBatchJob();
+    const claim = claimTelegramBatchJob(scenario.f, scenario.jobId);
+    const delivery = claimTelegramBatchDeliveryForJob(scenario.f, scenario.jobId, claim);
+    expect(delivery).toMatchObject({
+      status: "claimed",
+      receipt_id: scenario.applied.receipt_id,
+    });
+
+    const stale = {
+      ...claim,
+      acquiredAt: new Date(Date.parse(claim.acquiredAt) - 1000).toISOString(),
+    };
+    expect(() => claimTelegramBatchDeliveryForJob(scenario.f, scenario.jobId, stale)).toThrow(
+      /telegram_followup_batch_job_claim_lost/,
+    );
+    expect(() =>
+      sql(`select public.fn_telegram_settle_followup_batch_delivery_for_job(
+        '${scenario.jobId}', '${claim.workerId}-old', '${claim.acquiredAt}',
+        '${scenario.f.organizationId}', '${delivery.delivery_claim_token}', 'telegram-message-903'
+      )::text`),
+    ).toThrow(/telegram_followup_batch_job_claim_lost/);
+    expect(
+      sql(`select status || ':' || attempts::text from public.telegram_followup_batch_receipts
+        where id='${scenario.applied.receipt_id}' and organization_id='${scenario.f.organizationId}'`),
+    ).toBe("sending:1");
+
+    const settle = () =>
+      sql(`select public.fn_telegram_settle_followup_batch_delivery_for_job(
+        '${scenario.jobId}', '${claim.workerId}', '${claim.acquiredAt}',
+        '${scenario.f.organizationId}', '${delivery.delivery_claim_token}', 'telegram-message-903'
+      )::text`);
+    expect(JSON.parse(settle())).toMatchObject({ status: "settled", replayed: false });
+    expect(JSON.parse(settle())).toMatchObject({ status: "settled", replayed: true });
+    expect(
+      sql(`select count(*)::text from public.followup_enrollment_events
+        where organization_id='${scenario.f.organizationId}'
+          and enrollment_id='${scenario.enrollmentId}' and event_type='action_sent'
+          and payload->>'telegram_batch_receipt_id'='${scenario.applied.receipt_id}'`),
+    ).toBe("1");
+  });
+
+  it("não reenvia receipt ambíguo e rejeita callback da claim anterior após reclaim", () => {
+    const scenario = setupClaimedTelegramBatchJob();
+    const firstClaim = claimTelegramBatchJob(scenario.f, scenario.jobId);
+    const delivery = claimTelegramBatchDeliveryForJob(scenario.f, scenario.jobId, firstClaim);
+    const markAmbiguous = (claim: { workerId: string; acquiredAt: string }) =>
+      sql(`select public.fn_telegram_mark_followup_batch_delivery_ambiguous_for_job(
+        '${scenario.jobId}', '${claim.workerId}', '${claim.acquiredAt}',
+        '${scenario.f.organizationId}', '${delivery.delivery_claim_token}', 'telegram_timeout'
+      )::text`);
+    expect(JSON.parse(markAmbiguous(firstClaim))).toMatchObject({
+      status: "ambiguous",
+      replayed: false,
+    });
+
+    sql(`update public.job_queue
+      set status='pending', locked_by=null, locked_at=null
+      where id='${scenario.jobId}' and organization_id='${scenario.f.organizationId}'
+        and status='running' and locked_by='${firstClaim.workerId}'
+        and locked_at='${firstClaim.acquiredAt}'`);
+    const nextClaim = claimTelegramBatchJob(scenario.f, scenario.jobId);
+    expect(nextClaim.workerId).not.toBe(firstClaim.workerId);
+    expect(() => markAmbiguous(firstClaim)).toThrow(/telegram_followup_batch_job_claim_lost/);
+    expect(() =>
+      sql(`select public.fn_telegram_settle_followup_batch_delivery_for_job(
+        '${scenario.jobId}', '${firstClaim.workerId}', '${firstClaim.acquiredAt}',
+        '${scenario.f.organizationId}', '${delivery.delivery_claim_token}', 'telegram-message-904'
+      )::text`),
+    ).toThrow(/telegram_followup_batch_job_claim_lost/);
+    expect(claimTelegramBatchDeliveryForJob(scenario.f, scenario.jobId, nextClaim)).toMatchObject({
+      status: "ambiguous",
+      receipt_id: scenario.applied.receipt_id,
+    });
+    expect(
+      sql(`select status || ':' || attempts::text || ':' ||
+        (select count(*)::text from public.telegram_followup_batch_items
+          where receipt_id='${scenario.applied.receipt_id}' and released_at is null)
+        from public.telegram_followup_batch_receipts
+        where id='${scenario.applied.receipt_id}' and organization_id='${scenario.f.organizationId}'`),
+    ).toBe("ambiguous:1:1");
   });
 });
 
