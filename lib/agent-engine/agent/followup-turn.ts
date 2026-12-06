@@ -326,7 +326,7 @@ export function buildFlowStepOpeningMessage(
   temporalBlock: string,
   ritual: string[],
   negocioBlock: string,
-  promptHint: string | undefined,
+  promptHint: string | readonly string[] | undefined,
 ): string {
   const partes = [
     'Passo de um fluxo de follow-up: a equipe configurou esta mensagem para sair agora. Não presuma',
@@ -345,7 +345,22 @@ export function buildFlowStepOpeningMessage(
     'Houve avanço REAL no funil neste turno? Marque-o com update_lead_state (só o próximo estágio válido).',
     'Aprendeu algo durável sobre o lead? Salve com save_lead_note (a headline entra no índice de memória).',
   );
-  if (promptHint) partes.push('', '## Orientação do passo do fluxo', promptHint);
+  if (typeof promptHint !== 'string' && promptHint !== undefined) {
+    const orientacoes = [...promptHint].map((value) => value.trim()).filter(Boolean);
+    if (orientacoes.length > 0) {
+      partes.push('', '## Orientações dos follow-ups confirmados');
+      orientacoes.forEach((orientacao, index) => {
+        partes.push(`${index + 1}. ${orientacao}`);
+      });
+      partes.push(
+        '',
+        'Responda a todos esses assuntos em uma única resposta, deixando claro quais assuntos estão sendo respondidos.',
+        'Só descreva ações como concluídas quando isso estiver comprovado pelos resultados das ferramentas ou pelo contexto registrado; nunca deduza conclusão apenas da instrução do fluxo.',
+      );
+    }
+  } else if (promptHint) {
+    partes.push('', '## Orientação do passo do fluxo', promptHint);
+  }
   return partes.join('\n');
 }
 

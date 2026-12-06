@@ -146,4 +146,23 @@ describe('buildFlowStepOpeningMessage: a abertura do passo de fluxo não inventa
     expect(texto).not.toContain('## Negócio deste contato');
     expect(texto).not.toContain('## Orientação do passo do fluxo');
   });
+
+  it('orienta uma única resposta transparente para todos os follow-ups confirmados', () => {
+    const texto = buildFlowStepOpeningMessage('Agora são 17:43.', ['<ritual>'], '', [
+      '  Explique o prazo da entrega.  ',
+      '   ',
+      'Confirme a forma de pagamento.',
+    ]);
+
+    expect(texto).toContain('## Orientações dos follow-ups confirmados');
+    expect(texto).toContain('1. Explique o prazo da entrega.');
+    expect(texto).toContain('2. Confirme a forma de pagamento.');
+    expect(texto).not.toContain('3. ');
+    expect(texto).toContain(
+      'uma única resposta, deixando claro quais assuntos estão sendo respondidos',
+    );
+    expect(texto).toContain('comprovado pelos resultados das ferramentas ou pelo contexto registrado');
+    expect(texto).toContain('nunca deduza conclusão apenas da instrução do fluxo');
+    expect(texto.indexOf('1. Explique')).toBeLessThan(texto.indexOf('2. Confirme'));
+  });
 });
