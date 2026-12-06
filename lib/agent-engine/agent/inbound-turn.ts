@@ -2245,6 +2245,8 @@ const ERRO_HANDOFF_APOS_VETO_COMERCIAL =
 export interface AgentTurnInput {
   /** Limita esta execução a uma mensagem física; destinado ao consumer batch ONE VOICE. */
   singleOutboundMessage?: boolean;
+  /** Restringe as tools que o modelo pode chamar neste turno de resposta única. */
+  allowedToolNames?: readonly string[];
   /** Retorna o external_id persistido para liquidar um envio externo idempotente. */
   returnExternalMessageId?: boolean;
   /** Coleta resultados de envios físicos para o owner liquidar sua receipt após o turno. */
@@ -2327,6 +2329,25 @@ export interface AgentTurnInput {
     /** Formato do histórico (LEAD_CONTEXT_HISTORY_FORMAT); ausente = `json`. */
     formatoDoHistorico?: FormatoDoHistorico;
   }) => string;
+}
+
+/** Aplica um allowlist explícito antes de expor tools ao modelo. */
+export function restrictAgentTurnTools<T extends Record<string, unknown>>(
+  tools: T,
+  allowedNames: readonly string[],
+): T {
+  const allowed = new Set(allowedNames);
+  if (allowed.size !== allowedNames.length || allowed.size === 0) {
+    throw new Error('agent_turn_tool_allowlist_invalid');
+  }
+  for (const name of allowed) {
+    if (!Object.prototype.hasOwnProperty.call(tools, name)) {
+      throw new Error(`agent_turn_tool_allowlist_name_missing:${name}`);
+    }
+  }
+  return Object.fromEntries(
+    Object.entries(tools).filter(([name]) => allowed.has(name)),
+  ) as T;
 }
 
 /**
@@ -7365,6 +7386,9 @@ async function executarTurnoDoAgente(
           apresentacaoEncerraTurno,
         )
       : breakerTools;
+    const turnTools = input.allowedToolNames === undefined
+      ? presentationTools
+      : restrictAgentTurnTools(presentationTools, input.allowedToolNames);
     // A fila fica por fora de tudo (prévia inclusive): chamadas paralelas do mesmo
     // passo falam com o cliente na ordem em que o modelo as escreveu (`fila-de-envio.ts`).
     const tools = emOrdemDeEscrita(
@@ -7372,7 +7396,7 @@ async function executarTurnoDoAgente(
         // Descrição no idioma do turno (#4260, item 1). Nome, schema e `execute`
         // passam intactos: só a prosa muda, e ferramenta sem tradução no
         // dicionário volta igual (as exceções declaradas em `idioma-do-turno.ts`).
-        ferramentasNoIdioma(presentationTools, idiomaDaOrg),
+        ferramentasNoIdioma(turnTools, idiomaDaOrg),
         // O traço continua por fora: registra tanto o veto do breaker quanto o
         // descarte de ferramentas após a apresentação terminal.
         input.tracoDoTurno?.coletor,
