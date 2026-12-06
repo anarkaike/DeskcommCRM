@@ -57,7 +57,10 @@ const DIR = join(process.cwd(), "lib", "followup");
  *                       irrelevante diante do intervalo.
  * `agenda` = 'nenhum' → menciona a coluna sem agendar (leitura, tradução).
  */
-const ESCRITORES: Record<string, { agenda: "agora" | "futuro" | "nenhum"; nota: string }> = {
+const ESCRITORES: Record<
+  string,
+  { agenda: "agora" | "futuro" | "misto" | "nenhum"; nota: string }
+> = {
   "enroll.ts": {
     agenda: "agora",
     nota: "o enrollment nasce vencido — o insert omite next_eval_at e o default now() do banco decide (0147).",
@@ -95,7 +98,7 @@ const ESCRITORES: Record<string, { agenda: "agora" | "futuro" | "nenhum"; nota: 
   "encerrar-pela-recusa.ts": {
     agenda: "nenhum",
     nota:
-      "Só DESAGENDA: o \"não tenho interesse\" na prospecção cancela a inscrição da prospecção " +
+      'Só DESAGENDA: o "não tenho interesse" na prospecção cancela a inscrição da prospecção ' +
       "gravando `next_eval_at = null`. Mesmo caso de `saida-da-etapa.ts` — `null` não tem relógio.",
   },
   "saida-da-etapa.ts": {
@@ -142,6 +145,10 @@ const ESCRITORES: Record<string, { agenda: "agora" | "futuro" | "nenhum"; nota: 
   "engine.ts": {
     agenda: "futuro",
     nota: "backoff de retry e grace do classify — intervalos de minutos, o desvio é irrelevante.",
+  },
+  "materializacao.ts": {
+    agenda: "misto",
+    nota: "Materializa o horário já decidido pelo NodeResult: advance pode ser imediato (depende do relógio usado pelo produtor), enquanto wait/recheck/enqueue_turn são futuros. Não calcula um novo horário imediato; verifique o produtor antes de alterar essa fronteira.",
   },
   "intervencao.ts": {
     agenda: "futuro",
