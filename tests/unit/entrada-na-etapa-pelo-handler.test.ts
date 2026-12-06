@@ -35,7 +35,29 @@ vi.mock("@/lib/audit", () => ({
   audit: vi.fn(async () => undefined),
   isServiceRoleConfigured: vi.fn(() => false),
 }));
+vi.mock("@/lib/financeiro/drain-stage-finance-intents", () => ({
+  drainStageFinanceIntents: vi.fn(async () => ({
+    claimed: 0,
+    completed: 0,
+    retrying: 0,
+    claim_lost: 0,
+  })),
+}));
 vi.mock("@/lib/leads/activity-emitter", () => ({
+  buildLeadActivityRow: vi.fn((input: Record<string, unknown>) => ({
+    organization_id: input.organizationId,
+    lead_id: input.leadId,
+    contact_id: input.contactId ?? null,
+    type: input.type,
+    source_module: input.sourceModule,
+    source_id: input.sourceId ?? null,
+    actor_kind: "user",
+    actor_agent_id: null,
+    performed_by_user_id: "11111111-1111-4111-8111-111111111111",
+    reason: input.reason,
+    evidence: null,
+    payload: input.payload ?? {},
+  })),
   emitLeadActivity: vi.fn(async () => ({ ok: true })),
   stageChangeReason: () => "movido",
 }));
@@ -46,7 +68,21 @@ vi.mock("@/lib/atendimento/origem", () => ({
   observeServiceOrigin: vi.fn(async () => null),
 }));
 const rpcDoAdmin = vi.hoisted(() =>
-  vi.fn((_funcao: string, _args: unknown) => Promise.resolve({ error: null })),
+  vi.fn((_funcao: string, args: Record<string, unknown>) =>
+    Promise.resolve({
+      error: null,
+      data: {
+        lead: {
+          id: args.p_lead_id,
+          organization_id: args.p_organization_id,
+          stage_id: args.p_to_stage_id,
+          position_in_stage: args.p_position_in_stage,
+          status: "open",
+          updated_at: "2026-09-15T12:00:01.500Z",
+        },
+      },
+    }),
+  ),
 );
 vi.mock("@/lib/supabase/admin", () => ({
   createAdminClient: vi.fn(() => ({ rpc: rpcDoAdmin })),
@@ -78,7 +114,9 @@ interface PontaDaColuna {
  * sempre o mesmo número deixaria passar a troca da direção do `order` — que é
  * metade da regra.
  */
-function bancoFalso(ponta: PontaDaColuna = { primeiro: PRIMEIRO_DA_COLUNA, ultimo: ULTIMO_DA_COLUNA }) {
+function bancoFalso(
+  ponta: PontaDaColuna = { primeiro: PRIMEIRO_DA_COLUNA, ultimo: ULTIMO_DA_COLUNA },
+) {
   const escritas: Array<Record<string, unknown>> = [];
 
   const from = (tabela: string) => {
@@ -194,13 +232,13 @@ describe("moveLeadHandler — onde o card que CHEGA entra na coluna (#3461, item
 
     await moveLeadHandler(banco as never, ctx, LEAD, { to_stage_id: ETAPA_B });
 
-    expect(banco.escritas).toHaveLength(1);
-    expect(banco.escritas[0]).toMatchObject({
-      stage_id: ETAPA_B,
-      // 3000 − 1000. O defeito que a issue relata gravava 4000 + 1000 = 5000,
-      // isto é, o fim da coluna.
-      position_in_stage: PRIMEIRO_DA_COLUNA - PASSO,
-    });
+    expect(rpcDoAdmin).toHaveBeenCalledWith(
+      "fn_crm_lead_stage_transition_write",
+      expect.objectContaining({
+        p_to_stage_id: ETAPA_B,
+        p_position_in_stage: PRIMEIRO_DA_COLUNA - PASSO,
+      }),
+    );
   });
 
   it("⭐ MESMA etapa sem posição continua indo para o FIM: reordenar não é chegar", async () => {
@@ -208,10 +246,13 @@ describe("moveLeadHandler — onde o card que CHEGA entra na coluna (#3461, item
 
     await moveLeadHandler(banco as never, ctx, LEAD, { to_stage_id: ETAPA_A });
 
-    expect(banco.escritas[0]).toMatchObject({
-      stage_id: ETAPA_A,
-      position_in_stage: ULTIMO_DA_COLUNA + PASSO,
-    });
+    expect(rpcDoAdmin).toHaveBeenCalledWith(
+      "fn_crm_lead_stage_transition_write",
+      expect.objectContaining({
+        p_to_stage_id: ETAPA_A,
+        p_position_in_stage: ULTIMO_DA_COLUNA + PASSO,
+      }),
+    );
   });
 
   it("posição EXPLÍCITA passa intacta — quem arrastou já decidiu onde soltar", async () => {
@@ -222,7 +263,10 @@ describe("moveLeadHandler — onde o card que CHEGA entra na coluna (#3461, item
       position_in_stage: 3500,
     });
 
-    expect(banco.escritas[0]).toMatchObject({ stage_id: ETAPA_B, position_in_stage: 3500 });
+    expect(rpcDoAdmin).toHaveBeenCalledWith(
+      "fn_crm_lead_stage_transition_write",
+      expect.objectContaining({ p_to_stage_id: ETAPA_B, p_position_in_stage: 3500 }),
+    );
   });
 
   it("coluna vazia: o card nasce no miolo de sempre (1000)", async () => {
@@ -230,6 +274,9 @@ describe("moveLeadHandler — onde o card que CHEGA entra na coluna (#3461, item
 
     await moveLeadHandler(banco as never, ctx, LEAD, { to_stage_id: ETAPA_B });
 
-    expect(banco.escritas[0]).toMatchObject({ stage_id: ETAPA_B, position_in_stage: 1000 });
+    expect(rpcDoAdmin).toHaveBeenCalledWith(
+      "fn_crm_lead_stage_transition_write",
+      expect.objectContaining({ p_to_stage_id: ETAPA_B, p_position_in_stage: 1000 }),
+    );
   });
 });

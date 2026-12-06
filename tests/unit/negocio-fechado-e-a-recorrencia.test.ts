@@ -19,6 +19,20 @@ vi.mock("@/lib/audit", () => ({
   isServiceRoleConfigured: vi.fn(() => false),
 }));
 vi.mock("@/lib/leads/activity-emitter", () => ({
+  buildLeadActivityRow: vi.fn((input: Record<string, unknown>) => ({
+    organization_id: input.organizationId,
+    lead_id: input.leadId,
+    contact_id: input.contactId ?? null,
+    type: input.type,
+    source_module: input.sourceModule,
+    source_id: input.sourceId ?? null,
+    actor_kind: "user",
+    actor_agent_id: null,
+    performed_by_user_id: "11111111-1111-4111-8111-111111111111",
+    reason: input.reason,
+    evidence: null,
+    payload: input.payload ?? {},
+  })),
   emitLeadActivity: vi.fn(async () => ({ ok: true })),
   stageChangeReason: () => "movido",
 }));
@@ -28,15 +42,30 @@ vi.mock("@/lib/leads/activity-write-failure", () => ({
 vi.mock("@/lib/atendimento/origem", () => ({
   observeServiceOrigin: vi.fn(async () => null),
 }));
-const rpcDoAdmin = vi.hoisted(() => vi.fn(async () => ({ error: null })));
+const rpcDoAdmin = vi.hoisted(() =>
+  vi.fn(async (_funcao: string, args: Record<string, unknown>) => ({
+    error: null,
+    data: {
+      lead: {
+        id: args.p_lead_id,
+        organization_id: args.p_organization_id,
+        stage_id: args.p_to_stage_id,
+        position_in_stage: args.p_position_in_stage,
+        status: "open",
+        updated_at: "2026-09-15T12:00:01.500Z",
+      },
+    },
+  })),
+);
 vi.mock("@/lib/supabase/admin", () => ({
   createAdminClient: vi.fn(() => ({ rpc: rpcDoAdmin })),
 }));
-const molde = vi.hoisted(() => ({
-  recorrenciaDoNegocio: vi.fn(async () => ({ estado: "criado" })),
-  desativaRecorrenciaDoNegocio: vi.fn(async () => ({ estado: "desativado" })),
+const financeiroDuravel = vi.hoisted(() => ({
+  drain: vi.fn(async () => ({ claimed: 1, completed: 1, retrying: 0, claim_lost: 0 })),
 }));
-vi.mock("@/lib/financeiro/recorrencia-do-negocio", () => molde);
+vi.mock("@/lib/financeiro/drain-stage-finance-intents", () => ({
+  drainStageFinanceIntents: financeiroDuravel.drain,
+}));
 
 import { moveLeadHandler } from "@/app/api/v1/leads/_handler";
 import type { HandlerCtx } from "@/lib/api/handlers/types";
@@ -151,67 +180,68 @@ const ctx: HandlerCtx = {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  financeiroDuravel.drain.mockResolvedValue({
+    claimed: 1,
+    completed: 1,
+    retrying: 0,
+    claim_lost: 0,
+  });
 });
 
 describe("moveLeadHandler — o financeiro do fecho", () => {
-  it("ganho com recorrência: chama o molde UMA vez, com negócio, valor e created_at", async () => {
-    await moveLeadHandler(bancoFalso({ etapa: { is_won: true }, recurringValueCents: 50_000 }) as never, ctx, LEAD, {
-      to_stage_id: ETAPA_B,
-    });
-
-    expect(molde.recorrenciaDoNegocio).toHaveBeenCalledTimes(1);
-    expect(molde.recorrenciaDoNegocio).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({
-        organizationId: ORG,
-        leadId: LEAD,
-        pipelineId: FUNIL,
-        valorCents: 50_000,
-        criadoEm: CRIADO_EM,
-        meses: 12,
-        userId: USER,
-      }),
+  it("ganho terminal drena a intent financeira durável", async () => {
+    await moveLeadHandler(
+      bancoFalso({ etapa: { is_won: true }, recurringValueCents: 50_000 }) as never,
+      ctx,
+      LEAD,
+      {
+        to_stage_id: ETAPA_B,
+      },
     );
-    expect(molde.desativaRecorrenciaDoNegocio).not.toHaveBeenCalled();
+
+    expect(financeiroDuravel.drain).toHaveBeenCalledTimes(1);
+    expect(financeiroDuravel.drain).toHaveBeenCalledWith(expect.anything(), 10);
   });
 
   it("ganho SEM recorrência declarada não toca no financeiro", async () => {
-    await moveLeadHandler(bancoFalso({ etapa: { is_won: true }, recurringValueCents: null }) as never, ctx, LEAD, {
-      to_stage_id: ETAPA_B,
-    });
+    await moveLeadHandler(
+      bancoFalso({ etapa: { is_won: true }, recurringValueCents: null }) as never,
+      ctx,
+      LEAD,
+      {
+        to_stage_id: ETAPA_B,
+      },
+    );
 
-    expect(molde.recorrenciaDoNegocio).not.toHaveBeenCalled();
-    expect(molde.desativaRecorrenciaDoNegocio).not.toHaveBeenCalled();
+    expect(financeiroDuravel.drain).toHaveBeenCalledTimes(1);
   });
 
-  it("perdido desativa a recorrência DAQUELE negócio", async () => {
+  it("perda terminal também drena a intent financeira durável", async () => {
     await moveLeadHandler(bancoFalso({ etapa: { is_lost: true } }) as never, ctx, LEAD, {
       to_stage_id: ETAPA_B,
       lost_reason: "sem resposta",
     });
 
-    expect(molde.desativaRecorrenciaDoNegocio).toHaveBeenCalledTimes(1);
-    expect(molde.desativaRecorrenciaDoNegocio).toHaveBeenCalledWith(expect.anything(), {
-      organizationId: ORG,
-      leadId: LEAD,
-    });
-    expect(molde.recorrenciaDoNegocio).not.toHaveBeenCalled();
+    expect(financeiroDuravel.drain).toHaveBeenCalledTimes(1);
   });
 
   it("reordenar dentro da etapa ganha NÃO cria molde de novo", async () => {
     await moveLeadHandler(
-      bancoFalso({ etapa: { is_won: true }, recurringValueCents: 50_000, jaNaEtapa: ETAPA_B }) as never,
+      bancoFalso({
+        etapa: { is_won: true },
+        recurringValueCents: 50_000,
+        jaNaEtapa: ETAPA_B,
+      }) as never,
       ctx,
       LEAD,
       { to_stage_id: ETAPA_B, position_in_stage: 2000 },
     );
 
-    expect(molde.recorrenciaDoNegocio).not.toHaveBeenCalled();
-    expect(molde.desativaRecorrenciaDoNegocio).not.toHaveBeenCalled();
+    expect(financeiroDuravel.drain).not.toHaveBeenCalled();
   });
 
   it("falha do financeiro NÃO derruba o movimento do negócio", async () => {
-    molde.recorrenciaDoNegocio.mockRejectedValueOnce(new Error("banco fora"));
+    financeiroDuravel.drain.mockRejectedValueOnce(new Error("banco fora"));
 
     const devolvido = (await moveLeadHandler(
       bancoFalso({ etapa: { is_won: true }, recurringValueCents: 50_000 }) as never,

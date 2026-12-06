@@ -115,6 +115,72 @@ describe("Telegram follow-up reactivity claim fence", () => {
     expect(db.updateEnrollment).not.toHaveBeenCalled();
   });
 
+  it("moves a stage-change card through the Telegram claim RPC before applying the reply reaction", async () => {
+    const db = client(async () => true);
+    const fromStage = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const toStage = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    db.loadLiveEnrollmentsForContact = vi.fn(async () => [
+      {
+        ...enrollment(),
+        status: "waiting_reply",
+        trigger_config: {
+          kind: "stage_change",
+          params: { stage_id: fromStage },
+          cancel_on_reply: true,
+          move_to_stage_on_reply: toStage,
+        },
+      },
+    ]);
+    db.moverCardAoResponder = vi.fn(async () => ({ ok: true }));
+
+    const result = await applyReactivityEvent(db, () => new Date(), claimedInbound());
+
+    expect(result).toEqual({ matched: true, reacted: 2 });
+    expect(db.moverCardAoResponder).toHaveBeenCalledWith({
+      organization_id: IDS.organization,
+      enrollment_id: IDS.enrollment,
+      revision: 7,
+      contact_id: IDS.contact,
+      etapa_de_origem: fromStage,
+      etapa_de_destino: toStage,
+      idempotency_key: `reactivity:${IDS.event}:${IDS.enrollment}:move_to_stage`,
+      claim: {
+        event_id: IDS.event,
+        claim_token: IDS.token,
+        organization_id: IDS.organization,
+        archive_id: IDS.archive,
+        channel_session_id: IDS.session,
+        message_id: IDS.message,
+        contact_id: IDS.contact,
+        conversation_id: IDS.conversation,
+      },
+    });
+    expect(db.insertEnrollmentEvent).not.toHaveBeenCalled();
+    expect(db.updateEnrollment).not.toHaveBeenCalled();
+  });
+
+  it("fails closed before any effect when a claimed stage move has no writer", async () => {
+    const db = client(async () => true);
+    db.moverCardAoResponder = undefined;
+    db.loadLiveEnrollmentsForContact = vi.fn(async () => [
+      {
+        ...enrollment(),
+        trigger_config: {
+          kind: "stage_change",
+          params: { stage_id: IDS.node },
+          move_to_stage_on_reply: IDS.message,
+        },
+      },
+    ]);
+
+    await expect(applyReactivityEvent(db, () => new Date(), claimedInbound())).rejects.toThrow(
+      "telegram_followup_stage_move_writer_unavailable",
+    );
+    expect(db.applyClaimedTelegramStep).not.toHaveBeenCalled();
+    expect(db.insertEnrollmentEvent).not.toHaveBeenCalled();
+    expect(db.updateEnrollment).not.toHaveBeenCalled();
+  });
+
   it("fails closed when claim provenance is malformed or the fenced writer is unavailable", async () => {
     const db = client(async () => true);
     const malformed = claimedInbound();

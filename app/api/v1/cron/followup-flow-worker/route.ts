@@ -35,12 +35,18 @@ import { audit } from "@/lib/audit";
 import { invalidarRetrato, recursoTemTrabalho } from "@/lib/cron/piso-ocioso";
 import { logger } from "@/lib/logger";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { createSupabaseAdminClient, runFollowupTick, type FollowupJobRequest, type TickSummary } from "@/lib/followup/engine";
+import {
+  createSupabaseAdminClient,
+  runFollowupTick,
+  type FollowupJobRequest,
+  type TickSummary,
+} from "@/lib/followup/engine";
 import { createSupabaseFollowupGateDb } from "@/lib/followup/agent-followup-gate";
 import { enviarTextoFixoPendente } from "@/lib/followup/enviar-texto-fixo";
 import { encerrarRoteirosVencidos } from "@/lib/followup/atendimento";
 import { createSupabaseSilenceSweepDb, runSilenceSweep } from "@/lib/followup/silence-sweep";
 import { autorizaCron } from "@/lib/auth/cron-auth";
+import { drainStageFinanceIntents } from "@/lib/financeiro/drain-stage-finance-intents";
 
 export const dynamic = "force-dynamic";
 
@@ -108,7 +114,10 @@ async function handle(req: NextRequest): Promise<Response> {
       summary = await runFollowupTick(deps);
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
-      logger.error("[followup-flow-worker.cron] runFollowupTick threw", { error: detail, requestId });
+      logger.error("[followup-flow-worker.cron] runFollowupTick threw", {
+        error: detail,
+        requestId,
+      });
       return fail("internal_error", detail, 500, { requestId });
     }
   }
@@ -178,7 +187,11 @@ async function handle(req: NextRequest): Promise<Response> {
       // para evitar (ver "Audit log" no CLAUDE.md, o histórico do
       // routing-worker/attendant-heartbeat).
       if (sweepSummary.enrolled) houveMovimento = true;
-      if (sweepSummary.enrolled || sweepSummary.pointers_gated_out || sweepSummary.skipped_existing) {
+      if (
+        sweepSummary.enrolled ||
+        sweepSummary.pointers_gated_out ||
+        sweepSummary.skipped_existing
+      ) {
         void audit({
           action: "followup.silence_sweep_run",
           organizationId: null,
@@ -191,7 +204,10 @@ async function handle(req: NextRequest): Promise<Response> {
       // Sweep falhando NUNCA aborta o tick — a resposta abaixo já reflete o
       // resultado de runFollowupTick, que rodou (e foi auditado) antes disto.
       const detail = err instanceof Error ? err.message : String(err);
-      logger.error("[followup-flow-worker.cron] runSilenceSweep threw", { error: detail, requestId });
+      logger.error("[followup-flow-worker.cron] runSilenceSweep threw", {
+        error: detail,
+        requestId,
+      });
     }
   }
 
@@ -210,7 +226,10 @@ async function handle(req: NextRequest): Promise<Response> {
     }
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    logger.error("[followup-flow-worker.cron] encerrarRoteirosVencidos threw", { error: detail, requestId });
+    logger.error("[followup-flow-worker.cron] encerrarRoteirosVencidos threw", {
+      error: detail,
+      requestId,
+    });
   }
 
   // ponytail: instalação sem `agent-worker` (relógio HTTP, cron puro) não tem
@@ -222,8 +241,22 @@ async function handle(req: NextRequest): Promise<Response> {
       await enviarTextoFixoPendente(admin);
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
-      logger.error("[followup-flow-worker.cron] enviarTextoFixoPendente threw", { error: detail, requestId });
+      logger.error("[followup-flow-worker.cron] enviarTextoFixoPendente threw", {
+        error: detail,
+        requestId,
+      });
     }
+  }
+
+  let stageFinanceIntents = { claimed: 0, completed: 0, retrying: 0, dead: 0, claim_lost: 0 };
+  try {
+    stageFinanceIntents = await drainStageFinanceIntents(admin, 10);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    logger.error("[followup-flow-worker.cron] drainStageFinanceIntents threw", {
+      error: detail,
+      requestId,
+    });
   }
 
   // Depois de TODAS as etapas que criam trabalho — varredura, tick e dreno —,
@@ -235,9 +268,14 @@ async function handle(req: NextRequest): Promise<Response> {
     {
       ...summary,
       confirmation_sweep: confirmationSweep,
+      lead_stage_finance_intents: stageFinanceIntents,
       // Diz, sem ambiguidade, se a rodada rodou: tick de minuto com três `false`
       // aqui é "nada ligado nesta instalação", não "o motor falhou calado".
-      recursos: { followup: followupLigado, followup_silencio: silencioLigado, fila_followup: filaLigada },
+      recursos: {
+        followup: followupLigado,
+        followup_silencio: silencioLigado,
+        fila_followup: filaLigada,
+      },
     },
     { requestId },
   );

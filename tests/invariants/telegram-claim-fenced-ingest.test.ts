@@ -427,6 +427,25 @@ function applyClaimedMatchReplyBatch(
   )::text`);
 }
 
+function moveLeadUnderTelegramClaim(
+  f: ReturnType<typeof fixture>,
+  token: string,
+  messageId: string,
+  contactId: string,
+  conversationId: string,
+  lead: ReturnType<typeof createLeadFixture>,
+  enrollmentId: string,
+  targetStageId: string,
+  idempotencyKey: string,
+  sourceStageId = lead.sourceStageId,
+): string {
+  return sql(`select public.fn_telegram_followup_move_stage_claimed(
+    '${f.eventId}', '${token}', '${f.organizationId}', '${f.archiveId}', '${f.sessionId}',
+    '${messageId}', '${contactId}', '${conversationId}', '${sourceStageId}',
+    '${targetStageId}', '${enrollmentId}', 1, '${idempotencyKey}'
+  )::text`);
+}
+
 function openFollowupClarification(
   f: ReturnType<typeof fixture>,
   token: string,
@@ -601,6 +620,220 @@ function settle(f: ReturnType<typeof fixture>, token: string): string {
 }
 
 describe("Telegram P05.1: cada write core exige o claim vigente", () => {
+  it("restringe o writer interno de etapa ao service role", () => {
+    expect(
+      sql(`select
+        has_function_privilege('service_role',
+          'public.fn_crm_lead_stage_transition_write(uuid,uuid,timestamp with time zone,uuid,uuid,numeric,text,text,text,text,jsonb,jsonb,uuid,uuid)',
+          'EXECUTE')::text || ':' ||
+        has_function_privilege('anon',
+          'public.fn_crm_lead_stage_transition_write(uuid,uuid,timestamp with time zone,uuid,uuid,numeric,text,text,text,text,jsonb,jsonb,uuid,uuid)',
+          'EXECUTE')::text || ':' ||
+        has_function_privilege('authenticated',
+          'public.fn_crm_lead_stage_transition_write(uuid,uuid,timestamp with time zone,uuid,uuid,numeric,text,text,text,text,jsonb,jsonb,uuid,uuid)',
+          'EXECUTE')::text`),
+    ).toBe("true:false:false");
+    expect(
+      sql(`select
+        has_table_privilege('service_role', 'public.crm_lead_stage_finance_intents', 'SELECT')::text || ':' ||
+        has_table_privilege('anon', 'public.crm_lead_stage_finance_intents', 'SELECT')::text || ':' ||
+        has_table_privilege('authenticated', 'public.crm_lead_stage_finance_intents', 'INSERT')::text`),
+    ).toBe("true:false:false");
+    expect(
+      sql(`select
+        has_function_privilege('service_role',
+          'public.fn_claim_crm_lead_stage_finance_intents(uuid,integer)', 'EXECUTE')::text || ':' ||
+        has_function_privilege('anon',
+          'public.fn_claim_crm_lead_stage_finance_intents(uuid,integer)', 'EXECUTE')::text || ':' ||
+        has_function_privilege('authenticated',
+          'public.fn_retry_crm_lead_stage_finance_intent(uuid,uuid,text)', 'EXECUTE')::text`),
+    ).toBe("true:false:false");
+  });
+
+  it("writer compartilhado executa movimento genérico sem claim e grava evento/timeline", () => {
+    const f = fixture({ text: "generic stage writer" });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    const lead = createLeadFixture(f, ingested.contact_id);
+    const targetStageId = randomUUID();
+    const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
+    sql(`insert into public.crm_stages (
+      id, organization_id, pipeline_id, name, slug, position
+    ) values (
+      '${targetStageId}', '${f.organizationId}', '${lead.pipelineId}',
+      'Comum', 'comum-${suffix}', 3
+    )`);
+    const activity = JSON.stringify({
+      organization_id: f.organizationId,
+      lead_id: lead.leadId,
+      contact_id: ingested.contact_id,
+      source_module: "crm",
+      source_id: lead.leadId,
+      type: "stage_changed",
+      actor_kind: "system",
+      reason: "Shared stage writer test",
+      payload: {
+        from_stage_id: lead.sourceStageId,
+        to_stage_id: targetStageId,
+        pipeline_id: lead.pipelineId,
+      },
+    }).replaceAll("'", "''");
+    const resultOutput = sql(`begin;
+        set local role service_role;
+        select public.fn_crm_lead_stage_transition_write(
+          '${f.organizationId}', '${lead.leadId}', '${lead.expectedUpdatedAt}',
+          '${lead.sourceStageId}', '${targetStageId}', 1000,
+          null, null, 'generic_test', 'req-shared-writer',
+          '{"actor_type":"system"}'::jsonb, '${activity}'::jsonb, null, null
+        )::text;
+        commit;`);
+    const resultLine = resultOutput.split(/\r?\n/).find((line) => line.trim().startsWith("{"));
+    expect(resultLine).toBeDefined();
+    const result = JSON.parse(resultLine!);
+    expect(result).toMatchObject({
+      lead: { id: lead.leadId, stage_id: targetStageId },
+      event_error: null,
+      activity_error: null,
+    });
+    expect(
+      sql(`select
+        (select count(*) from public.event_log
+          where organization_id='${f.organizationId}' and event_type='lead.stage_changed'
+            and entity_kind='crm_lead' and entity_id='${lead.leadId}')::text || ':' ||
+        (select count(*) from public.crm_lead_activities
+          where organization_id='${f.organizationId}' and lead_id='${lead.leadId}'
+            and reason='Shared stage writer test')::text`),
+    ).toBe("1:1");
+  });
+
+  it("grava intent financeira atômica e a claim respeita ordem por lead", () => {
+    const f = fixture({ text: "generic terminal stage writer" });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    const lead = createLeadFixture(f, ingested.contact_id);
+    const wonStageId = randomUUID();
+    const secondIntentId = randomUUID();
+    const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
+    sql(`insert into public.crm_stages (
+      id, organization_id, pipeline_id, name, slug, position, is_won
+    ) values (
+      '${wonStageId}', '${f.organizationId}', '${lead.pipelineId}',
+      'Ganho', 'ganho-${suffix}', 3, true
+    )`);
+    const activity = JSON.stringify({
+      organization_id: f.organizationId,
+      lead_id: lead.leadId,
+      contact_id: ingested.contact_id,
+      source_module: "crm",
+      source_id: lead.leadId,
+      type: "stage_changed",
+      actor_kind: "system",
+      reason: "Terminal stage with durable finance intent",
+      payload: { from_stage_id: lead.sourceStageId, to_stage_id: wonStageId },
+    }).replaceAll("'", "''");
+    sql(`begin;
+      set local role service_role;
+      select public.fn_crm_lead_stage_transition_write(
+        '${f.organizationId}', '${lead.leadId}', '${lead.expectedUpdatedAt}',
+        '${lead.sourceStageId}', '${wonStageId}', 1000,
+        null, null, 'generic_test', 'req-terminal-writer',
+        '{"actor_type":"system"}'::jsonb, '${activity}'::jsonb, null, null
+      )::text;
+      commit;`);
+
+    const created = JSON.parse(
+      sql(`select json_build_object(
+        'status', status, 'request_id', request_id, 'won', destination_is_won,
+        'lead_id', lead_id, 'attempts', attempts
+      )::text from public.crm_lead_stage_finance_intents
+       where organization_id='${f.organizationId}' and lead_id='${lead.leadId}'`),
+    );
+    expect(created).toEqual({
+      status: "pending",
+      request_id: "req-terminal-writer",
+      won: true,
+      lead_id: lead.leadId,
+      attempts: 0,
+    });
+
+    sql(`set role service_role; insert into public.crm_lead_stage_finance_intents (
+      id, organization_id, lead_id, transition_key, request_id, pipeline_id,
+      from_stage_id, to_stage_id, destination_is_won, destination_is_lost, service_origin
+    ) values (
+      '${secondIntentId}', '${f.organizationId}', '${lead.leadId}', 'second', 'req-second',
+      '${lead.pipelineId}', '${lead.sourceStageId}', '${wonStageId}', true, false, 'test'
+    ); reset role;`);
+    const claim = () =>
+      JSON.parse(
+        sql(`select json_build_object('id', id, 'token', claim_token, 'status', status)::text
+          from public.fn_claim_crm_lead_stage_finance_intents('${randomUUID()}', 10)`),
+      );
+    const firstClaim = claim();
+    expect(firstClaim).toMatchObject({ status: "running" });
+    expect(firstClaim.id).not.toBe(secondIntentId);
+    expect(
+      sql(
+        `select count(*) from public.fn_claim_crm_lead_stage_finance_intents('${randomUUID()}', 10)`,
+      ),
+    ).toBe("0");
+    expect(
+      sql(
+        `select public.fn_finish_crm_lead_stage_finance_intent('${firstClaim.id}', '${randomUUID()}')::text`,
+      ),
+    ).toBe("false");
+    sql(`set role service_role;
+      update public.crm_lead_stage_finance_intents
+        set locked_at=now() - interval '3 minutes'
+        where id='${firstClaim.id}';
+      reset role;`);
+    const reclaimed = claim();
+    expect(reclaimed).toMatchObject({ id: firstClaim.id, status: "running" });
+    expect(reclaimed.token).not.toBe(firstClaim.token);
+    expect(
+      sql(
+        `select public.fn_finish_crm_lead_stage_finance_intent('${firstClaim.id}', '${firstClaim.token}')::text`,
+      ),
+    ).toBe("false");
+    expect(
+      sql(
+        `select public.fn_finish_crm_lead_stage_finance_intent('${reclaimed.id}', '${reclaimed.token}')::text`,
+      ),
+    ).toBe("true");
+    const secondClaim = claim();
+    expect(secondClaim).toMatchObject({ id: secondIntentId, status: "running" });
+    expect(
+      sql(`select public.fn_retry_crm_lead_stage_finance_intent(
+        '${secondClaim.id}', '${secondClaim.token}', 'transient_test_error'
+      )::text`),
+    ).toBe("pending");
+    expect(
+      JSON.parse(
+        sql(`select json_build_object(
+          'status', status, 'attempts', attempts, 'error', last_error,
+          'unlocked', locked_by is null and locked_at is null and claim_token is null
+        )::text from public.crm_lead_stage_finance_intents where id='${secondIntentId}'`),
+      ),
+    ).toMatchObject({
+      status: "pending",
+      attempts: 1,
+      error: "transient_test_error",
+      unlocked: true,
+    });
+    sql(`set role service_role;
+      update public.crm_lead_stage_finance_intents
+        set attempts=7, run_after=now() - interval '1 second'
+        where id='${secondIntentId}';
+      reset role;`);
+    const eighthClaim = claim();
+    expect(eighthClaim).toMatchObject({ id: secondIntentId, status: "running" });
+    expect(
+      sql(`select public.fn_retry_crm_lead_stage_finance_intent(
+        '${eighthClaim.id}', '${eighthClaim.token}', 'repeated_test_error'
+      )::text`),
+    ).toBe("dead");
+    expect(
+      sql(`select status from public.crm_lead_stage_finance_intents where id='${secondIntentId}'`),
+    ).toBe("dead");
+  });
+
   it("versiona a política organizacional sem sobrescrever outras preferências", () => {
     const f = fixture();
     sql(`update public.organizations
@@ -2628,5 +2861,146 @@ describe("Telegram P05.1: cada write core exige o claim vigente", () => {
     ).toMatchObject({ status: "not_first_inbound", replayed: false });
     expect(snapshot()).toEqual(beforeOutOfOrder);
     expect(settle(f, f.tokenA)).toBe("1");
+  });
+
+  it("claim antigo não move o lead nem grava evento/atividade de etapa", () => {
+    const f = fixture({ text: "resposta de estágio" });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    const lead = createLeadFixture(f, ingested.contact_id);
+    const enrollmentId = createFollowupEnrollment(f, ingested.contact_id, ingested.conversation_id);
+    const targetStageId = randomUUID();
+    const idempotencyKey = `reactivity:${f.eventId}:${enrollmentId}:move_to_stage`;
+    const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
+    sql(`
+      insert into public.crm_stages (
+        id, organization_id, pipeline_id, name, slug, position
+      ) values (
+        '${targetStageId}', '${f.organizationId}', '${lead.pipelineId}',
+        'Negociação', 'negociacao-${suffix}', 3
+      );
+      update public.event_log set claim_token='${f.tokenB}'
+       where id='${f.eventId}' and organization_id='${f.organizationId}'
+         and status='processing' and claim_token='${f.tokenA}';
+    `);
+
+    expect(() =>
+      moveLeadUnderTelegramClaim(
+        f,
+        f.tokenA,
+        ingested.message_id,
+        ingested.contact_id,
+        ingested.conversation_id,
+        lead,
+        enrollmentId,
+        targetStageId,
+        idempotencyKey,
+      ),
+    ).toThrow(/event_log_claim_lost/);
+
+    expect(
+      JSON.parse(
+        sql(`select json_build_object(
+          'stage_id', (select stage_id from public.crm_leads
+            where id='${lead.leadId}' and organization_id='${f.organizationId}'),
+          'stage_events', (select count(*) from public.event_log
+            where organization_id='${f.organizationId}' and event_type='lead.stage_changed'
+              and entity_kind='crm_lead' and entity_id='${lead.leadId}'),
+          'activities', (select count(*) from public.crm_lead_activities
+            where organization_id='${f.organizationId}' and lead_id='${lead.leadId}'
+              and type='stage_changed')
+        )::text`),
+      ),
+    ).toEqual({ stage_id: lead.sourceStageId, stage_events: 0, activities: 0 });
+  });
+
+  it("move de etapa sob claim grava trilha e evento atomicamente e replay não duplica", () => {
+    const f = fixture({ text: "resposta autorizada de estágio" });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    const lead = createLeadFixture(f, ingested.contact_id);
+    const enrollmentId = createFollowupEnrollment(f, ingested.contact_id, ingested.conversation_id);
+    const targetStageId = randomUUID();
+    const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
+    const idempotencyKey = `reactivity:${f.eventId}:${enrollmentId}:move_to_stage`;
+    sql(`insert into public.crm_stages (
+      id, organization_id, pipeline_id, name, slug, position
+    ) values (
+      '${targetStageId}', '${f.organizationId}', '${lead.pipelineId}',
+      'Negociação', 'negociacao-${suffix}', 3
+    )`);
+
+    const apply = () =>
+      JSON.parse(
+        moveLeadUnderTelegramClaim(
+          f,
+          f.tokenA,
+          ingested.message_id,
+          ingested.contact_id,
+          ingested.conversation_id,
+          lead,
+          enrollmentId,
+          targetStageId,
+          idempotencyKey,
+        ),
+      );
+    expect(apply()).toMatchObject({ status: "applied", lead_id: lead.leadId });
+    expect(apply()).toMatchObject({ status: "already_applied", lead_id: lead.leadId });
+    expect(
+      JSON.parse(
+        sql(`select json_build_object(
+          'stage_id', (select stage_id from public.crm_leads
+            where id='${lead.leadId}' and organization_id='${f.organizationId}'),
+          'stage_events', (select count(*) from public.event_log
+            where organization_id='${f.organizationId}' and event_type='lead.stage_changed'
+              and entity_kind='crm_lead' and entity_id='${lead.leadId}'),
+          'activities', (select count(*) from public.crm_lead_activities
+            where organization_id='${f.organizationId}' and lead_id='${lead.leadId}'
+              and type='stage_changed'),
+          'followup_receipts', (select count(*) from public.followup_enrollment_events
+            where organization_id='${f.organizationId}' and enrollment_id='${enrollmentId}'
+              and idempotency_key='${idempotencyKey}')
+        )::text`),
+      ),
+    ).toEqual({ stage_id: targetStageId, stage_events: 1, activities: 1, followup_receipts: 1 });
+  });
+
+  it("recusa sem negócio na etapa com recibo claim-aware idempotente", () => {
+    const f = fixture({ text: "resposta sem negócio na etapa" });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    const lead = createLeadFixture(f, ingested.contact_id);
+    const enrollmentId = createFollowupEnrollment(f, ingested.contact_id, ingested.conversation_id);
+    const targetStageId = randomUUID();
+    const missingSourceStageId = randomUUID();
+    const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
+    const idempotencyKey = `reactivity:${f.eventId}:${enrollmentId}:move_to_stage`;
+    sql(`insert into public.crm_stages (
+      id, organization_id, pipeline_id, name, slug, position
+    ) values (
+      '${targetStageId}', '${f.organizationId}', '${lead.pipelineId}',
+      'Negociação', 'negociacao-${suffix}', 3
+    )`);
+
+    const apply = () =>
+      JSON.parse(
+        moveLeadUnderTelegramClaim(
+          f,
+          f.tokenA,
+          ingested.message_id,
+          ingested.contact_id,
+          ingested.conversation_id,
+          lead,
+          enrollmentId,
+          targetStageId,
+          idempotencyKey,
+          missingSourceStageId,
+        ),
+      );
+    expect(apply()).toMatchObject({ status: "rejected", reason: "sem_negocio_na_etapa" });
+    expect(apply()).toMatchObject({ status: "rejected", reason: "sem_negocio_na_etapa" });
+    expect(
+      sql(`select count(*) from public.followup_enrollment_events
+        where organization_id='${f.organizationId}'
+          and enrollment_id='${enrollmentId}'
+          and event_type='move_to_stage_on_reply_failed'`),
+    ).toBe("1");
   });
 });

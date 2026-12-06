@@ -65,10 +65,12 @@ export interface FechoQueMoveARecorrencia {
   requestId?: string | null;
 }
 
+export type ResultadoDoFechoFinanceiro = { ok: true } | { ok: false; error: string };
+
 /**
- * Move a recorrência do negócio por causa de um fecho. Não lança, nunca:
- * o retorno é `void` de propósito para ninguém tratar o desfecho como parte do
- * movimento — o card já moveu.
+ * Move a recorrência do negócio por causa de um fecho. Nunca lança. O resultado
+ * estruturado permite que uma outbox durável retente falhas transitórias sem
+ * transformar o efeito financeiro em parte da resposta do movimento.
  *
  * `cliente` existe para quem já tem um admin client em mãos (o
  * `moveLeadHandler` cria o dele para o evento). Ausente, o módulo usa
@@ -81,10 +83,10 @@ export interface FechoQueMoveARecorrencia {
 export async function moveARecorrenciaNoFecho(
   entrada: FechoQueMoveARecorrencia,
   cliente?: SupabaseClient,
-): Promise<void> {
+): Promise<ResultadoDoFechoFinanceiro> {
   // Etapa comum não fecha nada: um card em "Proposta" não tem recorrência a
   // criar nem a desativar. Sai antes de qualquer ida ao banco.
-  if (!entrada.etapa.is_won && !entrada.etapa.is_lost) return;
+  if (!entrada.etapa.is_won && !entrada.etapa.is_lost) return { ok: true };
 
   try {
     const supabase = cliente ?? createAdminClient();
@@ -93,7 +95,7 @@ export async function moveARecorrenciaNoFecho(
       // Sem valor mensal declarado não há receita recorrente: o caminho comum
       // do ganho é o valor único. `null`/ausente nem chega ao banco.
       const valor = entrada.valorRecorrente;
-      if (valor === null || valor === undefined) return;
+      if (valor === null || valor === undefined) return { ok: true };
 
       const desfecho = await recorrenciaDoNegocio(supabase, {
         organizationId: entrada.organizationId,
@@ -110,8 +112,9 @@ export async function moveARecorrenciaNoFecho(
           lead_id: entrada.leadId,
           erro: desfecho.erro,
         });
+        return { ok: false, error: "recorrencia_do_negocio_falhou" };
       }
-      return;
+      return { ok: true };
     }
 
     const desfecho = await desativaRecorrenciaDoNegocio(supabase, {
@@ -124,7 +127,9 @@ export async function moveARecorrenciaNoFecho(
         lead_id: entrada.leadId,
         erro: desfecho.erro,
       });
+      return { ok: false, error: "desativacao_da_recorrencia_falhou" };
     }
+    return { ok: true };
   } catch (erro) {
     // Inclui o próprio `createAdminClient`: sem service role configurada, o
     // financeiro fica de fora e o movimento continua.
@@ -133,5 +138,6 @@ export async function moveARecorrenciaNoFecho(
       lead_id: entrada.leadId,
       erro: erro instanceof Error ? erro.message : String(erro),
     });
+    return { ok: false, error: "financeiro_do_fecho_lancou" };
   }
 }

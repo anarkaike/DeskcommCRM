@@ -81,7 +81,11 @@ export const RESUME_GRACE_MS = 30 * 60_000;
  * INCLUI o dormente de propósito: 28 dias de gente invisível seria uma ilha.
  * Duas listas parecidas com significados diferentes; o nome daqui diz qual é.
  */
-export const LIVE_STATUSES: readonly EnrollmentStatus[] = ["active", "waiting_reply", "paused_handoff"];
+export const LIVE_STATUSES: readonly EnrollmentStatus[] = [
+  "active",
+  "waiting_reply",
+  "paused_handoff",
+];
 
 /**
  * O opt-out alcança o dormente também — e a pausa manual.
@@ -201,16 +205,20 @@ export interface ReactivityAdminClient {
    *
    * `ok:false` NÃO é erro de programação: `sem_negocio_na_etapa` é o contato
    * sem card naquela etapa (caminho normal) e `recusado` é a recusa do escritor
-   * de etapa da casa (`moveLeadHandler`), com a mensagem dele. Os dois viram
-   * linha na trilha da inscrição — o operador vê por que o card não andou.
+   * de etapa compartilhado. No Telegram, a recusa é registrada pelo RPC sob a
+   * claim antes de retornar.
    */
   moverCardAoResponder?(input: {
     organization_id: string;
     enrollment_id: string;
+    revision: number;
     contact_id: string;
     /** A etapa que armou o fluxo — é o card DESTA etapa que se move. */
     etapa_de_origem: string;
     etapa_de_destino: string;
+    idempotency_key: string;
+    /** Claim original do webhook; presente apenas no caminho Telegram. */
+    claim?: TelegramFollowupClaim;
   }): Promise<ResultadoDaMudancaDeEtapa>;
   /**
    * O relógio do BANCO (`fn_agora()`, migration 0147).
@@ -317,8 +325,7 @@ function strOrNull(v: unknown): string | null {
  * reação a uma mensagem recebida não pode derrubar o dreno do `event_log`.
  */
 export type ResultadoDaMudancaDeEtapa =
-  | { ok: true }
-  | { ok: false; motivo: "sem_negocio_na_etapa" | "recusado"; erro?: string };
+  { ok: true } | { ok: false; motivo: "sem_negocio_na_etapa" | "recusado"; erro?: string };
 
 /** A linha de trilha gravada quando a resposta MANDA o card andar. */
 export const EVENTO_DE_MUDANCA_AO_RESPONDER = "move_to_stage_on_reply";
@@ -343,10 +350,7 @@ export const EVENTO_DE_ROBO_IGNORADO = "inbound_de_robo_ignorado";
  * cliente que responde em menos de um minuto: essa primeira resposta não
  * cancela, e a segunda dele já cancela.
  */
-async function inboundEhDeRobo(
-  db: ReactivityAdminClient,
-  row: EventRow,
-): Promise<boolean> {
+async function inboundEhDeRobo(db: ReactivityAdminClient, row: EventRow): Promise<boolean> {
   const payload = row.payload;
   const messageId = strOrNull(payload.message_id);
   const fullBody =
@@ -365,7 +369,10 @@ async function inboundEhDeRobo(
 
   const conversationId = strOrNull(payload.conversation_id);
   if (!messageId || !conversationId || !db.loadInicioDaConversa) return false;
-  const { abertura, primeiraResposta } = await db.loadInicioDaConversa(row.organization_id, conversationId);
+  const { abertura, primeiraResposta } = await db.loadInicioDaConversa(
+    row.organization_id,
+    conversationId,
+  );
   if (abertura === null || primeiraResposta?.id !== messageId) return false;
   return chegouNaJanelaDaSaudacaoAutomatica(raw, [
     { direction: abertura.direction, body: "", sent_at: abertura.sent_at },
@@ -430,13 +437,11 @@ function mudancaAoResponder(raw: unknown): { origem: string; destino: string } |
 }
 
 /**
- * Move o card ao responder, com a trilha ANTES do efeito.
+ * Move o card ao responder com recibo idempotente.
  *
- * A linha idempotente entra primeiro (mesma doutrina de `applyStep` e de
- * `saida-da-etapa.ts`): um re-drain do MESMO evento não move o card duas vezes.
- * O efeito em si é delegado ao `moverCardAoResponder` do client — em produção,
- * o `moveLeadHandler` da casa, o mesmo escritor de etapa do board, do lote, da
- * automação e do nó `move_lead` do próprio fluxo.
+ * No caminho comum, a linha idempotente entra antes do efeito. No Telegram,
+ * writer e recibo são gravados juntos sob a claim original. Um re-drain do
+ * mesmo evento não move o card duas vezes.
  *
  * Falha de MOVE não cancela nada e não sobe: vira linha na trilha da inscrição.
  */
@@ -447,40 +452,52 @@ async function moverCardAoResponder(
   contactId: string,
   mudanca: { origem: string; destino: string },
 ): Promise<boolean> {
-  if (telegramFollowupClaim(row)) {
-    // This writer reaches moveLeadHandler and event_log in separate calls. A
-    // claim check before or after it cannot fence a worker that becomes stale
-    // between those writes. Keep this Telegram branch closed until the lead
-    // stage move has its own transactional claim-aware contract.
-    throw new Error("telegram_followup_stage_move_not_fenced");
-  }
+  const claim = telegramFollowupClaim(row);
   const escritor = db.moverCardAoResponder;
-  if (!escritor) return false;
+  if (!escritor) {
+    if (claim) throw new Error("telegram_followup_stage_move_writer_unavailable");
+    return false;
+  }
 
   const chave = `reactivity:${row.id}:${e.id}:move_to_stage`;
-  const { inserted } = await db.insertEnrollmentEvent({
-    organization_id: row.organization_id,
-    enrollment_id: e.id,
-    node_id: e.current_node_id,
-    event_type: EVENTO_DE_MUDANCA_AO_RESPONDER,
-    payload: { de_stage_id: mudanca.origem, para_stage_id: mudanca.destino },
-    idempotency_key: chave,
-  });
-  if (!inserted) return false;
+  if (!claim) {
+    const { inserted } = await db.insertEnrollmentEvent({
+      organization_id: row.organization_id,
+      enrollment_id: e.id,
+      node_id: e.current_node_id,
+      event_type: EVENTO_DE_MUDANCA_AO_RESPONDER,
+      payload: { de_stage_id: mudanca.origem, para_stage_id: mudanca.destino },
+      idempotency_key: chave,
+    });
+    if (!inserted) return false;
+  }
 
   let resultado: ResultadoDaMudancaDeEtapa;
   try {
     resultado = await escritor({
       organization_id: row.organization_id,
       enrollment_id: e.id,
+      revision: e.revision,
       contact_id: contactId,
       etapa_de_origem: mudanca.origem,
       etapa_de_destino: mudanca.destino,
+      idempotency_key: chave,
+      ...(claim ? { claim } : {}),
     });
   } catch (err) {
-    resultado = { ok: false, motivo: "recusado", erro: err instanceof Error ? err.message : String(err) };
+    // A falha de claim precisa subir para o dreno; convertê-la em recusa
+    // permitiria que um worker obsoleto continuasse aplicando efeitos.
+    if (claim) throw err;
+    resultado = {
+      ok: false,
+      motivo: "recusado",
+      erro: err instanceof Error ? err.message : String(err),
+    };
   }
   if (resultado.ok) return true;
+  // O wrapper claim-aware já grava o recibo de recusa sob a claim. Uma escrita
+  // adicional pelo client aqui seria uma trilha sem fencing.
+  if (claim) return false;
 
   // A recusa NÃO é silêncio: quem montou o fluxo vê, na trilha da inscrição,
   // que o card não andou e por quê. Chave própria (`:falha`) para o replay não
@@ -556,7 +573,11 @@ async function applyStep(
   return true;
 }
 
-function cancelPatch(clock: () => Date, outcome: EnrollmentOutcome, cancelReason: string): EnrollmentPatch {
+function cancelPatch(
+  clock: () => Date,
+  outcome: EnrollmentOutcome,
+  cancelReason: string,
+): EnrollmentPatch {
   return {
     status: "cancelled",
     outcome,
@@ -670,11 +691,12 @@ async function reactToInbound(
   if (
     telegramFollowupClaim(row) &&
     !opcoes.semAcordar &&
-    [...waitingReply, ...esperaAtiva].some((e) => mudancaAoResponder(e.trigger_config))
+    [...waitingReply, ...esperaAtiva].some((e) => mudancaAoResponder(e.trigger_config)) &&
+    !db.moverCardAoResponder
   ) {
-    // Fail before applying any per-enrollment effect: the stage writer is not
-    // yet fenced and must not leave a partial reaction behind.
-    throw new Error("telegram_followup_stage_move_not_fenced");
+    // Fail before applying any per-enrollment effect if an adapter omits the
+    // transactional stage writer.
+    throw new Error("telegram_followup_stage_move_writer_unavailable");
   }
   // Só pergunta (e só paga as idas ao banco) quando alguém ali cancela na resposta.
   const inboundDeRobo =
@@ -811,7 +833,9 @@ async function reactToHandoffOpen(
   const conversationId = strOrNull(row.payload.conversation_id);
   if (!conversationId) return { matched: false, reacted: 0 };
 
-  const contactId = strOrNull(row.payload.contact_id) ?? (await db.loadConversationContactId(row.organization_id, conversationId));
+  const contactId =
+    strOrNull(row.payload.contact_id) ??
+    (await db.loadConversationContactId(row.organization_id, conversationId));
   if (!contactId) return { matched: true, reacted: 0 };
 
   const live = await db.loadLiveEnrollmentsForContact(row.organization_id, contactId);
@@ -846,7 +870,12 @@ async function reactToHandoffOpen(
       key,
       "handoff_paused",
       { prior_status: e.status },
-      { status: "paused_handoff", next_eval_at: null, claimed_until: null, updated_at: clock().toISOString() },
+      {
+        status: "paused_handoff",
+        next_eval_at: null,
+        claimed_until: null,
+        updated_at: clock().toISOString(),
+      },
     );
     if (applied) reacted++;
   }
@@ -865,7 +894,9 @@ async function reactToHandoffClose(
   const conversationId = strOrNull(row.payload.conversation_id);
   const contactId =
     strOrNull(row.payload.contact_id) ??
-    (conversationId ? await db.loadConversationContactId(row.organization_id, conversationId) : null);
+    (conversationId
+      ? await db.loadConversationContactId(row.organization_id, conversationId)
+      : null);
   if (!contactId) return { matched: false, reacted: 0 };
 
   const live = await db.loadLiveEnrollmentsForContact(row.organization_id, contactId);
@@ -882,7 +913,12 @@ async function reactToHandoffClose(
       key,
       "handoff_resumed",
       {},
-      { status: "active", next_eval_at: nextEvalAt, claimed_until: null, updated_at: clock().toISOString() },
+      {
+        status: "active",
+        next_eval_at: nextEvalAt,
+        claimed_until: null,
+        updated_at: clock().toISOString(),
+      },
     );
     if (applied) reacted++;
   }
@@ -1111,17 +1147,48 @@ export function createSupabaseReactivityClient(admin: SupabaseClient): Reactivit
      * recusado por desenho, então "o mais recente de qualquer funil" terminaria
      * em recusa muda).
      *
-     * O escritor é o `moveLeadHandler` da casa — o MESMO do board, do lote, da
-     * automação e do nó `move_lead` do próprio fluxo: valida etapa, organização,
-     * troca de funil e negócio encerrado, além de emitir `lead.stage_changed`.
-     * O ator é o próprio enrollment (`followup:<id>`), como no `move_lead`: com
-     * isso `saida-da-etapa.ts` POUPA esta inscrição, e o fluxo que move o card e
-     * depois fala dele não morre por ter sido obedecido.
+     * O caminho comum usa `moveLeadHandler`, o mesmo escritor do board, lote,
+     * automação e nó `move_lead`. Sob claim Telegram, o wrapper transacional
+     * aplica as validações de organização/funil e grava evento, atividade,
+     * auditoria e recibo juntos. O ator é o próprio enrollment (`followup:<id>`):
+     * `saida-da-etapa.ts` poupa a inscrição que acionou o movimento.
      *
      * A recusa sobe como `ok:false` (não como exceção): quem chama registra o
      * motivo na trilha da inscrição.
      */
     async moverCardAoResponder(input) {
+      if (input.claim) {
+        const { data, error } = await admin.rpc(
+          "fn_telegram_followup_move_stage_claimed" as never,
+          {
+            p_event_id: input.claim.event_id,
+            p_claim_token: input.claim.claim_token,
+            p_organization_id: input.organization_id,
+            p_archive_id: input.claim.archive_id,
+            p_channel_session_id: input.claim.channel_session_id,
+            p_message_id: input.claim.message_id,
+            p_contact_id: input.claim.contact_id,
+            p_conversation_id: input.claim.conversation_id,
+            p_from_stage_id: input.etapa_de_origem,
+            p_to_stage_id: input.etapa_de_destino,
+            p_enrollment_id: input.enrollment_id,
+            p_revision: input.revision,
+            p_idempotency_key: input.idempotency_key,
+          } as never,
+        );
+        if (error) throw new Error(error.message);
+        const result = data as { status?: unknown } | null;
+        if (
+          !result ||
+          !["applied", "already_applied", "rejected"].includes(String(result.status))
+        ) {
+          throw new Error("telegram_followup_stage_move_result_invalid");
+        }
+        return result.status === "rejected"
+          ? { ok: false, motivo: "sem_negocio_na_etapa" }
+          : { ok: true };
+      }
+
       const { data: lead, error } = await admin
         .from("crm_leads")
         .select("id")
@@ -1145,7 +1212,11 @@ export function createSupabaseReactivityClient(admin: SupabaseClient): Reactivit
           to_stage_id: input.etapa_de_destino,
         });
       } catch (err) {
-        return { ok: false, motivo: "recusado", erro: err instanceof Error ? err.message : String(err) };
+        return {
+          ok: false,
+          motivo: "recusado",
+          erro: err instanceof Error ? err.message : String(err),
+        };
       }
       return { ok: true };
     },

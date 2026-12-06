@@ -16,12 +16,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // infere `{ estado: string }` e o caso de falha (`estado: "falhou", erro`) não
 // compila — foi assim que o `verify-parte` pegou o TS2353 (#3602, fatia 5).
 const financeiro = vi.hoisted(() => ({
-  recorrenciaDoNegocio: vi.fn(
-    async (): Promise<{ estado: string; erro?: string }> => ({ estado: "criado" }),
-  ),
-  desativaRecorrenciaDoNegocio: vi.fn(
-    async (): Promise<{ estado: string; erro?: string }> => ({ estado: "desativado" }),
-  ),
+  recorrenciaDoNegocio: vi.fn(async (): Promise<{ estado: string; erro?: string }> => ({
+    estado: "criado",
+  })),
+  desativaRecorrenciaDoNegocio: vi.fn(async (): Promise<{ estado: string; erro?: string }> => ({
+    estado: "desativado",
+  })),
 }));
 vi.mock("@/lib/financeiro/recorrencia-do-negocio", () => financeiro);
 
@@ -117,10 +117,13 @@ describe("moveARecorrenciaNoFecho", () => {
     });
 
     expect(financeiro.desativaRecorrenciaDoNegocio).toHaveBeenCalledTimes(1);
-    expect(financeiro.desativaRecorrenciaDoNegocio).toHaveBeenCalledWith({ admin: true }, {
-      organizationId: ORG,
-      leadId: LEAD,
-    });
+    expect(financeiro.desativaRecorrenciaDoNegocio).toHaveBeenCalledWith(
+      { admin: true },
+      {
+        organizationId: ORG,
+        leadId: LEAD,
+      },
+    );
     expect(financeiro.recorrenciaDoNegocio).not.toHaveBeenCalled();
   });
 
@@ -133,7 +136,7 @@ describe("moveARecorrenciaNoFecho", () => {
         etapa: { is_won: true, is_lost: false },
         valorRecorrente: 50_000,
       }),
-    ).resolves.toBeUndefined();
+    ).resolves.toEqual({ ok: false, error: "recorrencia_do_negocio_falhou" });
     expect(console.error).toHaveBeenCalled();
   });
 
@@ -142,7 +145,7 @@ describe("moveARecorrenciaNoFecho", () => {
 
     await expect(
       moveARecorrenciaNoFecho({ ...base, etapa: { is_won: false, is_lost: true } }),
-    ).resolves.toBeUndefined();
+    ).resolves.toEqual({ ok: false, error: "financeiro_do_fecho_lancou" });
     expect(console.error).toHaveBeenCalled();
   });
 
@@ -157,7 +160,7 @@ describe("moveARecorrenciaNoFecho", () => {
         etapa: { is_won: true, is_lost: false },
         valorRecorrente: 50_000,
       }),
-    ).resolves.toBeUndefined();
+    ).resolves.toEqual({ ok: false, error: "financeiro_do_fecho_lancou" });
     // Nem chegou a tentar: o financeiro ficou de fora e o movimento continua.
     expect(financeiro.recorrenciaDoNegocio).not.toHaveBeenCalled();
   });

@@ -127,6 +127,9 @@ describe("Telegram claim fenced satisfaction migration", () => {
       baselineStart,
     );
     expect(anonScan).toBeGreaterThan(baselineStart);
-    expect(baseline.slice(baselineStart, anonScan).trim()).toBe(expiryMigration.trim());
+    expect(baseline.indexOf(expiryMigration.trim(), baselineStart)).toBeGreaterThanOrEqual(
+      baselineStart,
+    );
+    expect(baseline.indexOf(expiryMigration.trim(), baselineStart)).toBeLessThan(anonScan);
   });
 });

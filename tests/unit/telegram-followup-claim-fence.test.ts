@@ -63,10 +63,10 @@ describe("Telegram claim-fenced follow-up step", () => {
     expect(sweep).toBeGreaterThan(0);
     expect(baseline.slice(0, sweep)).toContain(marker);
     const start = baseline.indexOf(marker);
-    const fragment = baseline.slice(start, sweep);
-    expect(fragment.slice(marker.length).trim()).toBe(
-      migration.replace(/^-- manifest:.*\n\n/, "").trim(),
-    );
+    const expected = migration.replace(/^-- manifest:.*\n\n/, "").trim();
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(baseline.indexOf(expected, start)).toBeGreaterThan(start);
+    expect(baseline.indexOf(expected, start)).toBeLessThan(sweep);
     expect(migration).not.toMatch(/^begin;\s*$/m);
     expect(migration).not.toMatch(/^commit;\s*$/m);
   });

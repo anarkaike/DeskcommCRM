@@ -27,7 +27,29 @@ vi.mock("@/lib/audit", () => ({
   audit: vi.fn(async () => undefined),
   isServiceRoleConfigured: vi.fn(() => false),
 }));
+vi.mock("@/lib/financeiro/drain-stage-finance-intents", () => ({
+  drainStageFinanceIntents: vi.fn(async () => ({
+    claimed: 0,
+    completed: 0,
+    retrying: 0,
+    claim_lost: 0,
+  })),
+}));
 vi.mock("@/lib/leads/activity-emitter", () => ({
+  buildLeadActivityRow: vi.fn((input: Record<string, unknown>) => ({
+    organization_id: input.organizationId,
+    lead_id: input.leadId,
+    contact_id: input.contactId ?? null,
+    type: input.type,
+    source_module: input.sourceModule,
+    source_id: input.sourceId ?? null,
+    actor_kind: "user",
+    actor_agent_id: null,
+    performed_by_user_id: "11111111-1111-4111-8111-111111111111",
+    reason: input.reason,
+    evidence: null,
+    payload: input.payload ?? {},
+  })),
   emitLeadActivity: vi.fn(),
   stageChangeReason: () => "movido",
 }));
@@ -38,7 +60,21 @@ vi.mock("@/lib/atendimento/origem", () => ({
   observeServiceOrigin: vi.fn(async () => null),
 }));
 const rpcDoAdmin = vi.hoisted(() =>
-  vi.fn((_funcao: string, _args: unknown) => Promise.resolve({ error: null })),
+  vi.fn((_funcao: string, args: Record<string, unknown>) =>
+    Promise.resolve({
+      error: null,
+      data: {
+        lead: {
+          id: args.p_lead_id,
+          organization_id: args.p_organization_id,
+          stage_id: args.p_to_stage_id,
+          position_in_stage: args.p_position_in_stage,
+          status: "open",
+          updated_at: DEPOIS_DA_ATIVIDADE,
+        },
+      },
+    }),
+  ),
 );
 vi.mock("@/lib/supabase/admin", () => ({
   createAdminClient: vi.fn(() => ({ rpc: rpcDoAdmin })),
@@ -218,26 +254,31 @@ describe("moveLeadHandler", () => {
     expect(devolvido.stage_id).toBe(ETAPA_B);
   });
 
-  it("o evento `lead.stage_changed` leva o status que o gatilho do UPDATE escreveu", async () => {
-    // O `status` do emit_event lia a RELEITURA. Com ela no fim, ler dali seria
-    // amarrar o evento à ordem da releitura — e o valor já está no retorno do
-    // próprio UPDATE, porque `trg_crm_lead_close_on_stage` é BEFORE.
-    //
-    // O caso anterior deste arquivo afirmava sobre o lead DEVOLVIDO, não sobre o
-    // evento que o título nomeia — e o `status` do lead lido ANTES do UPDATE
-    // ("open") passava igual. Aqui o UPDATE devolve "won" (o gatilho fechou o
-    // negócio), então só o valor do UPDATE satisfaz a asserção.
-    await moveLeadHandler(bancoFalso("won") as never, ctx, LEAD, {
-      to_stage_id: ETAPA_B,
+  it("devolve o status final produzido pelo writer transacional", async () => {
+    vi.mocked(rpcDoAdmin).mockResolvedValueOnce({
+      error: null,
+      data: {
+        lead: {
+          id: LEAD,
+          organization_id: ORG,
+          stage_id: ETAPA_B,
+          position_in_stage: 1000,
+          status: "won",
+          updated_at: DEPOIS_DA_ATIVIDADE,
+        },
+      },
     });
+    const devolvido = (await moveLeadHandler(bancoFalso("won") as never, ctx, LEAD, {
+      to_stage_id: ETAPA_B,
+    })) as { status: string };
 
     expect(rpcDoAdmin).toHaveBeenCalledWith(
-      "emit_event",
+      "fn_crm_lead_stage_transition_write",
       expect.objectContaining({
-        p_event_type: "lead.stage_changed",
-        p_payload: expect.objectContaining({ status: "won" }),
+        p_to_stage_id: ETAPA_B,
       }),
     );
+    expect(devolvido.status).toBe("won");
   });
 
   // ── A MESMA ETAPA PASSA ────────────────────────────────────────────────────

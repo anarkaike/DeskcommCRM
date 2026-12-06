@@ -19,7 +19,11 @@ import { audit } from "@/lib/audit";
 import { metadataDoModulo } from "@/lib/audit/ator-modulo";
 import { traduzir } from "@/lib/i18n/dicionario";
 import { resolveOwnerPatch, type OwnerPatch, type OwnerPatchInput } from "@/lib/leads/owner-patch";
-import { emitLeadActivity, stageChangeReason } from "@/lib/leads/activity-emitter";
+import {
+  buildLeadActivityRow,
+  emitLeadActivity,
+  stageChangeReason,
+} from "@/lib/leads/activity-emitter";
 import { listaLegivel } from "@/lib/leads/activity-vocabulary";
 import { camposAlterados } from "@/lib/leads/campos-alterados";
 import { etiquetasParaGravar } from "@/lib/leads/etiquetas-do-patch";
@@ -57,7 +61,7 @@ import {
 import { ORIGEM_DA_PLANILHA } from "@/lib/leads/planilha";
 import { registraFalhaDeAtividade } from "@/lib/leads/activity-write-failure";
 import { moedaDaOrganizacao } from "@/lib/catalogo/moeda-da-org";
-import { moveARecorrenciaNoFecho } from "@/lib/financeiro/recorrencia-do-fecho";
+import { drainStageFinanceIntents } from "@/lib/financeiro/drain-stage-finance-intents";
 import { decideMotivoDaPerda, recusaDeMotivoDaPerdaPeloBanco } from "@/lib/leads/motivo-da-perda";
 import { recusaDeCopiaAbertaPeloBanco } from "@/lib/leads/copia-aberta-no-funil";
 import { motivosDaCategoria } from "@/lib/leads/motivos-de-perda-do-funil";
@@ -1819,128 +1823,14 @@ export async function moveLeadHandler(
   const serviceOrigin =
     ctx.serviceOrigin ??
     (await observeServiceOrigin(createAdminClient(), ctx.organization_id, lead.contact_id));
-  const nowIso = new Date().toISOString();
   await guardServiceEffect();
-  // Doc 301 = B: etapa de ganho/perda vira `lead.won`/`lead.lost` pelo GATILHO,
-  // e o gatilho só vê a marca do assistido pelo cabeçalho (`escritaComMarca`).
-  const { data: updated, error: updErr } = await escritaComMarca(
-    supabase
-      .from("crm_leads")
-      .update({
-        stage_id: input.to_stage_id,
-        position_in_stage: position,
-        updated_at: nowIso,
-        ...veredito.patch,
-        ...(stage.is_won && input.won_reason?.trim()
-          ? { won_reason: input.won_reason.trim() }
-          : {}),
-      })
-      .eq("id", leadId)
-      .eq("updated_at", lead.updated_at)
-      .select("*"),
-    ctx.actor,
-  ).maybeSingle();
-
-  if (updErr) {
-    // Rede de segurança (#917) — mesma da rota de arrasto: recusa do banco por
-    // motivo da perda vira recusa de negócio, nunca 500.
-    const recusa = recusaDeMotivoDaPerdaPeloBanco(updErr, ctx.idioma);
-    if (recusa) {
-      throw new ApiError(422, recusa.codigo, undefined, ctx.requestId, recusa.mensagem);
-    }
-    // Reabrir/mover a cópia quando o negócio já tem outra aberta no funil (#5281).
-    const copiaAberta = recusaDeCopiaAbertaPeloBanco(updErr, ctx.idioma);
-    if (copiaAberta) {
-      throw new ApiError(409, copiaAberta.codigo, undefined, ctx.requestId, copiaAberta.mensagem);
-    }
-    throw new ApiError(500, "internal_error", undefined, ctx.requestId, updErr.message);
-  }
-  if (!updated) {
-    throw new ApiError(
-      409,
-      "lead_stage_changed_concurrent",
-      undefined,
-      ctx.requestId,
-      traduzir("Lead foi modificado concorrentemente.", ctx.idioma ?? "pt-BR"),
-    );
-  }
-
-  // ── O FINANCEIRO DO FECHO (#3602, fatias 3 e 4) ────────────────────────────
-  //
-  // Ganhar com `recurring_value_cents` declarado cria o molde da receita
-  // mensal (`recurring_entries`) ligado a este negócio; perder desativa o molde
-  // DELE. Sem isto, a recorrência do card era só um número na tela: o cron que
-  // gera as contas a receber nunca ficava sabendo dela, e quem vendia "setup +
-  // mensalidade" continuava lançando a mensalidade à mão — até esquecer.
-  //
-  // ── Por que AQUI, e não só na rota do quadro ──────────────────────────────
-  //
-  // Este handler é o escritor de etapa de tudo que NÃO é o arrasto (MCP
-  // `crm_move_lead_stage`, ações de automação, IA). O arrasto, o botão
-  // Ganhar/Perder e o lote entram pela MESMA função do cerco
-  // (`lib/financeiro/recorrencia-do-fecho`), que guarda o "nunca derrubar o
-  // movimento" numa cópia só — fatia 5 da #3602.
-  //
-  // ── Falha BAIXA ───────────────────────────────────────────────────────────
-  //
-  // O card já moveu. Um financeiro que não nasceu vira log e um molde que
-  // alguém cria à mão; derrubar o fecho do negócio por causa dele seria pior.
-  // O `moveARecorrenciaNoFecho` não lança e loga cada desfecho de erro.
-  if (!mesmaEtapa && (stage.is_won || stage.is_lost)) {
-    await moveARecorrenciaNoFecho({
-      organizationId: lead.organization_id,
-      leadId,
-      pipelineId: lead.pipeline_id,
-      etapa: { is_won: stage.is_won === true, is_lost: stage.is_lost === true },
-      valorRecorrente:
-        (lead as { recurring_value_cents?: number | string | null }).recurring_value_cents ?? null,
-      // A duração do contrato veio com a fatia 3/4 (`crm_leads.recurring_months`)
-      // e continua sendo passada: o cerco da fatia 5 só mudou QUEM chama, não a
-      // regra do molde.
-      meses: (lead as { recurring_months?: number | null }).recurring_months ?? null,
-      criadoEm: (lead as { created_at?: string | null }).created_at ?? null,
-      userId: ctx.actor.type === "user" ? ctx.actor.id : null,
-      origem: "leads/_handler.moveLeadHandler",
-      requestId: ctx.requestId,
-    });
-  }
-
   const a = actorAuditPayload(ctx.actor);
-  await createAdminClient()
-    .rpc("emit_event", {
-      p_event_type: "lead.stage_changed",
-      p_entity_kind: "crm_lead",
-      p_entity_id: leadId,
-      p_payload: {
-        service_origin: serviceOrigin,
-        pipeline_id: lead.pipeline_id,
-        from_stage_id: lead.stage_id,
-        to_stage_id: input.to_stage_id,
-        position_in_stage: position,
-        // `updated` é o retorno do próprio UPDATE, e `trg_crm_lead_close_on_stage`
-        // é BEFORE (baseline.sql): o `status` que o gatilho escreveu já está
-        // aqui. Ler a releitura do fim seria amarrar este evento à ordem dela.
-        status: (updated as { status: string }).status,
-      },
-      p_metadata: { request_id: ctx.requestId, ...a.metadataActor },
-      p_organization_id: lead.organization_id,
-    })
-    .then(({ error }) => {
-      if (error) console.error("[lead.move] emit_event failed", error.message);
-    });
-
-  // Wave 3 (CORE 2): a mudança de estágio entra no barramento da vida do lead.
-  // É mudança de ESTADO do negócio — passa no teste "isto muda o que alguém
-  // faria a seguir?". O nome do estágio de origem sai de crm_stages para o
-  // reason ser legível ("Movido de Avaliação para Proposta enviada") em vez de
-  // dois UUIDs.
   const { data: fromStage } = await supabase
     .from("crm_stages")
     .select("name")
     .eq("id", lead.stage_id)
     .maybeSingle();
-
-  const atividade = await emitLeadActivity(supabase, {
+  const activityRow = buildLeadActivityRow({
     organizationId: lead.organization_id,
     leadId,
     contactId: (lead as { contact_id: string | null }).contact_id,
@@ -1957,6 +1847,81 @@ export async function moveLeadHandler(
       pipeline_id: lead.pipeline_id,
     },
   });
+
+  // As validações canônicas acima continuam no handler. A mutação, evento e
+  // timeline agora compartilham uma transação; o RPC é interno ao servidor e
+  // não tem EXECUTE para anon/authenticated.
+  const { data: transitionData, error: updErr } = await createAdminClient().rpc(
+    "fn_crm_lead_stage_transition_write" as never,
+    {
+      p_organization_id: lead.organization_id,
+      p_lead_id: leadId,
+      p_expected_updated_at: lead.updated_at,
+      p_from_stage_id: lead.stage_id,
+      p_to_stage_id: input.to_stage_id,
+      p_position_in_stage: position,
+      p_lost_reason: (veredito.patch as { lost_reason?: string | null }).lost_reason ?? null,
+      p_won_reason: stage.is_won && input.won_reason?.trim() ? input.won_reason.trim() : null,
+      p_service_origin: serviceOrigin,
+      p_request_id: ctx.requestId,
+      p_actor_metadata: a.metadataActor,
+      p_activity: activityRow,
+      p_event_id: null,
+      p_claim_token: null,
+    } as never,
+  );
+
+  if (updErr) {
+    // Rede de segurança (#917) — mesma da rota de arrasto: recusa do banco por
+    // motivo da perda vira recusa de negócio, nunca 500.
+    const recusa = recusaDeMotivoDaPerdaPeloBanco(updErr, ctx.idioma);
+    if (recusa) {
+      throw new ApiError(422, recusa.codigo, undefined, ctx.requestId, recusa.mensagem);
+    }
+    // Reabrir/mover a cópia quando o negócio já tem outra aberta no funil (#5281).
+    const copiaAberta = recusaDeCopiaAbertaPeloBanco(updErr, ctx.idioma);
+    if (copiaAberta) {
+      throw new ApiError(409, copiaAberta.codigo, undefined, ctx.requestId, copiaAberta.mensagem);
+    }
+    throw new ApiError(500, "internal_error", undefined, ctx.requestId, updErr.message);
+  }
+  if (!transitionData || typeof transitionData !== "object" || !("lead" in transitionData)) {
+    throw new ApiError(
+      409,
+      "lead_stage_changed_concurrent",
+      undefined,
+      ctx.requestId,
+      traduzir("Lead foi modificado concorrentemente.", ctx.idioma ?? "pt-BR"),
+    );
+  }
+  const transition = transitionData as {
+    lead: Record<string, unknown>;
+    event_error?: string | null;
+    activity_error?: string | null;
+  };
+  const updated = transition.lead;
+
+  // A intenção foi gravada na mesma transação do movimento. Drenar aqui mantém
+  // a resposta usualmente imediata; se este processo cair ou houver falha,
+  // followup-flow-worker recupera a intent com retry e ordem por negócio.
+  if (!mesmaEtapa && (stage.is_won || stage.is_lost)) {
+    try {
+      await drainStageFinanceIntents(createAdminClient(), 10);
+    } catch (error) {
+      console.error("[lead.move] drain financeiro durável falhou", {
+        request_id: ctx.requestId,
+        lead_id: leadId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  if (transition.event_error)
+    console.error("[lead.move] emit_event failed", transition.event_error);
+  const atividade = {
+    ok: !transition.activity_error,
+    ...(transition.activity_error ? { error: transition.activity_error } : {}),
+  };
   // ── O LAÇO (spec 17 passo 5) ──────────────────────────────────────────────
   //
   // Um humano mover um card que a IA moveu por último é o retorno que fecha o
@@ -2058,13 +2023,9 @@ export async function moveLeadHandler(
   // corrigida. `agent_move_corrected` NÃO está na lista positiva, mas a
   // releitura vem depois dele também: a ordem certa não depende de qual tipo
   // está na lista hoje.
-  const { data: fresh } = await supabase
-    .from("crm_leads")
-    .select("*")
-    .eq("id", leadId)
-    .eq("organization_id", ctx.organization_id)
-    .maybeSingle();
-  const finalLead = (fresh ?? updated) as Record<string, unknown>;
+  // O writer transacional relê o lead depois do evento e da timeline, pois a
+  // atividade pode atualizar `updated_at` por trigger.
+  const finalLead = updated as Record<string, unknown>;
 
   await audit({
     action: "lead.moved",
