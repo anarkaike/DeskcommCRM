@@ -66,28 +66,65 @@ export async function telegramRequest<T>(
   method: string,
   body?: Record<string, unknown>,
 ): Promise<T> {
-  const res = await fetch(telegramApiUrl(token, method), {
-    method: "POST",
+  return telegramApiRequest<T>(token, method, {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body ?? {}),
-    // Teto de espera: um provedor que pendura a conexão pendura o envio e o
-    // turno do agente junto.
-    signal: AbortSignal.timeout(20_000),
   });
+}
+
+/** Upload multipart da Bot API. O boundary é gerado pelo fetch; não defina Content-Type aqui. */
+export async function telegramMultipartRequest<T>(
+  token: string,
+  method: string,
+  body: FormData,
+): Promise<T> {
+  return telegramApiRequest<T>(token, method, { body });
+}
+
+async function telegramApiRequest<T>(
+  token: string,
+  method: string,
+  init: Pick<RequestInit, "headers" | "body">,
+): Promise<T> {
+  const methodCode = method.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
+  let res: Response;
+  try {
+    res = await fetch(telegramApiUrl(token, method), {
+      ...init,
+      method: "POST",
+      // Teto comum para JSON e multipart: uploads não podem pendurar o turno.
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch (cause) {
+    const causeName =
+      cause && typeof cause === "object" && "name" in cause
+        ? (cause as { name?: unknown }).name
+        : undefined;
+    const name = causeName === "TimeoutError" || causeName === "AbortError" ? "TIMEOUT" : "NETWORK";
+    // Não encadear a causa: runtimes incluem URL/token e detalhes de transporte.
+    throw new Error(`telegram_network_error_${name}`);
+  }
 
   const json = (await res.json().catch(() => null)) as TelegramEnvelope<T> | null;
-
   if (!res.ok || !json?.ok) {
     const codigo = json?.error_code ?? res.status;
-    const motivo = json?.description ?? res.statusText;
+    const motivo = redigirSegredoTelegram(json?.description ?? res.statusText, token);
     const espera = json?.parameters?.retry_after;
     throw new Error(
-      `telegram_${method.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`)}_failed: ${codigo} ${motivo}` +
+      `telegram_${methodCode}_failed: ${codigo} ${motivo}` +
         (espera ? ` (retry_after=${espera}s)` : ""),
     );
   }
 
   return json.result as T;
+}
+
+function redigirSegredoTelegram(texto: string, token: string): string {
+  return texto
+    .split(token)
+    .join("[redacted]")
+    .replace(/\b\d{6,}:[A-Za-z0-9_-]{20,}\b/g, "[redacted]")
+    .replace(/https?:\/\/[^\s)]+/gi, "[url redacted]");
 }
 
 /**
