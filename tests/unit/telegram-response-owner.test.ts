@@ -5,7 +5,10 @@ import { prepararAtendimentoDoMenu, type PreparacaoDoMenu } from "@/lib/atendime
 import { CHAVE_NO_SETTINGS } from "@/lib/atendimento/menu/modelo";
 import type { MatchReplyTelegramEvaluatedBatch } from "@/lib/followup/telegram-match-reply-loader";
 import { DEFAULT_TELEGRAM_FOLLOWUP_RESPONSE_POLICY } from "@/lib/followup/telegram-response-policy";
-import { prepararComandoMatchReplyBatch } from "@/lib/channels/bot/telegram-match-reply-command";
+import {
+  prepararComandoAberturaClarificacaoTelegram,
+  prepararComandoMatchReplyBatch,
+} from "@/lib/channels/bot/telegram-match-reply-command";
 import {
   comporOwnerDaEntradaTelegram,
   prepararPassosFollowupDaEntradaTelegram,
@@ -370,6 +373,95 @@ describe("comporOwnerDaEntradaTelegram", () => {
       candidate_enrollment_ids: ["enrollment-a", "enrollment-b"],
     });
     expect(prepararPassosFollowupDaEntradaTelegram(plan, "2026-12-05T13:00:00.000Z")).toEqual([]);
+  });
+
+  it("prepara abertura fenced de M2 com snapshot ordenado sem avançar enrollment", () => {
+    const candidateA = "a3a136c8-70e7-4649-b1e5-4497a9b4ab3a";
+    const candidateB = "b6ae78a9-b5f2-4ccf-a084-0cf78cb0a6d0";
+    const followups = batch([
+      { id: candidateB, contactId: IDS.twin, evaluation: avaliacaoTurn(candidateB) },
+      { id: candidateA, contactId: IDS.contact, evaluation: avaliacaoTurn(candidateA) },
+    ]);
+    Object.assign(followups.candidates[0]!.node, { label: "Prazo de entrega" });
+    Object.assign(followups.candidates[1]!.node, { label: "Endereço" });
+    const plan = comporOwnerDaEntradaTelegram(entrada({ followups }));
+
+    const command = prepararComandoAberturaClarificacaoTelegram({
+      plan,
+      decision_context: {
+        version: "1",
+        match_reply: "turn",
+        menu_gate: "not_handled",
+        human_gate: "not_pending",
+        response_eligible: "yes",
+      },
+    });
+
+    expect(command).toEqual({
+      p_event_id: IDS.event,
+      p_claim_token: IDS.token,
+      p_organization_id: IDS.organization,
+      p_archive_id: IDS.archive,
+      p_channel_session_id: IDS.session,
+      p_message_id: IDS.message,
+      p_contact_id: IDS.contact,
+      p_conversation_id: IDS.conversation,
+      p_candidate_enrollment_ids: [candidateA, candidateB],
+      p_question: [
+        "Para eu responder corretamente, quais destes assuntos você quer confirmar agora?",
+        "1. Endereço",
+        "2. Prazo de entrega",
+        'Responda com os números (por exemplo, "1 e 2"), "todas" ou "cancelar".',
+      ].join("\n"),
+      p_policy_version: 1,
+      p_decision_context: {
+        version: "1",
+        match_reply: "turn",
+        menu_gate: "not_handled",
+        human_gate: "not_pending",
+        response_eligible: "yes",
+      },
+    });
+    expect(prepararPassosFollowupDaEntradaTelegram(plan, "2026-12-05T13:00:00.000Z")).toEqual([]);
+  });
+
+  it("recusa abrir M2 se a política, owner ou gates não corresponderem", () => {
+    const followups = batch([
+      {
+        id: "a3a136c8-70e7-4649-b1e5-4497a9b4ab3a",
+        contactId: IDS.contact,
+        evaluation: avaliacaoTurn("a"),
+      },
+      {
+        id: "b6ae78a9-b5f2-4ccf-a084-0cf78cb0a6d0",
+        contactId: IDS.twin,
+        evaluation: avaliacaoTurn("b"),
+      },
+    ]);
+    const plan = comporOwnerDaEntradaTelegram(entrada({ followups }));
+    const args = {
+      plan,
+      decision_context: {
+        version: "1" as const,
+        match_reply: "turn" as const,
+        menu_gate: "not_handled" as const,
+        human_gate: "not_pending" as const,
+        response_eligible: "yes" as const,
+      },
+    };
+    expect(() =>
+      prepararComandoAberturaClarificacaoTelegram({
+        ...args,
+        decision_context: { ...args.decision_context, menu_gate: "handled" },
+      }),
+    ).toThrow("telegram_clarification_decision_context_invalid");
+
+    const allPlan = comporOwnerDaEntradaTelegram(
+      entrada({ followups, followup_reply: { policy: "all_recognized", version: 2 } }),
+    );
+    expect(() => prepararComandoAberturaClarificacaoTelegram({ ...args, plan: allPlan })).toThrow(
+      "telegram_clarification_owner_required",
+    );
   });
 
   it("na política de um por vez escolhe a inscrição mais antiga com desempate estável", () => {

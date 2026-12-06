@@ -141,11 +141,11 @@ export function formatarPerguntaClarificacaoTelegram(
   }
 
   const items = candidates.map((candidate, index) => {
-    const label = (candidate.label ?? "")
+    const sanitizedLabel = (candidate.label ?? "")
       .replace(/[\u0000-\u001f\u007f]/gu, " ")
       .replace(/\s+/gu, " ")
-      .trim()
-      .slice(0, 100);
+      .trim();
+    const label = Array.from(sanitizedLabel).slice(0, 36).join("");
     return `${index + 1}. ${label || `Assunto ${index + 1}`}`;
   });
 

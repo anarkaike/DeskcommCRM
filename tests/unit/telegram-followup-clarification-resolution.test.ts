@@ -72,6 +72,34 @@ describe("formatarPerguntaClarificacaoTelegram", () => {
       ]),
     ).toThrow("telegram_clarification_candidate_snapshot_invalid");
   });
+
+  it("mantém a pergunta dentro do limite da RPC mesmo com 30 rótulos longos", () => {
+    const question = formatarPerguntaClarificacaoTelegram(
+      Array.from({ length: 30 }, (_, index) => ({
+        enrollment_id: `00000000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`,
+        label: `Assunto ${index + 1} com descrição longa `.repeat(5),
+      })),
+    );
+    expect(question.length).toBeLessThanOrEqual(1600);
+    expect(question).toContain("1. Assunto 1 com descrição longa");
+    expect(question).toContain("30. Assunto 30 com descrição longa");
+  });
+
+  it("trunca rótulos por codepoint sem cortar emoji ao meio", () => {
+    const question = formatarPerguntaClarificacaoTelegram([
+      {
+        enrollment_id: "00000000-0000-4000-8000-000000000001",
+        label: "🧭".repeat(40),
+      },
+      {
+        enrollment_id: "00000000-0000-4000-8000-000000000002",
+        label: "Prazo",
+      },
+    ]);
+    const label = question.split("\n")[1]?.slice(3) ?? "";
+    expect(Array.from(label)).toHaveLength(36);
+    expect(label).toBe("🧭".repeat(36));
+  });
 });
 
 describe("interpretarRespostaNumericaClarificacaoTelegram", () => {

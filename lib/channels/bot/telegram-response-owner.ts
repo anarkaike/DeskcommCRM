@@ -72,6 +72,11 @@ export interface TelegramPreparedFollowupStep {
   materialization: MaterializacaoDoFollowup;
 }
 
+export interface TelegramPreparedClarificationCandidate {
+  enrollment_id: string;
+  label: string | null;
+}
+
 export interface TelegramResponseOwnerInput {
   scope: TelegramInboundIdentityEnvelope;
   /** Replay/reclaim deve devolver o receipt persistido, nunca recalcular o owner. */
@@ -445,5 +450,59 @@ export function prepararPassosFollowupDaEntradaTelegram(
         events: candidate.events,
       }),
     };
+  });
+}
+
+/**
+ * Prepara o snapshot M2 somente a partir do plano confiável produzido pelo
+ * compositor. A abertura da clarificação não avança nenhuma enrollment; o
+ * caller ainda precisa gravar o snapshot por RPC sob a claim Telegram.
+ */
+export function prepararCandidatosClarificacaoDaEntradaTelegram(
+  plan: TelegramResponseOwnerPlan,
+): TelegramPreparedClarificationCandidate[] {
+  const trustedPlan = snapshotsPrivadosDosPlanos.get(plan);
+  if (!trustedPlan) throw new Error("telegram_response_owner_plan_not_composed");
+  if (
+    trustedPlan.owner.kind !== "followup_clarification" ||
+    trustedPlan.followup_reply.policy !== "clarify_ambiguous"
+  ) {
+    throw new Error("telegram_response_owner_clarification_required");
+  }
+
+  const eligibleIds = trustedPlan.followups.evaluations
+    .filter(
+      (item) =>
+        item.evaluation.eligible &&
+        item.evaluation.match_reply === "turn" &&
+        item.evaluation.result.kind === "advance",
+    )
+    .map((item) => item.enrollment_id)
+    .sort();
+  const expected = selecionarFollowupsPorPolitica({
+    policy: trustedPlan.followup_reply,
+    eligibleIds,
+    followups: trustedPlan.followups,
+  });
+  if (
+    expected.kind !== "followup_clarification" ||
+    trustedPlan.owner.candidate_enrollment_ids.length !==
+      expected.candidate_enrollment_ids.length ||
+    trustedPlan.owner.candidate_enrollment_ids.some(
+      (id, index) => id !== expected.candidate_enrollment_ids[index],
+    )
+  ) {
+    throw new Error("telegram_response_owner_clarification_snapshot_mismatch");
+  }
+
+  const candidateById = new Map(
+    trustedPlan.followups.candidates.map((candidate) => [candidate.enrollment.id, candidate]),
+  );
+  return expected.candidate_enrollment_ids.map((enrollmentId) => {
+    const candidate = candidateById.get(enrollmentId);
+    if (!candidate || typeof candidate.node.label !== "string") {
+      throw new Error("telegram_response_owner_clarification_candidate_invalid");
+    }
+    return { enrollment_id: enrollmentId, label: candidate.node.label };
   });
 }

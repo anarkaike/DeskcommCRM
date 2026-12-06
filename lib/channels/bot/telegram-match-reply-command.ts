@@ -1,7 +1,32 @@
 import {
+  prepararCandidatosClarificacaoDaEntradaTelegram,
   prepararPassosFollowupDaEntradaTelegram,
   type TelegramResponseOwnerPlan,
 } from "./telegram-response-owner";
+import { formatarPerguntaClarificacaoTelegram } from "@/lib/followup/telegram-clarification-resolution";
+
+export interface TelegramClarificationDecisionContext {
+  version: "1";
+  match_reply: "turn";
+  menu_gate: "not_handled";
+  human_gate: "not_pending";
+  response_eligible: "yes";
+}
+
+export interface TelegramOpenClarificationRpcCommand {
+  p_event_id: string;
+  p_claim_token: string;
+  p_organization_id: string;
+  p_archive_id: string;
+  p_channel_session_id: string;
+  p_message_id: string;
+  p_contact_id: string;
+  p_conversation_id: string;
+  p_candidate_enrollment_ids: string[];
+  p_question: string;
+  p_policy_version: number;
+  p_decision_context: TelegramClarificationDecisionContext;
+}
 
 export type TelegramMatchReplyResolution =
   "all_explicit" | "subset_explicit" | "clarification_answer";
@@ -110,5 +135,58 @@ export function prepararComandoMatchReplyBatch(input: {
         policy_version: plan.followup_reply.version,
       },
     },
+  };
+}
+
+/**
+ * Adapta o owner M2 para a RPC de abertura da clarificação. O snapshot contém
+ * somente IDs/labels; nenhuma enrollment é avançada. O chamador precisa usar a
+ * claim ativa e só enviar a pergunta depois do commit/receipt da RPC.
+ */
+export function prepararComandoAberturaClarificacaoTelegram(input: {
+  plan: TelegramResponseOwnerPlan;
+  decision_context: TelegramClarificationDecisionContext;
+}): TelegramOpenClarificationRpcCommand {
+  const { plan, decision_context } = input;
+  if (plan.owner.kind !== "followup_clarification") {
+    throw new Error("telegram_clarification_owner_required");
+  }
+  if (
+    decision_context.version !== "1" ||
+    decision_context.match_reply !== "turn" ||
+    decision_context.menu_gate !== "not_handled" ||
+    decision_context.human_gate !== "not_pending" ||
+    decision_context.response_eligible !== "yes" ||
+    Object.keys(decision_context).length !== 5
+  ) {
+    throw new Error("telegram_clarification_decision_context_invalid");
+  }
+  if (
+    plan.followup_reply.policy !== "clarify_ambiguous" ||
+    !Number.isSafeInteger(plan.followup_reply.version) ||
+    plan.followup_reply.version < 1
+  ) {
+    throw new Error("telegram_clarification_policy_invalid");
+  }
+
+  const candidates = prepararCandidatosClarificacaoDaEntradaTelegram(plan);
+  const question = formatarPerguntaClarificacaoTelegram(candidates);
+  if (Array.from(question).length > 1600) {
+    throw new Error("telegram_clarification_question_too_long");
+  }
+
+  return {
+    p_event_id: plan.scope.event_id,
+    p_claim_token: plan.scope.claim_token,
+    p_organization_id: plan.scope.organization_id,
+    p_archive_id: plan.scope.archive_id,
+    p_channel_session_id: plan.scope.channel_session_id,
+    p_message_id: plan.scope.message_id,
+    p_contact_id: plan.scope.contact_id,
+    p_conversation_id: plan.scope.conversation_id,
+    p_candidate_enrollment_ids: candidates.map((candidate) => candidate.enrollment_id),
+    p_question: question,
+    p_policy_version: plan.followup_reply.version,
+    p_decision_context: decision_context,
   };
 }
