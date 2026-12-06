@@ -475,7 +475,7 @@ function applyClaimedMatchReplySequence(
           node_id: actionNodeId,
           event_type: "turn_enqueued",
           idempotency_key: `action:${messageId}:${enrollmentId}`,
-          payload: {},
+          payload: { purpose: "send_message", wake_status: "active" },
         },
       },
     ],
@@ -516,6 +516,41 @@ function applyClaimedMatchReplySequence(
     '${JSON.stringify(sequence)}'::jsonb, '${JSON.stringify(context)}'::jsonb,
     '${JSON.stringify(intent)}'::jsonb
   )::text`);
+}
+
+function prepararClaimDaIntentBatch(
+  f: ReturnType<typeof fixture>,
+  receiptId: string,
+  eventClaimToken: string,
+  completarPai: boolean,
+): string {
+  const intentEventId = sql(`select intent_event_id::text
+    from public.telegram_followup_batch_receipts
+    where organization_id='${f.organizationId}' and id='${receiptId}'`).trim();
+  if (!intentEventId) throw new Error("telegram_batch_intent_missing");
+  sql(`update public.event_log
+    set status='processing', claim_token='${eventClaimToken}'
+    where id='${intentEventId}' and organization_id='${f.organizationId}' and status='pending';
+    ${
+      completarPai
+        ? `update public.event_log
+      set status='done', claim_token=null, consumed_by=array['telegram-claimed-ingest']::text[], updated_at=now()
+      where id='${f.eventId}' and organization_id='${f.organizationId}' and status='processing';`
+        : ""
+    }`);
+  return intentEventId;
+}
+
+function claimTelegramBatchDelivery(
+  f: ReturnType<typeof fixture>,
+  intentEventId: string,
+  eventClaimToken: string,
+): Record<string, unknown> {
+  return JSON.parse(
+    sql(`select public.fn_telegram_claim_followup_batch_delivery(
+    '${intentEventId}', '${eventClaimToken}', '${f.organizationId}', 90
+  )::text`),
+  );
 }
 
 function moveLeadUnderTelegramClaim(
@@ -3481,6 +3516,174 @@ describe("Telegram P05.1: cada write core exige o claim vigente", () => {
           where id='${lead.leadId}' and organization_id='${f.organizationId}'`),
       ),
     ).toEqual({ stage_id: lead.lostStageId, status: "lost", lost_reason: "other" });
+  });
+});
+
+describe("Telegram follow-up batch delivery settlement — PostgreSQL", () => {
+  const graph = {
+    nodes: [
+      { id: "match_reply", type: "match_reply", label: "Resposta", config: {} },
+      {
+        id: "reply_action",
+        type: "action",
+        label: "Enviar resposta",
+        config: { mode: "text", body: "Recebi sua resposta." },
+      },
+    ],
+    edges: [
+      {
+        id: "match-to-action",
+        source: "match_reply",
+        target: "reply_action",
+        priority: 0,
+        condition: { type: "always" },
+      },
+    ],
+  };
+
+  it("espera o owner pai e assenta action_sent + reservas atomicamente após envio confirmado", () => {
+    const f = fixture({ text: "sim" });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    applyPageOrigin(
+      f,
+      f.tokenA,
+      ingested.message_id,
+      ingested.contact_id,
+      ingested.conversation_id,
+    );
+    const enrollmentId = createFollowupEnrollment(
+      f,
+      ingested.contact_id,
+      ingested.conversation_id,
+      {
+        status: "waiting_reply",
+        nodeId: "match_reply",
+        nodeType: "match_reply",
+        updatedAt: new Date(1_767_000_000 * 1000).toISOString(),
+        graph,
+      },
+    );
+    const applied = JSON.parse(
+      applyClaimedMatchReplySequence(
+        f,
+        f.tokenA,
+        ingested.message_id,
+        ingested.contact_id,
+        ingested.conversation_id,
+        enrollmentId,
+      ),
+    );
+    const eventClaimToken = randomUUID();
+    const intentEventId = prepararClaimDaIntentBatch(f, applied.receipt_id, eventClaimToken, false);
+
+    expect(claimTelegramBatchDelivery(f, intentEventId, eventClaimToken)).toMatchObject({
+      status: "parent_waiting",
+    });
+    sql(`update public.event_log
+      set status='done', claim_token=null, consumed_by=array['telegram-claimed-ingest']::text[], updated_at=now()
+      where id='${f.eventId}' and organization_id='${f.organizationId}' and status='processing'`);
+    const claimed = claimTelegramBatchDelivery(f, intentEventId, eventClaimToken);
+    expect(claimed).toMatchObject({ status: "claimed", receipt_id: applied.receipt_id });
+    expect(claimTelegramBatchDelivery(f, intentEventId, eventClaimToken)).toMatchObject({
+      status: "busy",
+    });
+
+    const settle = (deliveryToken: string) =>
+      sql(`select public.fn_telegram_settle_followup_batch_delivery(
+      '${intentEventId}', '${eventClaimToken}', '${f.organizationId}', '${applied.receipt_id}',
+      '${deliveryToken}', 'telegram-message-901'
+    )::text`);
+    expect(() => settle(randomUUID())).toThrow(/telegram_followup_batch_delivery_claim_lost/);
+    expect(JSON.parse(settle(String(claimed.delivery_claim_token)))).toMatchObject({
+      status: "settled",
+      replayed: false,
+    });
+    expect(JSON.parse(settle(String(claimed.delivery_claim_token)))).toMatchObject({
+      status: "settled",
+      replayed: true,
+    });
+    expect(
+      sql(`select r.status || ':' || (select count(*)::text from public.telegram_followup_batch_items
+      where receipt_id='${applied.receipt_id}' and released_at is null) || ':' ||
+      (select count(*)::text from public.followup_enrollment_events
+        where organization_id='${f.organizationId}' and enrollment_id='${enrollmentId}'
+          and event_type='action_sent' and payload->>'telegram_batch_receipt_id'='${applied.receipt_id}')
+      from public.telegram_followup_batch_receipts r where r.id='${applied.receipt_id}'`),
+    ).toBe("settled:0:1");
+  });
+
+  it("não reenvia envio ambíguo e só aceita confirmação tardia do mesmo attempt", () => {
+    const f = fixture({ text: "sim" });
+    const ingested = JSON.parse(ingest(f, f.tokenA));
+    applyPageOrigin(
+      f,
+      f.tokenA,
+      ingested.message_id,
+      ingested.contact_id,
+      ingested.conversation_id,
+    );
+    const enrollmentId = createFollowupEnrollment(
+      f,
+      ingested.contact_id,
+      ingested.conversation_id,
+      {
+        status: "waiting_reply",
+        nodeId: "match_reply",
+        nodeType: "match_reply",
+        updatedAt: new Date(1_767_000_000 * 1000).toISOString(),
+        graph,
+      },
+    );
+    const applied = JSON.parse(
+      applyClaimedMatchReplySequence(
+        f,
+        f.tokenA,
+        ingested.message_id,
+        ingested.contact_id,
+        ingested.conversation_id,
+        enrollmentId,
+      ),
+    );
+    const eventClaimToken = randomUUID();
+    const intentEventId = prepararClaimDaIntentBatch(f, applied.receipt_id, eventClaimToken, true);
+    const claimed = claimTelegramBatchDelivery(f, intentEventId, eventClaimToken);
+    expect(claimed.status).toBe("claimed");
+
+    expect(
+      JSON.parse(
+        sql(`select public.fn_telegram_mark_followup_batch_delivery_ambiguous(
+      '${intentEventId}', '${eventClaimToken}', '${f.organizationId}', '${applied.receipt_id}',
+      '${claimed.delivery_claim_token}', 'telegram_transport_uncertain'
+    )::text`),
+      ),
+    ).toMatchObject({ status: "ambiguous", replayed: false });
+    expect(claimTelegramBatchDelivery(f, intentEventId, eventClaimToken)).toMatchObject({
+      status: "ambiguous",
+      receipt_id: applied.receipt_id,
+    });
+    const settle = (deliveryToken: string) =>
+      sql(`select public.fn_telegram_settle_followup_batch_delivery(
+      '${intentEventId}', '${eventClaimToken}', '${f.organizationId}', '${applied.receipt_id}',
+      '${deliveryToken}', 'telegram-message-902'
+    )::text`);
+    expect(() => settle(randomUUID())).toThrow(/telegram_followup_batch_delivery_claim_lost/);
+    expect(JSON.parse(settle(String(claimed.delivery_claim_token)))).toMatchObject({
+      status: "settled",
+      replayed: false,
+    });
+    expect(JSON.parse(settle(String(claimed.delivery_claim_token)))).toMatchObject({
+      status: "settled",
+      replayed: true,
+    });
+    expect(
+      sql(`select r.status || ':' || (select count(*)::text from public.telegram_followup_batch_items
+      where receipt_id='${applied.receipt_id}' and released_at is null) || ':' || r.attempts::text || ':' ||
+      count(*) filter (where e.event_type='action_sent')::text
+      from public.telegram_followup_batch_receipts r
+      join public.telegram_followup_batch_items i on i.receipt_id=r.id
+      join public.followup_enrollment_events e on e.enrollment_id=i.enrollment_id and e.organization_id=i.organization_id
+      where r.id='${applied.receipt_id}' group by r.status, r.attempts`),
+    ).toBe("settled:0:1:1");
   });
 });
 
