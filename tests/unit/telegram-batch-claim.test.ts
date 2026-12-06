@@ -144,4 +144,26 @@ describe("claim do consumer batch Telegram", () => {
       ),
     ).toThrow("telegram_batch_fixed_response_source_mismatch");
   });
+
+  it("exige ao menos uma ação de origem para cada enrollment selecionado", () => {
+    const secondEnrollment = "50505050-5050-4050-8050-505050505050";
+    expect(() =>
+      decideTelegramBatchClaim(
+        {
+          status: "claimed",
+          receipt_id: receiptId,
+          delivery_claim_token: token,
+          intent_payload: {
+            ...intentPayload,
+            followup_enrollment_ids: [enrollmentId, secondEnrollment],
+            followup_batch_response: {
+              ...intentPayload.followup_batch_response,
+              enrollment_ids: [enrollmentId, secondEnrollment],
+            },
+          },
+        },
+        now,
+      ),
+    ).toThrow("telegram_batch_source_action_enrollment_coverage_mismatch");
+  });
 });

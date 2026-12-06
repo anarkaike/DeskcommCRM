@@ -1,21 +1,29 @@
 import { z } from "zod";
 
 const uuidSchema = z.string().uuid();
+const sourceActionBase = {
+  enrollment_id: uuidSchema,
+  step_index: z.number().int().nonnegative(),
+  label: z.string().min(1),
+};
 const sourceActionSchema = z.discriminatedUnion("kind", [
   z
     .object({
-      enrollment_id: uuidSchema,
-      step_index: z.number().int().nonnegative(),
-      label: z.string().min(1),
-      kind: z.enum(["fixed_text", "ai_guidance"]),
+      ...sourceActionBase,
+      kind: z.literal("fixed_text"),
       content: z.string().min(1).max(4096),
     })
     .strict(),
   z
     .object({
-      enrollment_id: uuidSchema,
-      step_index: z.number().int().nonnegative(),
-      label: z.string().min(1),
+      ...sourceActionBase,
+      kind: z.literal("ai_guidance"),
+      content: z.string().min(1).max(4096),
+    })
+    .strict(),
+  z
+    .object({
+      ...sourceActionBase,
       kind: z.literal("no_outbound"),
     })
     .strict(),
@@ -56,6 +64,7 @@ const responsePlanSchema = z
       });
     }
     const actionKeys = new Set<string>();
+    const actionEnrollments = new Set<string>();
     for (const action of plan.source_actions) {
       const key = `${action.enrollment_id}:${action.step_index}`;
       if (actionKeys.has(key)) {
@@ -65,6 +74,16 @@ const responsePlanSchema = z
         });
       }
       actionKeys.add(key);
+      actionEnrollments.add(action.enrollment_id);
+    }
+    if (
+      actionEnrollments.size !== plan.enrollment_ids.length ||
+      plan.enrollment_ids.some((id) => !actionEnrollments.has(id))
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "telegram_batch_source_action_enrollment_coverage_mismatch",
+      });
     }
     const enrollmentOrder = new Map(plan.enrollment_ids.map((id, index) => [id, index]));
     const orderedActions = [...plan.source_actions].sort((a, b) => {
@@ -146,6 +165,19 @@ const payloadSchema = z
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: "telegram_batch_ai_response_has_fixed_action",
+      });
+    }
+    if (
+      (payload.response_policy === "one_at_a_time" && ids.length !== 1) ||
+      (payload.response_resolution === "subset_explicit" &&
+        payload.response_policy !== "clarify_ambiguous") ||
+      (payload.response_resolution === "clarification_answer" &&
+        payload.response_policy !== "clarify_ambiguous" &&
+        payload.response_policy !== "one_at_a_time")
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "telegram_batch_policy_resolution_mismatch",
       });
     }
   });
