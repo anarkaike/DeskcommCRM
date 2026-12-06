@@ -208,6 +208,13 @@ export const followupTurnPayloadSchema = z
         path: ["followup_enrollment_ids"],
       });
     }
+    if ("telegram_batch_receipt_id" in payload || "telegram_intent_event_id" in payload) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "telegram_followup_batch_requires_job_claim_fenced_worker",
+        path: ["telegram_batch_receipt_id"],
+      });
+    }
   });
 
 /** Resultado de um turno dirigido por fluxo — espelha `TurnResult` de lib/followup/turn-bridge.ts

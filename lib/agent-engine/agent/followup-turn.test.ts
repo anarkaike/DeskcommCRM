@@ -69,6 +69,17 @@ describe('followupTurnPayloadSchema: só payloads bem formados entram no runner'
 
     expect(result.success).toBe(false);
   });
+
+  it('job com receipt Telegram não pode cair na reentrada legada sem worker fenced', () => {
+    expect(
+      followupTurnPayloadSchema.safeParse({
+        telegram_batch_receipt_id: '3f1a9b7e-0000-4000-8000-000000000004',
+        telegram_intent_event_id: '3f1a9b7e-0000-4000-8000-000000000003',
+        inbound_message_id: '3f1a9b7e-0000-4000-8000-000000000005',
+        conversation_id: '3f1a9b7e-0000-4000-8000-000000000006',
+      }).success,
+    ).toBe(false);
+  });
 });
 
 describe('buildTemporalBlock: re-entrada conta o tempo sem inventar promessa', () => {
