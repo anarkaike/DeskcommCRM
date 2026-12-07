@@ -458,6 +458,9 @@ async function moverCardAoResponder(
     if (claim) throw new Error("telegram_followup_stage_move_writer_unavailable");
     return false;
   }
+  if (typeof e.revision !== "number" || !Number.isSafeInteger(e.revision) || e.revision < 0) {
+    throw new Error("followup_enrollment_revision_unavailable");
+  }
 
   const chave = `reactivity:${row.id}:${e.id}:move_to_stage`;
   if (!claim) {

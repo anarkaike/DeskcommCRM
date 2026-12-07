@@ -150,7 +150,7 @@ export interface JobHandlerContext {
 export interface JobHandlerResult {
   completeInSameCommit?: (tx: PoolClient) => Promise<void>;
   /** O handler já fez requeue claim-fenced em uma transação própria. */
-  queueDisposition?: "requeued";
+  queueDisposition?: "requeued" | "parked";
 }
 export type JobHandler = (
   job: JobRow,
@@ -294,11 +294,7 @@ export async function startWorker(
     // um laço travado não pode ser quem avisa de si mesmo. No caso saudável o
     // custo é um UPDATE que casa zero linhas, e `sincronizarAvisoDoDrain` nunca
     // lança — falha da Central vira `warn`.
-    void sincronizarAvisoDoDrain(
-      pool,
-      prontidaoDoDrainDaIa().parado ? "parado" : "saudavel",
-      log,
-    );
+    void sincronizarAvisoDoDrain(pool, prontidaoDoDrainDaIa().parado ? "parado" : "saudavel", log);
   }, env.QUEUE_REAPER_INTERVAL_MS);
 
   // Holds de sessão/saúde: retém jobs de envio de número fora do ar (WORKING é a
@@ -399,7 +395,8 @@ export async function startWorker(
           log,
           loopsAbort.signal,
         )
-      : (log.info('ponte WaCalls OFF — endereço ou credencial ausente no env', {}), Promise.resolve());
+      : (log.info("ponte WaCalls OFF — endereço ou credencial ausente no env", {}),
+        Promise.resolve());
 
   // Circuito de saúde do número (block/response rate → hold).
   const healthLoop = runHealthLoop(
@@ -470,6 +467,23 @@ export async function startWorker(
         log.info("job reagendado pelo handler com fencing", { job_id: job.id, kind: job.kind });
         return;
       }
+      if (handlerResult?.queueDisposition === "parked") {
+        if (handlerResult.completeInSameCommit) {
+          throw new Error("job handler returned conflicting completion and parked dispositions");
+        }
+        const { rows: parkedRows } = await pool.query<{ status: string }>(
+          "select status from job_queue where id=$1 and organization_id=$2",
+          [job.id, job.organization_id],
+        );
+        if (parkedRows[0]?.status !== "dead") {
+          throw new Error("job handler reported parked without fenced dead-letter state");
+        }
+        log.warn("job pausado para revisão humana pelo handler fenced", {
+          job_id: job.id,
+          kind: job.kind,
+        });
+        return;
+      }
       await completeJob(
         pool,
         job.id,
@@ -482,7 +496,10 @@ export async function startWorker(
         try {
           await encerrarAvisoDeFaltaDeSaldo(pool, job.organization_id);
         } catch (avisoErr) {
-          log.error("aviso de falta de saldo não foi encerrado", { job_id: job.id, error: errMsg(avisoErr) });
+          log.error("aviso de falta de saldo não foi encerrado", {
+            job_id: job.id,
+            error: errMsg(avisoErr),
+          });
         }
       }
       try {
@@ -532,7 +549,10 @@ export async function startWorker(
         try {
           await avisarFaltaDeSaldo(pool, job.organization_id, err);
         } catch (avisoErr) {
-          log.error("aviso de falta de saldo não entrou na Central", { job_id: job.id, error: errMsg(avisoErr) });
+          log.error("aviso de falta de saldo não entrou na Central", {
+            job_id: job.id,
+            error: errMsg(avisoErr),
+          });
         }
         try {
           await adiarAteORecarregar(pool, job, workerId, err, claimOfJob(job)?.acquired_at);

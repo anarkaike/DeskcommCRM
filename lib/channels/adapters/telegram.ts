@@ -28,7 +28,13 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { telegramCredsForBotId, telegramRequest } from "../bot/credentials";
 import { telegramExternalId } from "../bot/webhook";
 import { FalhaDeEnvioDoCanal } from "../falha-de-envio";
-import type { ChannelAdapter, ChannelHealth, ChannelTenantScope, OutboundEnvelope, RecipientInput } from "../types";
+import type {
+  ChannelAdapter,
+  ChannelHealth,
+  ChannelTenantScope,
+  OutboundEnvelope,
+  RecipientInput,
+} from "../types";
 
 /**
  * O marcador de destinatário deste canal.
@@ -39,6 +45,79 @@ import type { ChannelAdapter, ChannelHealth, ChannelTenantScope, OutboundEnvelop
  * `missing_phone_number` ou — pior — endereçar em silêncio para o lugar errado.
  */
 const DESTINO_PELA_THREAD = "provider-chat";
+
+export interface TelegramSystemInteractiveMessage {
+  organizationId: string;
+  sessionRef: string;
+  chatId: string;
+  text: string;
+  inlineKeyboard: { text: string; callbackData: string }[][];
+  /** Revalida a autorização do destino imediatamente antes do efeito externo. */
+  beforeSend: () => Promise<void>;
+}
+
+interface TelegramInteractiveMessageResult {
+  message_id?: number;
+  chat?: { id?: number | string };
+  date?: number;
+}
+
+/** Alertas internos mantêm o teclado Telegram fora do envelope de mensagens CRM. */
+async function sendSystemInteractiveMessage(
+  input: TelegramSystemInteractiveMessage,
+): Promise<{ messageId: string; chatId: string; date: number }> {
+  const admin = createAdminClient();
+  const { data, error } = await admin
+    .from("channel_sessions")
+    .select("status")
+    .eq("organization_id", input.organizationId)
+    .eq("provider", "telegram")
+    .eq("telegram_bot_id", input.sessionRef)
+    .is("archived_at", null)
+    .maybeSingle();
+  if (error) throw new Error("telegram_session_lookup_failed");
+  if (!data || data.status !== "WORKING") throw new Error("telegram_not_configured");
+
+  const credentials = await telegramCredsForBotId(admin, {
+    organizationId: input.organizationId,
+    botId: input.sessionRef,
+  });
+  if (!credentials?.token) throw new Error("telegram_credential_unavailable");
+
+  // Case/group permissions can change while session credentials are resolved.
+  await input.beforeSend();
+  const sent = await telegramRequest<TelegramInteractiveMessageResult>(
+    credentials.token,
+    "sendMessage",
+    {
+      chat_id: input.chatId,
+      text: input.text,
+      reply_markup: {
+        inline_keyboard: input.inlineKeyboard.map((row) =>
+          row.map((button) => ({ text: button.text, callback_data: button.callbackData })),
+        ),
+      },
+    },
+  );
+
+  if (
+    !Number.isSafeInteger(sent?.message_id) ||
+    (sent.message_id ?? 0) <= 0 ||
+    sent.date === undefined ||
+    !Number.isSafeInteger(sent.date) ||
+    String(sent.chat?.id ?? input.chatId) !== input.chatId
+  ) {
+    throw new FalhaDeEnvioDoCanal(
+      "telegram_system_send_response_unverifiable",
+      "transitoria",
+      undefined,
+      "telegram_system_send_response_unverifiable",
+      "ambiguo",
+    );
+  }
+
+  return { messageId: String(sent.message_id), chatId: input.chatId, date: sent.date };
+}
 
 /**
  * O `message_id` que o Telegram deu, extraído do nosso id canônico
@@ -62,8 +141,11 @@ export function telegramChatIdFromExternalId(externalId: string): string | null 
   return partes[2] || null;
 }
 
-export const telegramAdapter: ChannelAdapter = {
+export const telegramAdapter: ChannelAdapter & {
+  sendSystemInteractiveMessage: typeof sendSystemInteractiveMessage;
+} = {
   provider: "telegram",
+  sendSystemInteractiveMessage,
 
   resolveRecipient(input: RecipientInput): string | null {
     // Grupo está fora da v1 (`groups: "none"`): devolver endereço aqui mandaria
@@ -123,12 +205,18 @@ export const telegramAdapter: ChannelAdapter = {
       // Sem prévia de link o texto de um atendimento não vira cartão de site.
       disable_web_page_preview: true,
     };
-    const citado = envelope.replyToExternalId ? telegramMessageId(envelope.replyToExternalId) : null;
+    const citado = envelope.replyToExternalId
+      ? telegramMessageId(envelope.replyToExternalId)
+      : null;
     if (citado) body.reply_to_message_id = Number(citado);
 
     await envelope.beforeSend?.();
 
-    const enviada = await telegramRequest<{ message_id?: number }>(creds.token, "sendMessage", body);
+    const enviada = await telegramRequest<{ message_id?: number }>(
+      creds.token,
+      "sendMessage",
+      body,
+    );
     if (typeof enviada?.message_id !== "number") {
       // Envio aceito sem id: o chamador precisa saber que NÃO sabe o id, em vez
       // de gravar `null` como se fosse sucesso (`isConfigured` acima).

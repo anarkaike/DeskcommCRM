@@ -12,6 +12,7 @@ vi.mock("@/lib/channels/adapters/telegram", () => ({
   telegramAdapter: { sendSystemInteractiveMessage: mocks.send },
 }));
 import { telegramCaseAlertHandler } from "./telegram-case-alert.handler";
+import { FalhaDeEnvioDoCanal } from "@/lib/channels/falha-de-envio";
 
 const org = "11111111-1111-4111-8111-111111111111";
 const caseId = "22222222-2222-4222-8222-222222222222";
@@ -36,7 +37,7 @@ const event = {
   attempts: 0,
 };
 
-function makeClient(priorStatus?: string) {
+function makeClient(priorStatus?: string, priorErrorCode: string | null = null) {
   const clientQuery = vi.fn(async (sql: string) => {
     if (sql.includes("select d.id::text,d.status"))
       return {
@@ -45,6 +46,7 @@ function makeClient(priorStatus?: string) {
               {
                 id: "delivery-1",
                 status: priorStatus,
+                error_code: priorErrorCode,
                 updated_at: new Date().toISOString(),
                 ...destination,
               },
@@ -177,6 +179,40 @@ describe("Telegram case alert event handler", () => {
     expect(result.detail).not.toContain("pessoa@example.com");
     expect(result.detail).not.toContain("99123-4567");
     expect(result.detail).not.toContain("api.example");
+  });
+
+  it("records an ambiguous provider result and never sends the same case alert again", async () => {
+    makeClient();
+    mocks.send.mockRejectedValue(
+      new FalhaDeEnvioDoCanal(
+        "telegram_network_error_TIMEOUT",
+        "transitoria",
+        undefined,
+        "telegram_network_error_TIMEOUT",
+        "ambiguo",
+      ),
+    );
+
+    const first = await telegramCaseAlertHandler.handle(event as never);
+
+    expect(first).toMatchObject({
+      status: "skipped",
+      detail: "telegram_case_alert_delivery_ambiguous",
+    });
+    expect(mocks.query).toHaveBeenCalledWith(
+      expect.stringContaining("set status='failed',error_code=$2"),
+      ["delivery-1", "telegram_send_ambiguous"],
+    );
+
+    const callsAfterAmbiguousSend = mocks.send.mock.calls.length;
+    makeClient("failed", "telegram_send_ambiguous");
+    const replay = await telegramCaseAlertHandler.handle(event as never);
+
+    expect(replay).toMatchObject({
+      status: "skipped",
+      detail: "telegram_case_alert_delivery_ambiguous",
+    });
+    expect(mocks.send).toHaveBeenCalledTimes(callsAfterAmbiguousSend);
   });
 
   it("does not persist unclassified driver messages in event-log details", async () => {
@@ -372,10 +408,10 @@ describe("Telegram case alert event handler", () => {
   it("retries if pre-send cleanup cannot expire prepared callbacks", async () => {
     const client = makeClient();
     const originalQuery = client.query.getMockImplementation();
-    client.query.mockImplementation(async (sql: string, params?: unknown[]) => {
+    client.query.mockImplementation(async (sql: string) => {
       if (sql.includes("update telegram_case_interactions set status='expired'"))
         throw new Error("db unavailable");
-      return originalQuery!(sql, params);
+      return originalQuery!(sql);
     });
     mocks.query.mockImplementation(async (sql: string) => {
       if (sql.includes("select t.id::text group_setting_id")) return { rows: [destination] };
@@ -443,10 +479,10 @@ describe("Telegram case alert event handler", () => {
   it("retries if the pre-send cancellation row cannot be persisted", async () => {
     const client = makeClient();
     const originalQuery = client.query.getMockImplementation();
-    client.query.mockImplementation(async (sql: string, params?: unknown[]) => {
+    client.query.mockImplementation(async (sql: string) => {
       if (sql.includes("set status='cancelled',error_code='pre_send_eligibility_lost'"))
         return { rows: [], rowCount: 0 };
-      return originalQuery!(sql, params);
+      return originalQuery!(sql);
     });
     mocks.query.mockImplementation(async (sql: string) => {
       if (sql.includes("select t.id::text group_setting_id")) return { rows: [destination] };

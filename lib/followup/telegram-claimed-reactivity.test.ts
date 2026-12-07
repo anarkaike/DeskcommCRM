@@ -122,7 +122,7 @@ describe("Telegram follow-up reactivity claim fence", () => {
     db.loadLiveEnrollmentsForContact = vi.fn(async () => [
       {
         ...enrollment(),
-        status: "waiting_reply",
+        status: "waiting_reply" as const,
         trigger_config: {
           kind: "stage_change",
           params: { stage_id: fromStage },
@@ -131,7 +131,7 @@ describe("Telegram follow-up reactivity claim fence", () => {
         },
       },
     ]);
-    db.moverCardAoResponder = vi.fn(async () => ({ ok: true }));
+    db.moverCardAoResponder = vi.fn(async () => ({ ok: true as const }));
 
     const result = await applyReactivityEvent(db, () => new Date(), claimedInbound());
 
@@ -203,5 +203,30 @@ describe("Telegram follow-up reactivity claim fence", () => {
     ).rejects.toThrow("telegram_followup_claimed_writer_unavailable");
     expect(missingWriter.insertEnrollmentEvent).not.toHaveBeenCalled();
     expect(missingWriter.updateEnrollment).not.toHaveBeenCalled();
+  });
+
+  it("fails closed before recording a stage move when the enrollment revision is missing", async () => {
+    const db = client(async () => true);
+    const mover = vi.fn(async () => ({ ok: true as const }));
+    db.moverCardAoResponder = mover;
+    db.loadLiveEnrollmentsForContact = vi.fn(async () => [
+      {
+        ...enrollment(),
+        status: "active" as const,
+        revision: undefined,
+        trigger_config: {
+          kind: "stage_change",
+          params: { stage_id: IDS.node },
+          move_to_stage_on_reply: IDS.message,
+        },
+      },
+    ]);
+
+    await expect(applyReactivityEvent(db, () => new Date(), claimedInbound())).rejects.toThrow(
+      "followup_enrollment_revision_unavailable",
+    );
+    expect(mover).not.toHaveBeenCalled();
+    expect(db.applyClaimedTelegramStep).not.toHaveBeenCalled();
+    expect(db.insertEnrollmentEvent).not.toHaveBeenCalled();
   });
 });

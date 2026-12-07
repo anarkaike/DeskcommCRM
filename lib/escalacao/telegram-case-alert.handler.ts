@@ -3,6 +3,7 @@ import type { EventHandler, EventRow, HandlerResult } from "@/lib/event-log/disp
 import type { PoolClient } from "pg";
 import { getRequestPool } from "@/lib/agent-engine/db/request-pool";
 import { telegramAdapter } from "@/lib/channels/adapters/telegram";
+import { FalhaDeEnvioDoCanal } from "@/lib/channels/falha-de-envio";
 import { formatTelegramCaseAlertCard } from "./telegram-case-alert-card";
 
 const KEY = "escalacao-aviso-de-caso-telegram.v1";
@@ -114,6 +115,7 @@ async function opened(row: EventRow, caseId: string): Promise<HandlerResult> {
     const prior = await client.query<{
       id: string;
       status: string;
+      error_code: string | null;
       updated_at: string;
       group_setting_id: string;
       connection_id: string;
@@ -121,7 +123,7 @@ async function opened(row: EventRow, caseId: string): Promise<HandlerResult> {
       group_chat_id: string;
       display_name: string;
     }>(
-      "select d.id::text,d.status,d.updated_at::text,d.group_setting_id::text,d.connection_id::text,s.telegram_bot_id,t.group_chat_id,s.display_name from telegram_case_alert_deliveries d join telegram_team_group_settings t on t.organization_id=d.organization_id and t.id=d.group_setting_id join channel_sessions s on s.organization_id=d.organization_id and (s.id=d.connection_id or s.telegram_bot_connection_id=d.connection_id) and s.provider='telegram' where d.organization_id=$1 and d.case_id=$2 order by d.created_at asc limit 1 for update of d",
+      "select d.id::text,d.status,d.error_code,d.updated_at::text,d.group_setting_id::text,d.connection_id::text,s.telegram_bot_id,t.group_chat_id,s.display_name from telegram_case_alert_deliveries d join telegram_team_group_settings t on t.organization_id=d.organization_id and t.id=d.group_setting_id join channel_sessions s on s.organization_id=d.organization_id and (s.id=d.connection_id or s.telegram_bot_connection_id=d.connection_id) and s.provider='telegram' where d.organization_id=$1 and d.case_id=$2 order by d.created_at asc limit 1 for update of d",
       [row.organization_id, caseId],
     );
     const previous = prior.rows[0];
@@ -137,6 +139,10 @@ async function opened(row: EventRow, caseId: string): Promise<HandlerResult> {
       if (previous.status === "sent" || previous.status === "cancelled") {
         await client.query("commit");
         return result("skipped", "telegram_case_alert_already_delivered");
+      }
+      if (previous.error_code === "telegram_send_ambiguous") {
+        await client.query("commit");
+        return result("skipped", "telegram_case_alert_delivery_ambiguous");
       }
       if (
         previous.status === "sending" &&
@@ -320,9 +326,17 @@ async function opened(row: EventRow, caseId: string): Promise<HandlerResult> {
     await pool
       .query(
         "update telegram_case_alert_deliveries set status='failed',error_code=$2,updated_at=now() where id=$1",
-        [deliveryId, errorCode],
+        [
+          deliveryId,
+          error instanceof FalhaDeEnvioDoCanal && error.resultadoExterno === "ambiguo"
+            ? "telegram_send_ambiguous"
+            : errorCode,
+        ],
       )
       .catch(() => undefined);
+    if (error instanceof FalhaDeEnvioDoCanal && error.resultadoExterno === "ambiguo") {
+      return result("skipped", "telegram_case_alert_delivery_ambiguous");
+    }
     return retry(diagnosticoSeguroDaFalha(error, row.id));
   }
 }

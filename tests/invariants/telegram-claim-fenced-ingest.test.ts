@@ -609,6 +609,35 @@ function deferTelegramBatchDeliveryForJob(
   );
 }
 
+function pauseTelegramBatchNoSendForJob(
+  f: ReturnType<typeof fixture>,
+  jobId: string,
+  claim: { workerId: string; acquiredAt: string },
+  deliveryToken: string | null,
+  reason: string,
+): Record<string, unknown> {
+  return JSON.parse(
+    sql(`select public.fn_telegram_pause_followup_batch_no_send_for_job(
+      '${jobId}', '${claim.workerId}', '${claim.acquiredAt}', '${f.organizationId}',
+      ${deliveryToken ? `'${deliveryToken}'::uuid` : "null"}, '${reason}'
+    )::text`),
+  );
+}
+
+function retryTelegramBatchNoOutputForJob(
+  f: ReturnType<typeof fixture>,
+  jobId: string,
+  claim: { workerId: string; acquiredAt: string },
+  deliveryToken: string,
+): Record<string, unknown> {
+  return JSON.parse(
+    sql(`select public.fn_telegram_retry_followup_batch_ai_no_output_for_job(
+      '${jobId}', '${claim.workerId}', '${claim.acquiredAt}', '${f.organizationId}',
+      '${deliveryToken}', clock_timestamp() + interval '2 minutes'
+    )::text`),
+  );
+}
+
 function setupClaimedTelegramBatchJob() {
   const f = fixture({ text: "sim" });
   const ingested = JSON.parse(ingest(f, f.tokenA));
@@ -3919,6 +3948,107 @@ describe("Telegram follow-up batch delivery settlement — PostgreSQL", () => {
 });
 
 describe("Telegram P05.1: fencing da claim atual do job de lote", () => {
+  it("reagenda ausência de saída conhecida sem decrementar orçamento nem liberar reservas", () => {
+    const scenario = setupClaimedTelegramBatchJob();
+    const claim = claimTelegramBatchJob(scenario.f, scenario.jobId);
+    const delivery = claimTelegramBatchDeliveryForJob(scenario.f, scenario.jobId, claim);
+    sql(`update public.job_queue set attempts=2, max_attempts=5
+      where id='${scenario.jobId}' and organization_id='${scenario.f.organizationId}'
+        and status='running' and locked_by='${claim.workerId}' and locked_at='${claim.acquiredAt}'`);
+    expect(
+      retryTelegramBatchNoOutputForJob(
+        scenario.f,
+        scenario.jobId,
+        claim,
+        String(delivery.delivery_claim_token),
+      ),
+    ).toMatchObject({ status: "requeued", attempts: 2, reservations_preserved: true });
+    expect(
+      sql(`select r.status || ':' || r.attempts::text || ':' || j.status || ':' || j.attempts::text || ':' ||
+        (select count(*)::text from public.telegram_followup_batch_items
+          where receipt_id=r.id and released_at is null)
+        from public.telegram_followup_batch_receipts r
+        join public.job_queue j on j.id='${scenario.jobId}' and j.organization_id=r.organization_id
+        where r.id='${scenario.applied.receipt_id}'`),
+    ).toBe("pending:1:pending:2:1");
+  });
+
+  it("pausa sem envio conhecido após esgotar tentativas e preserva reservas", () => {
+    const scenario = setupClaimedTelegramBatchJob();
+    const claim = claimTelegramBatchJob(scenario.f, scenario.jobId);
+    const delivery = claimTelegramBatchDeliveryForJob(scenario.f, scenario.jobId, claim);
+    expect(() =>
+      pauseTelegramBatchNoSendForJob(
+        scenario.f,
+        scenario.jobId,
+        claim,
+        String(delivery.delivery_claim_token),
+        "telegram_batch_ai_no_output",
+      ),
+    ).toThrow(/telegram_followup_batch_pause_attempts_not_exhausted/);
+    sql(`update public.job_queue set attempts=max_attempts
+      where id='${scenario.jobId}' and organization_id='${scenario.f.organizationId}'
+        and status='running' and locked_by='${claim.workerId}' and locked_at='${claim.acquiredAt}'`);
+    expect(
+      retryTelegramBatchNoOutputForJob(
+        scenario.f,
+        scenario.jobId,
+        claim,
+        String(delivery.delivery_claim_token),
+      ),
+    ).toMatchObject({
+      status: "paused_for_team",
+      receipt_status: "failed",
+      reservations_preserved: true,
+    });
+    expect(
+      sql(`select r.status || ':' || j.status || ':' ||
+        (select count(*)::text from public.telegram_followup_batch_items
+          where receipt_id=r.id and released_at is null) || ':' ||
+        (select count(*)::text from public.agent_inbox_items
+          where organization_id=r.organization_id and ref_kind='job_queue' and ref_id=j.id and kind='job_dead')
+        from public.telegram_followup_batch_receipts r
+        join public.job_queue j on j.id='${scenario.jobId}' and j.organization_id=r.organization_id
+        where r.id='${scenario.applied.receipt_id}'`),
+    ).toBe("failed:dead:1:1");
+    expect(() =>
+      pauseTelegramBatchNoSendForJob(
+        scenario.f,
+        scenario.jobId,
+        claim,
+        String(delivery.delivery_claim_token),
+        "telegram_batch_ai_no_output",
+      ),
+    ).toThrow(/telegram_followup_batch_job_claim_lost/);
+  });
+
+  it("cancela apenas veto pré-envio sob token de entrega e mantém reservas", () => {
+    const scenario = setupClaimedTelegramBatchJob();
+    const claim = claimTelegramBatchJob(scenario.f, scenario.jobId);
+    const delivery = claimTelegramBatchDeliveryForJob(scenario.f, scenario.jobId, claim);
+    expect(
+      pauseTelegramBatchNoSendForJob(
+        scenario.f,
+        scenario.jobId,
+        claim,
+        String(delivery.delivery_claim_token),
+        "telegram_batch_before_send_veto",
+      ),
+    ).toMatchObject({
+      status: "paused_for_team",
+      receipt_status: "cancelled",
+      reservations_preserved: true,
+    });
+    expect(
+      sql(`select r.status || ':' || j.status || ':' ||
+        (select count(*)::text from public.telegram_followup_batch_items
+          where receipt_id=r.id and released_at is null)
+        from public.telegram_followup_batch_receipts r
+        join public.job_queue j on j.id='${scenario.jobId}' and j.organization_id=r.organization_id
+        where r.id='${scenario.applied.receipt_id}'`),
+    ).toBe("cancelled:dead:1");
+  });
+
   it("reprograma enquanto o evento pai ainda aguarda e depois reclama sem duplicar receipt", () => {
     const scenario = setupClaimedTelegramBatchJob();
     sql(`update public.event_log set status='processing', claim_token='${randomUUID()}'

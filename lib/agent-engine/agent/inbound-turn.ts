@@ -81,6 +81,10 @@ import { WahaChannelAdapter } from '../edge/channel/waha-adapter';
 // egress de canal — o envio em si vai pelo adapter (ChannelAdapter). Ver F2-25.
 import { applySendOutcome } from '../edge/crm/send-message';
 import { blocoDaRespostaFalada, CAMPO_FALAR, deveFalarNesteEnvio, resolverVozDoTurno } from './voz-do-turno';
+import {
+  assertTelegramBatchResponseContract,
+  telegramBatchTextOnlySchema,
+} from './batch-response-contract';
 import { textoParaFalar } from '@/lib/ai/voz/texto-falavel';
 import { extensaoDoMime } from '@/lib/ai/voz/formato';
 import {
@@ -2245,6 +2249,8 @@ const ERRO_HANDOFF_APOS_VETO_COMERCIAL =
 export interface AgentTurnInput {
   /** Limita esta execução a uma mensagem física; destinado ao consumer batch ONE VOICE. */
   singleOutboundMessage?: boolean;
+  /** Impede ações laterais de passagem e limita send_message a texto puro no consumer batch. */
+  batchResponseOnly?: boolean;
   /** Restringe as tools que o modelo pode chamar neste turno de resposta única. */
   allowedToolNames?: readonly string[];
   /** Retorna o external_id persistido para liquidar um envio externo idempotente. */
@@ -2734,6 +2740,7 @@ export async function runAgentTurn(
   let status: StatusDoTurno = 'completed';
   let erro: unknown = null;
   try {
+    assertTelegramBatchResponseContract(input);
     await comHandoffSeOrcamentoAcabar(
       {
         pool,
@@ -6962,16 +6969,20 @@ async function executarTurnoDoAgente(
   // schema e o laço de sempre. Com o knob em 'off' nada aqui muda o prefixo.
   const modoDaParada: ModoDaParada = deps.knobs.paradaAposEnvioFinal ?? 'off';
   const paradaElegivel = !preview && job?.kind === 'inbound_turn';
-  // O schema do envio se COMPÕE: o base, + `falar` só no `agente_decide` (#4228),
+  // O schema do envio se COMPÕE: no batch ONE VOICE expõe somente texto; nos
+  // demais turnos parte do schema base, + `falar` só no `agente_decide` (#4228),
   // + `encerra_turno` só com a parada. Partir do base em cada extend apagaria o
   // outro campo; sem nenhum dos dois, o prefixo é o de sempre.
   if (rawTools.send_message) {
+    const batchTextOnly = input.batchResponseOnly === true;
     rawTools.send_message = {
       ...rawTools.send_message,
-      inputSchema: AGENT_TOOL_DEFS.send_message.inputSchema.extend({
-        ...(vozParaEsteTurno?.agenteDecide === true ? CAMPO_FALAR : {}),
-        ...(modoDaParada !== 'off' && paradaElegivel ? CAMPO_ENCERRA_TURNO : {}),
-      }),
+      inputSchema: batchTextOnly
+        ? telegramBatchTextOnlySchema(AGENT_TOOL_DEFS.send_message.inputSchema.shape.body)
+        : AGENT_TOOL_DEFS.send_message.inputSchema.extend({
+            ...(vozParaEsteTurno?.agenteDecide === true ? CAMPO_FALAR : {}),
+            ...(modoDaParada !== 'off' && paradaElegivel ? CAMPO_ENCERRA_TURNO : {}),
+          }),
     };
   }
   // As nativas que saem do Conversador quando o Operador as assumiu (A CURA, mais
@@ -7608,6 +7619,7 @@ async function executarTurnoDoAgente(
     const passagemSilenciosaDaTroca = trocaQuePedeAviso.passagemSilenciosa;
     let clienteAvisadoDaTroca = false;
     if (
+      input.batchResponseOnly !== true &&
       passagemSilenciosaDaTroca === false &&
       textoDaPassagemAoCliente(trocaQuePedeAviso) !== null &&
       (input.singleOutboundMessage !== true || seq < maxSendsPerTurn)
