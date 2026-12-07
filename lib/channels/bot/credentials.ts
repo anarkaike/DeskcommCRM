@@ -17,6 +17,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 import { decryptWebhookSecret } from "@/lib/webhooks/secrets";
+import { FalhaDeEnvioDoCanal, naturezaDoStatusHttp } from "../falha-de-envio";
 
 import { ARCHIVED_AT, queryTolerantToMissingArchived } from "../archived";
 import { telegramApiBase } from "./webhook";
@@ -41,6 +42,49 @@ export interface TelegramCredsLookup {
  */
 export function telegramApiUrl(token: string, method: string): string {
   return `${telegramApiBase()}/bot${token}/${method}`;
+}
+
+/** URL privada de download do getFile; o caller valida o file_path antes. */
+export function telegramFileUrl(token: string, filePath: string): string {
+  if (
+    !token ||
+    !filePath ||
+    !/^[A-Za-z0-9_./-]+$/.test(filePath) ||
+    filePath.startsWith("/") ||
+    filePath.includes("..")
+  ) {
+    throw new Error("telegram_media_invalid_path");
+  }
+  return `${telegramApiBase()}/file/bot${token}/${filePath}`;
+}
+
+/** Download Telegram server-side, constrained to the configured Bot API host. */
+export async function fetchTelegramRead(
+  input: URL | string,
+  init: RequestInit = {},
+): Promise<Response> {
+  const url = new URL(input);
+  const base = new URL(telegramApiBase());
+  const filePrefix = `${base.pathname.replace(/\/$/, "")}/file/bot`;
+  if (
+    url.protocol !== base.protocol ||
+    url.host !== base.host ||
+    !url.pathname.startsWith(filePrefix) ||
+    url.username ||
+    url.password
+  ) {
+    throw new Error("telegram_media_url_invalid");
+  }
+  try {
+    return await fetch(url, {
+      ...init,
+      redirect: "error",
+      signal: init.signal ?? AbortSignal.timeout(30_000),
+    });
+  } catch {
+    // A causa do fetch contém a URL com o token no caminho.
+    throw new Error("telegram_media_download_failed");
+  }
 }
 
 /** Resposta crua da Bot API: `{ ok, result }` ou `{ ok: false, description, error_code }`. */
@@ -102,7 +146,13 @@ async function telegramApiRequest<T>(
         : undefined;
     const name = causeName === "TimeoutError" || causeName === "AbortError" ? "TIMEOUT" : "NETWORK";
     // Não encadear a causa: runtimes incluem URL/token e detalhes de transporte.
-    throw new Error(`telegram_network_error_${name}`);
+    throw new FalhaDeEnvioDoCanal(
+      `telegram_network_error_${name}`,
+      "transitoria",
+      undefined,
+      `telegram_network_error_${name}`,
+      "ambiguo",
+    );
   }
 
   const json = (await res.json().catch(() => null)) as TelegramEnvelope<T> | null;
@@ -110,9 +160,14 @@ async function telegramApiRequest<T>(
     const codigo = json?.error_code ?? res.status;
     const motivo = redigirSegredoTelegram(json?.description ?? res.statusText, token);
     const espera = json?.parameters?.retry_after;
-    throw new Error(
+    const resultadoExterno = codigo >= 500 || res.status >= 500 ? "ambiguo" : "rejeitado";
+    throw new FalhaDeEnvioDoCanal(
       `telegram_${methodCode}_failed: ${codigo} ${motivo}` +
         (espera ? ` (retry_after=${espera}s)` : ""),
+      naturezaDoStatusHttp(codigo),
+      res.status,
+      `telegram_${methodCode}_failed`,
+      resultadoExterno,
     );
   }
 

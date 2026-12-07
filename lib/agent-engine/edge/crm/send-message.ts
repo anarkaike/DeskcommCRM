@@ -320,6 +320,8 @@ export async function sendTurnMessage(
       if (err instanceof VozLedgerTerminalError) {
         if (err.kind === 'already_sent')
           return { kind: 'already_sent', idempotencyKey: err.key, crmMessageId: err.crmMessageId };
+        if (err.kind === 'ambiguous')
+          return { kind: 'ambiguous', idempotencyKey: err.key, crmMessageId: err.crmMessageId };
         if (err.kind === 'failed_permanent')
           return { kind: 'failed', idempotencyKey: err.key, crmMessageId: err.crmMessageId, permanente: true };
         return { kind: 'blocked', idempotencyKey: err.key };
@@ -447,6 +449,9 @@ export async function applySendOutcome(
       }
       return { action: 'canceled', job: canceled };
     }
+    case 'ambiguous':
+      // O owner precisa reconciliar a receipt externa; não reagendar nem cancelar.
+      return { action: 'none' };
     case 'queued': {
       const requeued = await rescheduleJob(db, job.jobId, job.workerId, {
         delayMs: knobs.queuedRetryDelayMs,

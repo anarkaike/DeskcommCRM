@@ -67,6 +67,8 @@ export class WahaChannelAdapter implements ChannelAdapter {
             messageId: outcome.crmMessageId,
             permanente: outcome.permanente,
           };
+        case 'ambiguous':
+          return { kind: 'ambiguous', idempotencyKey: outcome.idempotencyKey, messageId: outcome.crmMessageId };
       }
     } catch (err) {
       // Transporte/tool do CRM é transiente por contrato do sink (o ledger fica

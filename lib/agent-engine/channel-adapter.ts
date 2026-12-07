@@ -135,6 +135,8 @@ export type ChannelSendResult =
    * transitória: o retry consome tentativa, como sempre.
    */
   | { kind: 'failed'; idempotencyKey: string; messageId: string | null; permanente?: boolean }
+  /** a chamada externa pode ter sido aceita; só reconciliação explícita libera novo envio */
+  | { kind: 'ambiguous'; idempotencyKey: string; messageId: string | null }
   /** transporte/tool indisponível (transiente) — o job re-tenta com a MESMA key */
   | { kind: 'unavailable'; reason: string };
 

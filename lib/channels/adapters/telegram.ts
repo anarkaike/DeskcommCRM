@@ -27,6 +27,7 @@ import { createAdminClient } from "@/lib/supabase/admin";
 
 import { telegramCredsForBotId, telegramRequest } from "../bot/credentials";
 import { telegramExternalId } from "../bot/webhook";
+import { FalhaDeEnvioDoCanal } from "../falha-de-envio";
 import type { ChannelAdapter, ChannelHealth, ChannelTenantScope, OutboundEnvelope, RecipientInput } from "../types";
 
 /**
@@ -131,7 +132,13 @@ export const telegramAdapter: ChannelAdapter = {
     if (typeof enviada?.message_id !== "number") {
       // Envio aceito sem id: o chamador precisa saber que NÃO sabe o id, em vez
       // de gravar `null` como se fosse sucesso (`isConfigured` acima).
-      throw new Error("telegram_send_without_id: a plataforma aceitou o envio sem devolver message_id.");
+      throw new FalhaDeEnvioDoCanal(
+        "telegram_send_without_id: a plataforma aceitou o envio sem devolver message_id.",
+        "transitoria",
+        undefined,
+        "telegram_send_without_id",
+        "ambiguo",
+      );
     }
 
     return { externalId: telegramExternalId(creds.botId, chatId, enviada.message_id) };

@@ -1,6 +1,10 @@
 import { ApiError } from "@/lib/api/types";
 import { OrgNaoOperanteError } from "@/lib/organizacao/operante";
-import { CHAVE_DA_FALHA_DE_ENVIO, falhaPermanenteNaMensagem } from "@/lib/channels/falha-de-envio";
+import {
+  CHAVE_DA_FALHA_DE_ENVIO,
+  falhaAmbiguaNaMensagem,
+  falhaPermanenteNaMensagem,
+} from "@/lib/channels/falha-de-envio";
 import { createHash } from "node:crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Queryable } from "../../queue/queue";
@@ -25,6 +29,7 @@ export type SendOutcome =
        */
       permanente: boolean;
     }
+  | { kind: "ambiguous"; idempotencyKey: string; crmMessageId: string | null }
   | { kind: "blocked"; idempotencyKey: string };
 /** A linha de `messages` que o ledger lê: o status e — só na `failed` — a natureza da recusa. */
 export type MensagemDoLedger = {
@@ -112,7 +117,8 @@ type ResolucaoDeChave =
   | { kind: "key"; key: string; row: Row | null }
   | { kind: "already_sent"; key: string; crmMessageId: string | null }
   | { kind: "blocked"; key: string }
-  | { kind: "failed_permanent"; key: string; crmMessageId: string | null };
+  | { kind: "failed_permanent"; key: string; crmMessageId: string | null }
+  | { kind: "ambiguous"; key: string; crmMessageId: string | null };
 
 export async function resolverChaveDoLedger(
   store: LedgerStore,
@@ -139,6 +145,8 @@ export async function resolverChaveDoLedger(
         const recusada = await store.message(input.tenantId, prior.crm_message_id ?? prior.id);
         if (recusada?.status === "failed" && falhaPermanenteNaMensagem(recusada.metadata))
           return { kind: "failed_permanent", key: prior.id, crmMessageId: recusada.id };
+        if (recusada?.status === "failed" && falhaAmbiguaNaMensagem(recusada.metadata))
+          return { kind: "ambiguous", key: prior.id, crmMessageId: recusada.id };
       }
       return { kind: "key", key: await store.rotate(input, hash), row: null };
     }
@@ -171,6 +179,8 @@ export async function sendWithLedger(
   if (resolucao.kind === "blocked") return { kind: "blocked", idempotencyKey: resolucao.key };
   if (resolucao.kind === "failed_permanent")
     return { kind: "failed", idempotencyKey: resolucao.key, crmMessageId: resolucao.crmMessageId, permanente: true };
+  if (resolucao.kind === "ambiguous")
+    return { kind: "ambiguous", idempotencyKey: resolucao.key, crmMessageId: resolucao.crmMessageId };
   const key = resolucao.key;
   // Chave saída de `create` ou `rotate` é um uuid que acabou de nascer (`row`
   // null): nenhuma mensagem pode carregá-la ainda. Procurar seria uma leitura
@@ -199,6 +209,7 @@ export async function sendWithLedger(
       ? "failed"
       : "queued";
   const permanente = status === "failed" && falhaPermanenteNaMensagem(message.metadata);
+  const ambigua = status === "failed" && falhaAmbiguaNaMensagem(message.metadata);
   await store.update(
     input.tenantId,
     key,
@@ -219,6 +230,7 @@ export async function sendWithLedger(
         ? { externalMessageId: message.external_id }
         : {}),
     };
+  if (ambigua) return { kind: "ambiguous", idempotencyKey: key, crmMessageId: message.id };
   if (status === "failed") return { kind: "failed", idempotencyKey: key, crmMessageId: message.id, permanente };
   return { kind: "queued", idempotencyKey: key, crmMessageId: message.id };
 }

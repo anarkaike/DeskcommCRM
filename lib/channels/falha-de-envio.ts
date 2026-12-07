@@ -29,6 +29,7 @@
  */
 
 export type NaturezaDaFalha = "permanente" | "transitoria";
+export type ResultadoExternoDaFalha = "rejeitado" | "ambiguo";
 
 /**
  * A falha que o ADAPTER já classificou. A mensagem continua sendo o texto que
@@ -41,6 +42,7 @@ export class FalhaDeEnvioDoCanal extends Error {
     public readonly natureza: NaturezaDaFalha,
     public readonly statusHttp?: number,
     public readonly codigo?: string,
+    public readonly resultadoExterno?: ResultadoExternoDaFalha,
   ) {
     super(message);
     this.name = "FalhaDeEnvioDoCanal";
@@ -96,11 +98,19 @@ export const CHAVE_DA_FALHA_DE_ENVIO = "falha_de_envio";
 export interface RegistroDaFalhaDeEnvio {
   natureza: NaturezaDaFalha;
   status_http?: number;
+  resultado_externo?: ResultadoExternoDaFalha;
 }
 
 export function registroDaFalhaDeEnvio(err: unknown): RegistroDaFalhaDeEnvio {
   const { natureza, statusHttp } = naturezaDaFalhaDeEnvio(err);
-  return statusHttp === undefined ? { natureza } : { natureza, status_http: statusHttp };
+  if (!(err instanceof FalhaDeEnvioDoCanal)) {
+    return statusHttp === undefined ? { natureza } : { natureza, status_http: statusHttp };
+  }
+  return {
+    natureza,
+    ...(statusHttp === undefined ? {} : { status_http: statusHttp }),
+    ...(err.resultadoExterno === undefined ? {} : { resultado_externo: err.resultadoExterno }),
+  };
 }
 
 /** A linha `failed` registrou recusa definitiva? Ausente/ilegível = não (o de sempre). */
@@ -109,6 +119,14 @@ export function falhaPermanenteNaMensagem(metadata: unknown): boolean {
   const registro = (metadata as Record<string, unknown>)[CHAVE_DA_FALHA_DE_ENVIO];
   if (!registro || typeof registro !== "object") return false;
   return (registro as { natureza?: unknown }).natureza === "permanente";
+}
+
+/** Uma chamada externa incerta não pode receber retry automático. */
+export function falhaAmbiguaNaMensagem(metadata: unknown): boolean {
+  if (!metadata || typeof metadata !== "object") return false;
+  const registro = (metadata as Record<string, unknown>)[CHAVE_DA_FALHA_DE_ENVIO];
+  if (!registro || typeof registro !== "object") return false;
+  return (registro as { resultado_externo?: unknown }).resultado_externo === "ambiguo";
 }
 
 /** Código classificado pelo canal; sem classificação, preserva o fallback do handler. */

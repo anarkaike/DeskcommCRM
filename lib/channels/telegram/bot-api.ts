@@ -19,7 +19,7 @@ import {
 export interface TelegramBotIdentity {
   id: string;
   username: string | null;
-  firstName: string;
+  firstName: string | null;
 }
 
 export interface TelegramWebhookInfo {

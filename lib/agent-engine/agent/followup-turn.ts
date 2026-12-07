@@ -2142,6 +2142,8 @@ async function sendFixedOutbound(
       throw new JobSettledError('envio fixo vetado pelo sink (is_blocked) — job cancelado em definitivo');
     case 'failed':
       throw new Error('envio fixo: CRM marcou o envio como failed — run re-tentado pela fila');
+    case 'ambiguous':
+      throw new Error('envio fixo: resultado externo ambíguo — envio bloqueado para reconciliação');
     case 'unavailable':
       throw new Error(`envio fixo: canal indisponível (${outcome.reason}) — run re-tentado pela fila`);
   }

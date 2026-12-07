@@ -22,6 +22,7 @@ vi.mock("@/lib/channels/zernio/credentials", () => ({
 }));
 
 import {
+  falhaAmbiguaNaMensagem,
   falhaPermanenteNaMensagem,
   FalhaDeEnvioDoCanal,
   naturezaDaFalhaDeEnvio,
@@ -71,12 +72,18 @@ describe("a regra pura", () => {
       natureza: "transitoria",
       statusHttp: 400,
     });
+    expect(registroDaFalhaDeEnvio(new FalhaDeEnvioDoCanal("network", "transitoria", undefined, "network", "ambiguo"))).toEqual({
+      natureza: "transitoria",
+      resultado_externo: "ambiguo",
+    });
   });
 
   it("o registro gravado na mensagem e a leitura dele", () => {
     const permanente = registroDaFalhaDeEnvio(new SocialError("x", 502, 400));
     expect(permanente).toEqual({ natureza: "permanente", status_http: 400 });
     expect(falhaPermanenteNaMensagem({ falha_de_envio: permanente, outra: 1 })).toBe(true);
+    const ambigua = registroDaFalhaDeEnvio(new FalhaDeEnvioDoCanal("network", "transitoria", undefined, "network", "ambiguo"));
+    expect(falhaAmbiguaNaMensagem({ falha_de_envio: ambigua })).toBe(true);
     expect(falhaPermanenteNaMensagem({ falha_de_envio: registroDaFalhaDeEnvio(new Error("rede")) })).toBe(false);
     // Linha gravada antes desta mudança, ou metadata ilegível: não é permanente.
     for (const legado of [null, undefined, {}, { falha_de_envio: null }, { falha_de_envio: "permanente" }, "x"]) {

@@ -68,7 +68,7 @@ export const telegramConnectionDriver: ChannelConnectionDriver<string> = {
     return identity
       ? {
           providerAccountId: identity.id,
-          displayName: identity.firstName,
+          displayName: identity.firstName || identity.username || "Telegram bot",
           username: identity.username,
         }
       : null;

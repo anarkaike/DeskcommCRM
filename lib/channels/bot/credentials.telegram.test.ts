@@ -3,7 +3,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({ decrypt: vi.fn() }));
 vi.mock("@/lib/webhooks/secrets", () => ({ decryptWebhookSecret: mocks.decrypt }));
 
-import { telegramCredsForBotId, telegramMultipartRequest, telegramRequest } from "./credentials";
+import {
+  fetchTelegramRead,
+  telegramCredsForBotId,
+  telegramFileUrl,
+  telegramMultipartRequest,
+  telegramRequest,
+} from "./credentials";
 
 function adminReturning(result: { data: unknown; error: unknown }) {
   const query = {
@@ -105,7 +111,31 @@ describe("telegramRequest", () => {
     expect((error as Error).message).toBe("telegram_network_error_TIMEOUT");
     expect((error as Error).message).not.toContain("synthetic-token");
     expect((error as Error).message).not.toContain("https://");
+    expect(error).toMatchObject({ resultadoExterno: "ambiguo" });
     expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it("separa recusa Bot API confirmada de resposta 5xx ambígua", async () => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ok: false, error_code: 429, description: "Too Many Requests" }), {
+          status: 429,
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ok: false, error_code: 500, description: "Internal Server Error" }), {
+          status: 500,
+        }),
+      );
+    vi.stubGlobal("fetch", fetch);
+
+    const recusada = await telegramRequest("synthetic-token", "sendMessage").catch((cause) => cause);
+    const incerta = await telegramRequest("synthetic-token", "sendMessage").catch((cause) => cause);
+
+    expect(recusada).toMatchObject({ natureza: "transitoria", resultadoExterno: "rejeitado" });
+    expect(incerta).toMatchObject({ natureza: "transitoria", resultadoExterno: "ambiguo" });
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 
   it("aplica o mesmo timeout de 20s ao upload multipart da Bot API", async () => {
@@ -126,6 +156,50 @@ describe("telegramRequest", () => {
     expect(fetch).toHaveBeenCalledOnce();
     expect(fetch.mock.calls[0]?.[1]).toEqual(
       expect.objectContaining({ body: expect.any(FormData), signal: expect.any(AbortSignal) }),
+    );
+  });
+});
+
+
+describe("telegramFileUrl / fetchTelegramRead", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("constrói URL de arquivo e rejeita caminhos que escapam do diretório Telegram", () => {
+    expect(telegramFileUrl("synthetic-token", "photos/file_1.jpg")).toBe(
+      "https://api.telegram.org/file/botsynthetic-token/photos/file_1.jpg",
+    );
+    expect(() => telegramFileUrl("synthetic-token", "../secret")).toThrow(
+      "telegram_media_invalid_path",
+    );
+    expect(() => telegramFileUrl("synthetic-token", "/absolute/file.jpg")).toThrow(
+      "telegram_media_invalid_path",
+    );
+  });
+
+  it("não acessa host ou rota fora da API Telegram configurada", async () => {
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+
+    await expect(fetchTelegramRead("https://attacker.example/file/botsecret/file.jpg")).rejects.toThrow(
+      "telegram_media_url_invalid",
+    );
+    await expect(fetchTelegramRead("https://api.telegram.org/botsecret/getMe")).rejects.toThrow(
+      "telegram_media_url_invalid",
+    );
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("recusa redirects e sanitiza falha de rede que contém token na URL", async () => {
+    const fetch = vi
+      .fn()
+      .mockRejectedValue(new TypeError("request failed: https://api.telegram.org/file/botsynthetic-token/file.jpg"));
+    vi.stubGlobal("fetch", fetch);
+
+    await expect(
+      fetchTelegramRead("https://api.telegram.org/file/botsynthetic-token/file.jpg"),
+    ).rejects.toThrow("telegram_media_download_failed");
+    expect(fetch.mock.calls[0]?.[1]).toEqual(
+      expect.objectContaining({ redirect: "error", signal: expect.any(AbortSignal) }),
     );
   });
 });

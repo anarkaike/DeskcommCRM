@@ -4879,6 +4879,11 @@ async function executarTurnoDoAgente(
   // Daqui em diante nada mais sai neste turno: cada nova tentativa seria outro
   // balão vermelho na conversa, com o mesmo destino.
   let falhaPermanenteNoTurno = false;
+  let envioAmbiguoNoTurno = false;
+  const erroDoEnvioAmbiguo = {
+    code: 'envio_ambiguous',
+    message: 'o provedor pode ter aceitado a mensagem, mas a confirmação se perdeu. Não envie novamente; encerre o turno para reconciliação.',
+  };
   // Citações acumuladas por buscas de conhecimento DESTE turno — anexadas à
   // próxima outbound enviada (shape de lib/ai/citations/types, que a UI já lê).
   let pendingCitations: ReturnType<typeof citationsFromHits> = [];
@@ -5138,6 +5143,7 @@ async function executarTurnoDoAgente(
       ...AGENT_TOOL_DEFS.send_template,
       execute: async ({ template_name, language, values }) => {
         tentativasDeEnvio += 1;
+        if (envioAmbiguoNoTurno) return { ok: false, error: erroDoEnvioAmbiguo };
         if (falhaPermanenteNoTurno) return { ok: false, error: ERRO_DA_FALHA_PERMANENTE };
         if (seq >= maxSendsPerTurn) {
           return {
@@ -5367,6 +5373,7 @@ async function executarTurnoDoAgente(
         falar,
       }) => {
         const numeroDaCandidata = ++tentativasDeEnvio;
+        if (envioAmbiguoNoTurno) return { ok: false, error: erroDoEnvioAmbiguo };
         // Recusa definitiva já neste turno: nem chama a cadeia (ver a declaração da flag).
         if (falhaPermanenteNoTurno) return { ok: false, error: ERRO_DA_FALHA_PERMANENTE };
         // O texto sai no formato do WhatsApp — sem `\n` literal nem
@@ -6419,6 +6426,9 @@ async function executarTurnoDoAgente(
                     'o canal falhou ao enviar — não tente de novo neste turno; o sistema fará retry.',
                 },
               };
+            case 'ambiguous':
+              envioAmbiguoNoTurno = true;
+              return { ok: false, error: erroDoEnvioAmbiguo };
             case 'unavailable':
               // Uma pessoa assumiu no meio do turno (`pessoaAssumiuDuranteOTurno`):
               // não é falha do canal, não há o que re-tentar — re-tentar só rodaria
@@ -7655,7 +7665,11 @@ async function executarTurnoDoAgente(
                 return observarDesfechoDoCanal(outcome);
               },
             });
-            return chain.status === 'vetoed' ? 'blocked' : chain.outcome.kind;
+            return chain.status === 'vetoed'
+              ? 'blocked'
+              : chain.outcome.kind === 'ambiguous'
+                ? 'failed'
+                : chain.outcome.kind;
           },
         },
         trocaQuePedeAviso,

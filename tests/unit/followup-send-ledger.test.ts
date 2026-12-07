@@ -1,11 +1,11 @@
 import { expect, it, vi } from "vitest";
-import { sendWithLedger } from "@/lib/agent-engine/edge/crm/send-ledger";
+import { bodyHash, sendWithLedger } from "@/lib/agent-engine/edge/crm/send-ledger";
 import { ApiError } from "@/lib/api/types";
 import { OrgNaoOperanteError } from "@/lib/organizacao/operante";
 type Store=Parameters<typeof sendWithLedger>[0];
 const intent={tenantId:'org',leadId:'contact',jobId:'job',seq:1,body:'Retomar consulta'};
-function store(status='requested',message:{id:string;status:string;external_id?:string|null}|null=null):Store{
- return {create:vi.fn(async()=>{throw {code:'23505'};}),find:vi.fn(async()=>({id:'ledger-original',status:status as 'requested',crm_message_id:message?.id??null})),rotate:vi.fn(async()=> 'new-ledger'),message:vi.fn(async()=>message),update:vi.fn(async()=>{}),setMediaPath:vi.fn(async()=>'unused-in-this-test')};
+function store(status='requested',message:{id:string;status:string;external_id?:string|null;metadata?:unknown}|null=null):Store{
+ return {create:vi.fn(async()=>{throw {code:'23505'};}),find:vi.fn(async()=>({id:'ledger-original',status:status as 'requested',crm_message_id:message?.id??null,body_hash:bodyHash(intent.body)})),rotate:vi.fn(async()=> 'new-ledger'),message:vi.fn(async()=>message),update:vi.fn(async()=>{}),setMediaPath:vi.fn(async()=>'unused-in-this-test')};
 }
 it('executor novo reconhece aceito sem chamar transporte novamente',async()=>{
  const db=store('accepted',{id:'message',status:'sent'}),send=vi.fn();
@@ -34,6 +34,17 @@ it('falha explícita permite tentativa nova; ausência de recibo após conflito 
  const db=store('failed'),send=vi.fn(async(_key:string,id:string)=>({id,status:'sent'}));
  expect((await sendWithLedger(db,intent,send)).kind).toBe('sent');expect(send).toHaveBeenCalledWith('new-ledger','new-ledger');
  db.find=vi.fn(async()=>null);await expect(sendWithLedger(db,intent,vi.fn())).rejects.toThrow('send_ledger_missing');
+});
+it('resultado externo ambíguo é terminal e replay não rotaciona nem chama transporte',async()=>{
+ const metadata={falha_de_envio:{natureza:'transitoria',resultado_externo:'ambiguo'}};
+ const first=store();
+ const send=vi.fn(async()=>({id:'message',status:'failed',metadata}));
+ expect(await sendWithLedger(first,intent,send)).toEqual({kind:'ambiguous',idempotencyKey:'ledger-original',crmMessageId:'message'});
+ const replay=store('failed',{id:'message',status:'failed',metadata});
+ const resend=vi.fn();
+ expect(await sendWithLedger(replay,intent,resend)).toEqual({kind:'ambiguous',idempotencyKey:'ledger-original',crmMessageId:'message'});
+ expect(replay.rotate).not.toHaveBeenCalled();
+ expect(resend).not.toHaveBeenCalled();
 });
 it('mensagem failed/queued nunca confirma sent',async()=>{
  for(const status of ['failed','queued']){

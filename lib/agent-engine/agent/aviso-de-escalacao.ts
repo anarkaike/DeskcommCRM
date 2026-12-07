@@ -251,6 +251,8 @@ export async function avisarLeadDaEscalacao(
         return { avisado: false, porque: 'contato_bloqueado' };
       case 'failed':
         return { avisado: false, porque: 'canal_falhou', motivoCodigo: 'falhou_no_envio' };
+      case 'ambiguous':
+        return { avisado: false, porque: 'canal_falhou', motivoCodigo: 'falhou_no_envio' };
       case 'unavailable':
         return { avisado: false, porque: 'canal_indisponivel', motivoCodigo: 'falhou_no_envio' };
     }
